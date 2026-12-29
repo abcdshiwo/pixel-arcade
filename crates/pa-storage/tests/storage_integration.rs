@@ -1,0 +1,1675 @@
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path as AxumPath, RawQuery, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::Response,
+    routing::any,
+};
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use pa_core::canonical::sha256_hex;
+use pa_storage::{
+    BlobStore, ByteStream, LocalFsBlobStore, S3BlobStore, S3Config, StorageError, UNSIGNED_PAYLOAD,
+    VerifyOutcome, aws_uri_encode, connect_pool, count_asset_references, derive_sigv4_signing_key,
+    ensure_asset_record, ensure_initial_admin, hash_password, hash_password_bcrypt_cost,
+    hmac_sha256, parse_http_range, run_migrations, seed_builtin_cores, verify_password,
+};
+use rand::RngCore;
+use sqlx::PgPool;
+use tempfile::TempDir;
+use url::Url;
+
+// ============================================================================
+// Helper: Isolated PostgreSQL 17 Test Database (`CREATE DATABASE` + `DROP WITH (FORCE)`)
+// ============================================================================
+
+struct IsolatedTestDb {
+    admin_url: String,
+    db_name: String,
+    pool: PgPool,
+    cleaned_up: bool,
+}
+
+impl IsolatedTestDb {
+    async fn create() -> Self {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:25432/postgres".to_string());
+
+        let mut rnd = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut rnd);
+        let db_name = format!("pa_test_storage_{}", hex::encode(rnd));
+
+        let admin_pool = connect_pool(&admin_url, 2)
+            .await
+            .expect("connect to PostgreSQL 17 admin DB");
+        sqlx::query(&format!("CREATE DATABASE {db_name}"))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test database");
+        admin_pool.close().await;
+
+        let mut db_url = Url::parse(&admin_url).expect("valid admin postgres URL");
+        db_url.set_path(&format!("/{db_name}"));
+
+        let pool = connect_pool(db_url.as_str(), 6)
+            .await
+            .expect("connect to isolated test database");
+
+        Self {
+            admin_url,
+            db_name,
+            pool,
+            cleaned_up: false,
+        }
+    }
+
+    async fn cleanup(mut self) {
+        self.cleaned_up = true;
+        self.pool.close().await;
+        if let Ok(admin_pool) = connect_pool(&self.admin_url, 2).await {
+            let _ = sqlx::query(&format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.db_name
+            ))
+            .execute(&admin_pool)
+            .await;
+            admin_pool.close().await;
+        }
+    }
+}
+
+impl Drop for IsolatedTestDb {
+    fn drop(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        let admin_url = self.admin_url.clone();
+        let db_name = self.db_name.clone();
+        let pool = self.pool.clone();
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async move {
+                    pool.close().await;
+                    if let Ok(admin_pool) = connect_pool(&admin_url, 1).await {
+                        let _ = sqlx::query(&format!(
+                            "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+                        ))
+                        .execute(&admin_pool)
+                        .await;
+                        admin_pool.close().await;
+                    }
+                });
+            }
+        })
+        .join();
+    }
+}
+
+async fn collect_stream_bytes(stream: ByteStream) -> Vec<u8> {
+    let chunks: Vec<Bytes> = stream.try_collect().await.expect("collect stream chunks");
+    let total: usize = chunks.iter().map(Bytes::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for c in chunks {
+        out.extend_from_slice(&c);
+    }
+    out
+}
+
+// ============================================================================
+// 1. Password Crypto Tests (Argon2id + Legacy Bcrypt Rehash Detection)
+// ============================================================================
+
+#[tokio::test]
+async fn argon2id_and_legacy_bcrypt_dual_stack_verification() {
+    let argon_hash = hash_password("pixel-arcade-2026!".to_string())
+        .await
+        .expect("argon2id hash");
+    assert!(
+        argon_hash.starts_with("$argon2id$"),
+        "expected $argon2id$ PHC prefix, got {argon_hash}"
+    );
+
+    let ok_argon = verify_password("pixel-arcade-2026!".to_string(), argon_hash.clone())
+        .await
+        .expect("verify argon2id");
+    assert_eq!(
+        ok_argon,
+        VerifyOutcome {
+            valid: true,
+            needs_rehash: false,
+        }
+    );
+
+    let bad_argon = verify_password("wrong-password".to_string(), argon_hash)
+        .await
+        .expect("verify wrong argon2id");
+    assert_eq!(
+        bad_argon,
+        VerifyOutcome {
+            valid: false,
+            needs_rehash: false,
+        }
+    );
+
+    // Legacy $2b$ Bcrypt hash -> valid login must signal needs_rehash = true
+    let bcrypt_2b = hash_password_bcrypt_cost("legacy-player-pass".to_string(), 4)
+        .await
+        .expect("bcrypt cost 4 hash");
+    assert!(bcrypt_2b.starts_with("$2b$04$"));
+
+    let ok_bcrypt = verify_password("legacy-player-pass".to_string(), bcrypt_2b.clone())
+        .await
+        .expect("verify bcrypt $2b$");
+    assert_eq!(
+        ok_bcrypt,
+        VerifyOutcome {
+            valid: true,
+            needs_rehash: true,
+        }
+    );
+
+    let bad_bcrypt = verify_password("incorrect".to_string(), bcrypt_2b.clone())
+        .await
+        .expect("verify wrong bcrypt");
+    assert_eq!(
+        bad_bcrypt,
+        VerifyOutcome {
+            valid: false,
+            needs_rehash: false,
+        }
+    );
+
+    // Legacy $2a$ and $2y$ prefixes (common in Node.js bcryptjs / PHP migrations)
+    let bcrypt_2a = bcrypt_2b.replacen("$2b$", "$2a$", 1);
+    let ok_2a = verify_password("legacy-player-pass".to_string(), bcrypt_2a)
+        .await
+        .expect("verify bcrypt $2a$");
+    assert_eq!(
+        ok_2a,
+        VerifyOutcome {
+            valid: true,
+            needs_rehash: true,
+        }
+    );
+
+    let bcrypt_2y = bcrypt_2b.replacen("$2b$", "$2y$", 1);
+    let ok_2y = verify_password("legacy-player-pass".to_string(), bcrypt_2y.clone())
+        .await
+        .expect("verify bcrypt $2y$");
+    assert_eq!(
+        ok_2y,
+        VerifyOutcome {
+            valid: true,
+            needs_rehash: true,
+        }
+    );
+    let bad_2y = verify_password("wrong-pass".to_string(), bcrypt_2y)
+        .await
+        .expect("verify wrong bcrypt $2y$");
+    assert_eq!(
+        bad_2y,
+        VerifyOutcome {
+            valid: false,
+            needs_rehash: false,
+        }
+    );
+
+    // Unrecognized hash format returns valid: false without panicking
+    let unknown = verify_password("secret".to_string(), "md5$deadbeef".to_string())
+        .await
+        .expect("verify unknown scheme");
+    assert_eq!(
+        unknown,
+        VerifyOutcome {
+            valid: false,
+            needs_rehash: false,
+        }
+    );
+}
+
+// ============================================================================
+// 2. LocalFsBlobStore Streaming CAS, Immediate Abort, Dedup & HTTP Range Tests
+// ============================================================================
+
+#[tokio::test]
+async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
+    let temp = TempDir::new().expect("tempdir");
+    let asset_root = temp.path().join("library-assets");
+    let saves_root = temp.path().join("saves");
+    let store = LocalFsBlobStore::with_saves_dir(&asset_root, &saves_root);
+
+    assert_eq!(store.backend_name(), "local");
+
+    // 1. Multi-chunk streaming CAS upload (> 128 KiB across chunks)
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    let expected_sha = sha256_hex(&payload);
+    let chunks: Vec<Result<Bytes, std::io::Error>> = payload
+        .chunks(25_000)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    let stream: ByteStream = Box::pin(stream::iter(chunks));
+
+    let stored = store
+        .put_cas_stream(stream, 200_000, Some("application/octet-stream"))
+        .await
+        .expect("put_cas_stream succeeds");
+
+    assert_eq!(stored.sha256, expected_sha);
+    assert_eq!(stored.size, 150_000);
+    assert_eq!(stored.storage_backend, "local");
+    assert_eq!(
+        stored.key,
+        format!("sha256/{}/{}", &expected_sha[..2], expected_sha)
+    );
+    assert!(store.key_exists(&stored.key).await.unwrap());
+    assert_eq!(
+        store
+            .redirect_download_url(&stored.key, Some("rom.zip"))
+            .unwrap(),
+        None
+    );
+
+    // Verify no leftover temp files in .tmp
+    let tmp_dir = asset_root.join(".tmp");
+    let leftover_count = std::fs::read_dir(&tmp_dir).unwrap().count();
+    assert_eq!(leftover_count, 0, "expected 0 leftover temp files");
+
+    // 2. Deduplication via put_cas_stream and put_cas_bytes
+    let dup_payload = Bytes::from(payload.clone());
+    let dup_stream: ByteStream = Box::pin(stream::once(async move { Ok(dup_payload) }));
+    let stored_dup = store
+        .put_cas_stream(dup_stream, 200_000, None)
+        .await
+        .expect("dedup stream upload");
+    assert_eq!(stored_dup, stored);
+    assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
+
+    let stored_bytes = store
+        .put_cas_bytes(Bytes::from(payload.clone()), Some(&expected_sha), None)
+        .await
+        .expect("dedup bytes upload");
+    assert_eq!(stored_bytes, stored);
+
+    // Hash mismatch rejected
+    let bad_sha = "0".repeat(64);
+    let mismatch = store
+        .put_cas_bytes(Bytes::from_static(b"hello"), Some(&bad_sha), None)
+        .await;
+    assert!(matches!(mismatch, Err(StorageError::HashMismatch { .. })));
+
+    // 3. Immediate stream abort & temp file cleanup when max_bytes is exceeded
+    let polled_chunks = Arc::new(AtomicUsize::new(0));
+    let polled_clone = Arc::clone(&polled_chunks);
+    let oversized_stream: ByteStream = Box::pin(stream::iter(0..10usize).map(move |_| {
+        polled_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(Bytes::from(vec![0xAB; 32 * 1024]))
+    }));
+
+    let abort_err = store
+        .put_cas_stream(oversized_stream, 70 * 1024, None)
+        .await
+        .expect_err("must reject stream exceeding 70 KiB");
+    assert!(matches!(
+        abort_err,
+        StorageError::PayloadTooLarge {
+            max_bytes: 71_680
+        }
+    ));
+    // 3 chunks * 32 KiB = 96 KiB > 70 KiB -> must stop immediately on chunk 3 and never poll chunks 4..10!
+    assert_eq!(
+        polled_chunks.load(Ordering::SeqCst),
+        3,
+        "stream must abort immediately as soon as max_bytes is exceeded"
+    );
+    assert_eq!(
+        std::fs::read_dir(&tmp_dir).unwrap().count(),
+        0,
+        "temp file must be deleted immediately on PayloadTooLarge"
+    );
+
+    // Also test abort AFTER >64 KiB has flushed past BufWriter into tokio::fs::File on Windows
+    let flushed_polled = Arc::new(AtomicUsize::new(0));
+    let flushed_polled_clone = Arc::clone(&flushed_polled);
+    let flushed_oversized_stream: ByteStream = Box::pin(stream::iter(0..10usize).map(move |_| {
+        flushed_polled_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(Bytes::from(vec![0xCD; 32 * 1024]))
+    }));
+    let flushed_abort_err = store
+        .put_cas_stream(flushed_oversized_stream, 100 * 1024, None)
+        .await
+        .expect_err("must reject stream exceeding 100 KiB after >64 KiB flush");
+    assert!(matches!(
+        flushed_abort_err,
+        StorageError::PayloadTooLarge {
+            max_bytes: 102_400
+        }
+    ));
+    assert_eq!(flushed_polled.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        std::fs::read_dir(&tmp_dir).unwrap().count(),
+        0,
+        "flushed temp file handle must close and unlink deterministically with 0 leftovers"
+    );
+
+    // 4. HTTP Range slices: 200 full, 206 bytes=10-19, 206 suffix bytes=-5, 416 out-of-range
+    let full_slice = store.open_range(&stored.key, None).await.expect("200 full");
+    assert!(!full_slice.is_partial);
+    assert_eq!(full_slice.total_size, 150_000);
+    assert_eq!(full_slice.start, 0);
+    assert_eq!(full_slice.end_inclusive, 149_999);
+    assert_eq!(full_slice.content_length, 150_000);
+    assert_eq!(collect_stream_bytes(full_slice.stream).await, payload);
+
+    let mid_slice = store
+        .open_range(&stored.key, Some("bytes=10-19"))
+        .await
+        .expect("206 bytes=10-19");
+    assert!(mid_slice.is_partial);
+    assert_eq!(mid_slice.total_size, 150_000);
+    assert_eq!(mid_slice.start, 10);
+    assert_eq!(mid_slice.end_inclusive, 19);
+    assert_eq!(mid_slice.content_length, 10);
+    assert_eq!(
+        collect_stream_bytes(mid_slice.stream).await,
+        &payload[10..=19]
+    );
+
+    let suffix_slice = store
+        .open_range(&stored.key, Some("bytes=-5"))
+        .await
+        .expect("206 suffix bytes=-5");
+    assert!(suffix_slice.is_partial);
+    assert_eq!(suffix_slice.start, 149_995);
+    assert_eq!(suffix_slice.end_inclusive, 149_999);
+    assert_eq!(suffix_slice.content_length, 5);
+    assert_eq!(
+        collect_stream_bytes(suffix_slice.stream).await,
+        &payload[149_995..]
+    );
+
+    let err_416 = match store
+        .open_range(&stored.key, Some("bytes=150000-150010"))
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("expected 416 out-of-range error"),
+    };
+    assert!(matches!(
+        err_416,
+        StorageError::RangeNotSatisfiable {
+            total_size: 150_000
+        }
+    ));
+
+    // 5. Keyed saves routing & path traversal protection
+    let save_key = "saves/42/abcdef0123/slot_0.state";
+    let save_len = store
+        .put_keyed_bytes(
+            save_key,
+            Bytes::from_static(b"SRAM_STATE_DATA"),
+            Some("application/octet-stream"),
+        )
+        .await
+        .expect("put_keyed_bytes");
+    assert_eq!(save_len, 15);
+    assert!(saves_root.join("42/abcdef0123/slot_0.state").is_file());
+    assert_eq!(
+        store.get_keyed_bytes(save_key).await.unwrap(),
+        Some(Bytes::from_static(b"SRAM_STATE_DATA"))
+    );
+    store.delete_key(save_key).await.expect("delete save key");
+    store
+        .delete_key(save_key)
+        .await
+        .expect("idempotent second delete");
+    assert!(!store.key_exists(save_key).await.unwrap());
+
+    for bad_key in [
+        "../escape",
+        "saves/../../escape",
+        "saves\\42\\slot0",
+        "/leading/slash",
+        "trailing/slash/",
+        "C:/windows/win.ini",
+    ] {
+        assert!(
+            matches!(
+                store.get_keyed_bytes(bad_key).await,
+                Err(StorageError::Validation(_))
+            ),
+            "expected Validation error for unsafe key: {bad_key}"
+        );
+    }
+}
+
+// ============================================================================
+// 3. Embedded Axum Mock S3 Server with Cryptographic AWS SigV4 Verification
+// ============================================================================
+
+#[derive(Default)]
+struct MockS3State {
+    access_key: String,
+    secret_key: String,
+    region: String,
+    objects: Mutex<HashMap<String, Bytes>>,
+    head_calls: AtomicUsize,
+    put_calls: AtomicUsize,
+    get_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
+    presigned_get_calls: AtomicUsize,
+}
+
+fn verify_header_sigv4(
+    state: &MockS3State,
+    method: &Method,
+    canonical_uri: &str,
+    headers: &HeaderMap,
+    actual_body_sha256: Option<&str>,
+) -> Result<(), String> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing Authorization header".to_string())?;
+    let rest = auth
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .ok_or_else(|| "not AWS4-HMAC-SHA256".to_string())?;
+
+    let mut cred = None;
+    let mut signed_headers_str = None;
+    let mut provided_sig = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("Credential=") {
+            cred = Some(v);
+        } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
+            signed_headers_str = Some(v);
+        } else if let Some(v) = part.strip_prefix("Signature=") {
+            provided_sig = Some(v);
+        }
+    }
+    let cred = cred.ok_or("missing Credential")?;
+    let signed_headers_str = signed_headers_str.ok_or("missing SignedHeaders")?;
+    let provided_sig = provided_sig.ok_or("missing Signature")?;
+
+    let amz_date = headers
+        .get("x-amz-date")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing x-amz-date")?;
+    let date_stamp = &amz_date[..8];
+    let expected_scope = format!("{date_stamp}/{}/s3/aws4_request", state.region);
+    let expected_cred = format!("{}/{expected_scope}", state.access_key);
+    if cred != expected_cred {
+        return Err(format!("credential mismatch: got {cred}, expected {expected_cred}"));
+    }
+
+    let payload_sha = headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing x-amz-content-sha256")?;
+    if let Some(actual_sha) = actual_body_sha256
+        && payload_sha != actual_sha
+    {
+        return Err(format!(
+            "x-amz-content-sha256 mismatch: header {payload_sha} != body {actual_sha}"
+        ));
+    }
+
+    let mut canonical_headers = String::new();
+    for h_name in signed_headers_str.split(';') {
+        let val = headers
+            .get(h_name)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("missing signed header {h_name}"))?;
+        canonical_headers.push_str(h_name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(val.trim());
+        canonical_headers.push('\n');
+    }
+
+    let canonical_request = format!(
+        "{}\n{}\n\n{}\n{}\n{}",
+        method.as_str(),
+        canonical_uri,
+        canonical_headers,
+        signed_headers_str,
+        payload_sha
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        expected_scope,
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let signing_key =
+        derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
+            .map_err(|e| e.to_string())?;
+    let expected_sig =
+        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?);
+
+    if provided_sig != expected_sig {
+        return Err(format!(
+            "signature mismatch: got {provided_sig}, expected {expected_sig}"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_presigned_get_sigv4(
+    state: &MockS3State,
+    canonical_uri: &str,
+    raw_query: &str,
+    headers: &HeaderMap,
+) -> Result<Option<String>, String> {
+    let parsed = Url::parse(&format!("http://localhost/?{raw_query}")).map_err(|e| e.to_string())?;
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut provided_sig = None;
+    let mut amz_date = None;
+    let mut credential = None;
+    let mut disposition = None;
+
+    for (k, v) in parsed.query_pairs() {
+        if k == "X-Amz-Signature" {
+            provided_sig = Some(v.into_owned());
+            continue;
+        }
+        if k == "X-Amz-Date" {
+            amz_date = Some(v.clone().into_owned());
+        } else if k == "X-Amz-Credential" {
+            credential = Some(v.clone().into_owned());
+        } else if k == "response-content-disposition" {
+            disposition = Some(v.clone().into_owned());
+        }
+        params.push((aws_uri_encode(&k, true), aws_uri_encode(&v, true)));
+    }
+
+    let provided_sig = provided_sig.ok_or("missing X-Amz-Signature")?;
+    let amz_date = amz_date.ok_or("missing X-Amz-Date")?;
+    let credential = credential.ok_or("missing X-Amz-Credential")?;
+    let date_stamp = &amz_date[..8];
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", state.region);
+    if credential != format!("{}/{scope}", state.access_key) {
+        return Err("presigned credential mismatch".into());
+    }
+
+    params.sort();
+    let canonical_query = params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing Host header")?;
+    let canonical_request = format!(
+        "GET\n{}\n{}\nhost:{}\n\nhost\n{}",
+        canonical_uri, canonical_query, host, UNSIGNED_PAYLOAD
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        scope,
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let signing_key =
+        derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
+            .map_err(|e| e.to_string())?;
+    let expected_sig =
+        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?);
+
+    if provided_sig != expected_sig {
+        return Err(format!(
+            "presigned signature mismatch: got {provided_sig}, expected {expected_sig}"
+        ));
+    }
+    Ok(disposition)
+}
+
+async fn mock_s3_handler(
+    State(state): State<Arc<MockS3State>>,
+    method: Method,
+    AxumPath((bucket, key)): AxumPath<(String, String)>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let encoded_key = key
+        .split('/')
+        .map(|s| aws_uri_encode(s, true))
+        .collect::<Vec<_>>()
+        .join("/");
+    let canonical_uri = format!("/{}/{}", aws_uri_encode(&bucket, true), encoded_key);
+    let store_key = format!("{bucket}/{key}");
+
+    let is_presigned = raw_query
+        .as_deref()
+        .is_some_and(|q| q.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+
+    let mut response_disposition: Option<String> = None;
+    if is_presigned && method == Method::GET {
+        state.presigned_get_calls.fetch_add(1, Ordering::SeqCst);
+        match verify_presigned_get_sigv4(
+            &state,
+            &canonical_uri,
+            raw_query.as_deref().unwrap_or_default(),
+            &headers,
+        ) {
+            Ok(disp) => response_disposition = disp,
+            Err(err) => {
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Body::from(err))
+                    .unwrap();
+            }
+        }
+    } else {
+        let body_sha = sha256_hex(&body);
+        if let Err(err) =
+            verify_header_sigv4(&state, &method, &canonical_uri, &headers, Some(&body_sha))
+        {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::from(err))
+                .unwrap();
+        }
+    }
+
+    match method {
+        Method::HEAD => {
+            state.head_calls.fetch_add(1, Ordering::SeqCst);
+            let objects = state.objects.lock().unwrap();
+            if let Some(data) = objects.get(&store_key) {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, data.len().to_string())
+                    .body(Body::empty())
+                    .unwrap()
+            } else {
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        }
+        Method::PUT => {
+            state.put_calls.fetch_add(1, Ordering::SeqCst);
+            state.objects.lock().unwrap().insert(store_key, body);
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::empty())
+                .unwrap()
+        }
+        Method::GET => {
+            if !is_presigned {
+                state.get_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            let data = {
+                let objects = state.objects.lock().unwrap();
+                objects.get(&store_key).cloned()
+            };
+            let Some(data) = data else {
+                return Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap();
+            };
+
+            let total = data.len() as u64;
+            if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                match parse_http_range(range_hdr, total) {
+                    Ok((start, end)) => {
+                        let slice = data.slice((start as usize)..=(end as usize));
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                    Err(_) => {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                }
+            }
+
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, total.to_string());
+            if let Some(disp) = response_disposition {
+                builder = builder.header(header::CONTENT_DISPOSITION, disp);
+            }
+            builder.body(Body::from(data)).unwrap()
+        }
+        Method::DELETE => {
+            state.delete_calls.fetch_add(1, Ordering::SeqCst);
+            state.objects.lock().unwrap().remove(&store_key);
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap()
+        }
+        _ => Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .body(Body::empty())
+            .unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
+    let state = Arc::new(MockS3State {
+        access_key: "pa-test-access".to_string(),
+        secret_key: "pa-test-secret-key-2026".to_string(),
+        region: "auto".to_string(),
+        ..Default::default()
+    });
+
+    let app = Router::new()
+        .route("/{bucket}/{*key}", any(mock_s3_handler))
+        .with_state(Arc::clone(&state));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local mock S3 server");
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let staging_dir = TempDir::new().expect("s3 staging tempdir");
+    let base_config = S3Config {
+        endpoint: format!("http://{addr}"),
+        region: "auto".to_string(),
+        bucket: "pixel-arcade-bucket".to_string(),
+        access_key: "pa-test-access".to_string(),
+        secret_key: "pa-test-secret-key-2026".to_string(),
+        public_base_url: None,
+        presign_ttl_secs: 900,
+        force_path_style: true,
+    };
+    let s3_store = S3BlobStore::with_temp_dir(base_config.clone(), staging_dir.path())
+        .expect("create S3BlobStore");
+
+    assert_eq!(s3_store.backend_name(), "s3");
+
+    // 1. Streaming CAS upload -> HEAD (404) + SigV4 PUT (200) + staging temp cleanup
+    let payload: Vec<u8> = (0..100_000).map(|i| ((i * 7) % 256) as u8).collect();
+    let expected_sha = sha256_hex(&payload);
+    let stream1: ByteStream = Box::pin(stream::iter(
+        payload
+            .chunks(16_384)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect::<Vec<_>>(),
+    ));
+
+    let cas1 = s3_store
+        .put_cas_stream(stream1, 150_000, Some("application/zip"))
+        .await
+        .expect("S3 put_cas_stream");
+    assert_eq!(cas1.sha256, expected_sha);
+    assert_eq!(cas1.size, 100_000);
+    assert_eq!(cas1.storage_backend, "s3");
+    assert_eq!(state.head_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.put_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_dir(staging_dir.path()).unwrap().count(),
+        0,
+        "S3 staging temp file must be cleaned up after upload"
+    );
+
+    // 2. HEAD deduplication: second upload of identical stream skips PUT!
+    let dup_s3_payload = Bytes::from(payload.clone());
+    let stream2: ByteStream = Box::pin(stream::once(async move { Ok(dup_s3_payload) }));
+    let cas2 = s3_store
+        .put_cas_stream(stream2, 150_000, Some("application/zip"))
+        .await
+        .expect("S3 dedup put_cas_stream");
+    assert_eq!(cas2, cas1);
+    assert_eq!(state.head_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.put_calls.load(Ordering::SeqCst),
+        1,
+        "second CAS upload must deduplicate via HEAD without issuing PUT"
+    );
+
+    // 3. Immediate stream abort on S3BlobStore when exceeding max_bytes (0 HEAD/PUT, 0 temp files)
+    let head_before = state.head_calls.load(Ordering::SeqCst);
+    let put_before = state.put_calls.load(Ordering::SeqCst);
+    let s3_polled = Arc::new(AtomicUsize::new(0));
+    let s3_polled_clone = Arc::clone(&s3_polled);
+    let s3_oversized: ByteStream = Box::pin(stream::iter(0..8usize).map(move |_| {
+        s3_polled_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(Bytes::from(vec![0xEF; 32 * 1024]))
+    }));
+    let s3_abort = s3_store
+        .put_cas_stream(s3_oversized, 100 * 1024, Some("application/zip"))
+        .await
+        .expect_err("S3 put_cas_stream must abort immediately over max_bytes");
+    assert!(matches!(
+        s3_abort,
+        StorageError::PayloadTooLarge {
+            max_bytes: 102_400
+        }
+    ));
+    assert_eq!(s3_polled.load(Ordering::SeqCst), 4);
+    assert_eq!(state.head_calls.load(Ordering::SeqCst), head_before);
+    assert_eq!(state.put_calls.load(Ordering::SeqCst), put_before);
+    assert_eq!(
+        std::fs::read_dir(staging_dir.path()).unwrap().count(),
+        0,
+        "S3 staging temp file must be deleted immediately on oversized stream abort"
+    );
+
+    // 4. Range GET via S3BlobStore (200 full, 206 partial, 206 open-ended, 206 suffix, 416 out-of-range)
+    let full_s3 = s3_store
+        .open_range(&cas1.key, None)
+        .await
+        .expect("S3 200 full");
+    assert!(!full_s3.is_partial);
+    assert_eq!(full_s3.start, 0);
+    assert_eq!(full_s3.end_inclusive, 99_999);
+    assert_eq!(full_s3.content_length, 100_000);
+    assert_eq!(full_s3.total_size, 100_000);
+    assert_eq!(collect_stream_bytes(full_s3.stream).await, payload);
+
+    let open_from_s3 = s3_store
+        .open_range(&cas1.key, Some("bytes=99990-"))
+        .await
+        .expect("S3 206 open-ended range");
+    assert!(open_from_s3.is_partial);
+    assert_eq!(open_from_s3.start, 99_990);
+    assert_eq!(open_from_s3.end_inclusive, 99_999);
+    assert_eq!(open_from_s3.content_length, 10);
+    assert_eq!(
+        collect_stream_bytes(open_from_s3.stream).await,
+        &payload[99_990..]
+    );
+
+    let partial = s3_store
+        .open_range(&cas1.key, Some("bytes=10-19"))
+        .await
+        .expect("S3 206 range");
+    assert!(partial.is_partial);
+    assert_eq!(partial.start, 10);
+    assert_eq!(partial.end_inclusive, 19);
+    assert_eq!(partial.total_size, 100_000);
+    assert_eq!(
+        collect_stream_bytes(partial.stream).await,
+        &payload[10..=19]
+    );
+
+    let suffix = s3_store
+        .open_range(&cas1.key, Some("bytes=-5"))
+        .await
+        .expect("S3 suffix range");
+    assert_eq!(
+        collect_stream_bytes(suffix.stream).await,
+        &payload[99_995..]
+    );
+
+    let s3_416 = match s3_store
+        .open_range(&cas1.key, Some("bytes=200000-200010"))
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("expected S3 416"),
+    };
+    assert!(matches!(
+        s3_416,
+        StorageError::RangeNotSatisfiable {
+            total_size: 100_000
+        }
+    ));
+
+    // 4. Presigned GET URL generation & live HTTP verification against mock S3 server
+    let presigned_url = s3_store
+        .redirect_download_url(&cas1.key, Some("mslug.zip"))
+        .expect("presign URL")
+        .expect("Some(presigned_url)");
+    assert!(presigned_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+    assert!(presigned_url.contains("X-Amz-Expires=900"));
+    assert!(presigned_url.contains("response-content-disposition="));
+
+    let presigned_resp = reqwest::get(&presigned_url)
+        .await
+        .expect("fetch presigned S3 URL");
+    assert_eq!(presigned_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        presigned_resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "inline; filename=\"mslug.zip\""
+    );
+    assert_eq!(presigned_resp.bytes().await.unwrap().as_ref(), &payload[..]);
+    assert_eq!(state.presigned_get_calls.load(Ordering::SeqCst), 1);
+
+    // 5. CDN public_base_url redirect mode
+    let mut cdn_cfg = base_config.clone();
+    cdn_cfg.public_base_url = Some("https://cdn.pixel-arcade.example/assets/".to_string());
+    let cdn_store = S3BlobStore::with_temp_dir(cdn_cfg, staging_dir.path()).unwrap();
+    let cdn_url = cdn_store
+        .redirect_download_url(&cas1.key, Some("mslug.zip"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cdn_url,
+        format!("https://cdn.pixel-arcade.example/assets/{}", cas1.key)
+    );
+
+    // 6. Keyed bytes CRUD over S3
+    let save_key = "saves/7/fp123/slot_1.state";
+    s3_store
+        .put_keyed_bytes(save_key, Bytes::from_static(b"SAVE_S3_V1"), None)
+        .await
+        .expect("S3 put_keyed_bytes");
+    assert!(s3_store.key_exists(save_key).await.unwrap());
+    assert_eq!(
+        s3_store.get_keyed_bytes(save_key).await.unwrap(),
+        Some(Bytes::from_static(b"SAVE_S3_V1"))
+    );
+    s3_store
+        .delete_key(save_key)
+        .await
+        .expect("S3 delete_key");
+    assert!(!s3_store.key_exists(save_key).await.unwrap());
+
+    server_handle.abort();
+}
+
+// ============================================================================
+// 4. Live PostgreSQL 17 Migrations, Admin Bootstrap, Asset Refs & Builtin Core Seeder
+// ============================================================================
+
+#[tokio::test]
+async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
+    let db = IsolatedTestDb::create().await;
+
+    // Concurrent + repeated run_migrations calls must be 100% idempotent
+    tokio::try_join!(run_migrations(&db.pool), run_migrations(&db.pool))
+        .expect("concurrent run_migrations");
+    run_migrations(&db.pool)
+        .await
+        .expect("second run_migrations idempotent");
+
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    // 16 schema tables + _pa_migrations = 17
+    assert_eq!(table_count, 17);
+
+    // Initial admin bootstrap when users table is empty
+    ensure_initial_admin(&db.pool, "admin", "SuperSecret!123")
+        .await
+        .expect("bootstrap initial admin");
+    // Second call with different credentials must be a no-op because users count > 0
+    ensure_initial_admin(&db.pool, "intruder", "OtherPass!456")
+        .await
+        .expect("idempotent ensure_initial_admin");
+
+    let users: Vec<(i64, String, String, String, i16)> = sqlx::query_as(
+        "SELECT id, username, password_hash, role, status FROM users",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(users.len(), 1);
+    let (admin_id, username, pw_hash, role, status) = &users[0];
+    assert_eq!(username, "admin");
+    assert_eq!(role, "admin");
+    assert_eq!(*status, 1);
+    assert!(pw_hash.starts_with("$argon2id$"));
+    assert!(
+        verify_password("SuperSecret!123".to_string(), pw_hash.clone())
+            .await
+            .unwrap()
+            .valid
+    );
+
+    // ensure_asset_record idempotency, conflict detection (without aborting transaction!), and reference counting
+    let sha_a = "a".repeat(64);
+    let path_a = format!("sha256/aa/{sha_a}");
+    let mut tx = db.pool.begin().await.unwrap();
+    let asset_a1 = ensure_asset_record(
+        &mut *tx,
+        "rom_archive",
+        "local",
+        &path_a,
+        Some("application/zip"),
+        4096,
+        &sha_a,
+    )
+    .await
+    .expect("insert asset_a");
+    let asset_a2 = ensure_asset_record(
+        &mut *tx,
+        "rom_archive",
+        "local",
+        &path_a,
+        Some("application/zip"),
+        4096,
+        &sha_a,
+    )
+    .await
+    .expect("idempotent ensure_asset_record");
+    assert_eq!(asset_a1.id, asset_a2.id);
+    assert_eq!(asset_a1.sha256, sha_a);
+
+    // Kind conflict rejected WITHOUT poisoning the open transaction!
+    let kind_conflict = ensure_asset_record(
+        &mut *tx,
+        "bios",
+        "local",
+        &path_a,
+        Some("application/octet-stream"),
+        4096,
+        &sha_a,
+    )
+    .await;
+    assert!(matches!(kind_conflict, Err(StorageError::Conflict(_))));
+    assert_eq!(count_asset_references(&mut *tx, asset_a1.id).await.unwrap(), 0);
+    tx.commit().await.expect("transaction remains healthy");
+
+    // Create core + rom + rom_build + rom_asset_ref + build_validation_run referencing assets
+    let sha_js = "b".repeat(64);
+    let sha_wasm = "c".repeat(64);
+    let sha_bios_member = "d".repeat(64);
+    let sha_thumb = "e".repeat(64);
+    let js_asset = ensure_asset_record(
+        &db.pool,
+        "core_js",
+        "local",
+        &format!("sha256/bb/{sha_js}"),
+        Some("text/javascript"),
+        100,
+        &sha_js,
+    )
+    .await
+    .unwrap();
+    let wasm_asset = ensure_asset_record(
+        &db.pool,
+        "core_wasm",
+        "local",
+        &format!("sha256/cc/{sha_wasm}"),
+        Some("application/wasm"),
+        200,
+        &sha_wasm,
+    )
+    .await
+    .unwrap();
+    let bios_member_asset = ensure_asset_record(
+        &db.pool,
+        "bios",
+        "local",
+        &format!("sha256/dd/{sha_bios_member}"),
+        Some("application/octet-stream"),
+        512,
+        &sha_bios_member,
+    )
+    .await
+    .unwrap();
+    let thumb_asset = ensure_asset_record(
+        &db.pool,
+        "thumbnail",
+        "local",
+        &format!("sha256/ee/{sha_thumb}"),
+        Some("image/png"),
+        300,
+        &sha_thumb,
+    )
+    .await
+    .unwrap();
+
+    let prov = serde_json::json!({
+        "schemaVersion": 1,
+        "kind": "builtin-core-seed-v1",
+        "bios": {
+            "members": [
+                { "fileName": "neogeo.zip", "assetId": bios_member_asset.id }
+            ]
+        }
+    });
+    let core_fp = "f".repeat(64);
+    let core_id: i64 = sqlx::query_scalar(
+        "INSERT INTO core_artifacts (
+            core_name, display_version, source_commit,
+            js_asset_id, js_sha256, wasm_asset_id, wasm_sha256,
+            artifact_fingerprint, provenance_json, is_enabled
+        ) VALUES ('fbneo', 'v1', 'builtin-seed', $1, $2, $3, $4, $5, $6, TRUE)
+        RETURNING id",
+    )
+    .bind(js_asset.id)
+    .bind(&sha_js)
+    .bind(wasm_asset.id)
+    .bind(&sha_wasm)
+    .bind(&core_fp)
+    .bind(sqlx::types::Json(&prov))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let rom_id: i64 = sqlx::query_scalar(
+        "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, set_name_normalized)
+         VALUES ($1, 'Metal Slug', 'arcade', 'mslug.zip', $2, 4096, 'mslug')
+         RETURNING id",
+    )
+    .bind(*admin_id)
+    .bind(&path_a)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let build_fp = "1".repeat(64);
+    let manifest_sha = "2".repeat(64);
+    let build_id: i64 = sqlx::query_scalar(
+        "INSERT INTO rom_builds (
+            rom_id, core_artifact_id, archive_asset_id, archive_sha256,
+            content_manifest_sha256, build_fingerprint, static_status, archive_layout
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'complete', 'standalone')
+        RETURNING id",
+    )
+    .bind(rom_id)
+    .bind(core_id)
+    .bind(asset_a1.id)
+    .bind(&sha_a)
+    .bind(&manifest_sha)
+    .bind(&build_fp)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rom_asset_refs (rom_id, asset_id, match_kind) VALUES ($1, $2, 'exact')",
+    )
+    .bind(rom_id)
+    .bind(thumb_asset.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO build_validation_runs (
+            rom_build_id, browser_sha256, harness_version, core_artifact_fingerprint,
+            result, frame_asset_id
+        ) VALUES ($1, $2, 'v1', $3, 'passed', $4)",
+    )
+    .bind(build_id)
+    .bind("3".repeat(64))
+    .bind(&core_fp)
+    .bind(thumb_asset.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(count_asset_references(&db.pool, js_asset.id).await.unwrap(), 1);
+    assert_eq!(
+        count_asset_references(&db.pool, bios_member_asset.id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(count_asset_references(&db.pool, asset_a1.id).await.unwrap(), 1);
+    assert_eq!(
+        count_asset_references(&db.pool, thumb_asset.id)
+            .await
+            .unwrap(),
+        2
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn seed_builtin_cores_fixture_and_real_data_idempotency() {
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let blob_store = LocalFsBlobStore::new(temp.path().join("cas"));
+    let cores_dir = temp.path().join("cores");
+    let bios_dir = temp.path().join("bios");
+    std::fs::create_dir_all(&cores_dir).unwrap();
+    std::fs::create_dir_all(bios_dir.join("arcade")).unwrap();
+
+    // Write CRLF JS + raw WASM for fbneo (has arcade BIOS) and snes9x (no BIOS)
+    std::fs::write(
+        cores_dir.join("fbneo.js"),
+        b"console.log('fbneo');\r\nexport default 1;\r\n",
+    )
+    .unwrap();
+    std::fs::write(cores_dir.join("fbneo.wasm"), b"\0asm\x01\x00\x00\x00FBNEO").unwrap();
+
+    std::fs::write(cores_dir.join("snes9x.js"), b"console.log('snes9x');\r\n").unwrap();
+    std::fs::write(cores_dir.join("snes9x.wasm"), b"\0asm\x01\x00\x00\x00SNES").unwrap();
+
+    // BIOS files + ignored dotfiles / Thumbs.db / desktop.ini
+    std::fs::write(bios_dir.join("arcade/neogeo.zip"), b"NEOGEO_BIOS_V1").unwrap();
+    std::fs::write(bios_dir.join("arcade/.DS_Store"), b"ignored").unwrap();
+    std::fs::write(bios_dir.join("arcade/Thumbs.db"), b"ignored").unwrap();
+    std::fs::write(bios_dir.join("arcade/desktop.ini"), b"ignored").unwrap();
+
+    // First seed -> seeds fbneo and snes9x
+    let seeded_first = seed_builtin_cores(&db.pool, &blob_store, &cores_dir, &bios_dir)
+        .await
+        .expect("first seed_builtin_cores");
+    assert_eq!(seeded_first, vec!["fbneo".to_string(), "snes9x".to_string()]);
+
+    // Verify CRLF -> LF normalization was applied to fbneo.js
+    let expected_lf_js = b"console.log('fbneo');\nexport default 1;\n";
+    let expected_js_sha = sha256_hex(expected_lf_js);
+    let fbneo_row: (String, Option<String>, serde_json::Value) = sqlx::query_as(
+        "SELECT js_sha256, bios_manifest_sha256, provenance_json
+         FROM core_artifacts
+         WHERE core_name = 'fbneo' AND is_enabled = TRUE",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(fbneo_row.0.trim(), expected_js_sha);
+    assert!(fbneo_row.1.is_some());
+    assert_eq!(fbneo_row.2["kind"], "builtin-core-seed-v1");
+    let members = fbneo_row.2["bios"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["fileName"], "neogeo.zip");
+    let bios_asset_id = members[0]["assetId"].as_i64().unwrap();
+    assert_eq!(
+        count_asset_references(&db.pool, bios_asset_id).await.unwrap(),
+        1
+    );
+
+    // Second seed -> 100% idempotent (returns empty Vec, no duplicate rows)
+    let seeded_second = seed_builtin_cores(&db.pool, &blob_store, &cores_dir, &bios_dir)
+        .await
+        .expect("second seed_builtin_cores");
+    assert!(seeded_second.is_empty());
+
+    // Adding a second BIOS file triggers re-seed ONLY for fbneo, rotating enabled row cleanly
+    std::fs::write(bios_dir.join("arcade/pgm.zip"), b"PGM_BIOS_V1").unwrap();
+    let seeded_third = seed_builtin_cores(&db.pool, &blob_store, &cores_dir, &bios_dir)
+        .await
+        .expect("third seed after BIOS addition");
+    assert_eq!(seeded_third, vec!["fbneo".to_string()]);
+
+    let enabled_fbneo_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM core_artifacts WHERE core_name = 'fbneo' AND is_enabled = TRUE",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(enabled_fbneo_count, 1);
+
+    // Audited non-builtin-seed core is never touched even if BIOS changes again
+    sqlx::query("UPDATE core_artifacts SET source_commit = 'audited-lock-v1' WHERE core_name = 'fbneo' AND is_enabled = TRUE")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    std::fs::write(bios_dir.join("arcade/skns.zip"), b"SKNS_BIOS").unwrap();
+    let seeded_fourth = seed_builtin_cores(&db.pool, &blob_store, &cores_dir, &bios_dir)
+        .await
+        .expect("fourth seed respects audited core");
+    assert!(seeded_fourth.is_empty());
+
+    db.cleanup().await;
+
+    // Also test seeding real workspace data/cores + data/bios into a fresh DB if present
+    let real_cores = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cores");
+    let real_bios = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bios");
+    if real_cores.is_dir() && real_bios.is_dir() {
+        let db_real = IsolatedTestDb::create().await;
+        run_migrations(&db_real.pool).await.unwrap();
+        let real_temp = TempDir::new().unwrap();
+        let real_store = LocalFsBlobStore::new(real_temp.path().join("real-cas"));
+
+        let seeded_all = seed_builtin_cores(&db_real.pool, &real_store, &real_cores, &real_bios)
+            .await
+            .expect("seed all 18 real builtin cores");
+        assert_eq!(seeded_all.len(), 18);
+
+        let hot_start = std::time::Instant::now();
+        let seeded_again = seed_builtin_cores(&db_real.pool, &real_store, &real_cores, &real_bios)
+            .await
+            .expect("idempotent second run on real cores");
+        let hot_elapsed = hot_start.elapsed();
+        assert!(seeded_again.is_empty());
+        assert!(
+            hot_elapsed < std::time::Duration::from_secs(1),
+            "expected fast hot re-run on 18 WASM cores, took {hot_elapsed:?}"
+        );
+
+        db_real.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.expect("run 0001_init.sql");
+
+    // 1. Confirm live PostgreSQL 17+ engine & pg_trgm GIN indexes
+    let version_num_str: String = sqlx::query_scalar("SHOW server_version_num")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let version_num: i64 = version_num_str.parse().unwrap();
+    assert!(
+        version_num >= 170_000,
+        "expected PostgreSQL 17+, got server_version_num={version_num}"
+    );
+
+    let trgm_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes
+         WHERE schemaname = 'public' AND indexname IN ('idx_roms_title_trgm', 'idx_roms_set_trgm')
+         ORDER BY indexname",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        trgm_indexes,
+        vec![
+            "idx_roms_set_trgm".to_string(),
+            "idx_roms_title_trgm".to_string()
+        ]
+    );
+
+    // 2. Verify users.quota_bytes & users.used_bytes defaults and non-negative CHECK constraints
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, password_hash, role, quota_bytes)
+         VALUES ('player1', '$argon2id$v=19$m=19456,t=2,p=1$dummy$dummy', 'user', 104857600)
+         RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let (quota_bytes, used_bytes): (Option<i64>, i64) =
+        sqlx::query_as("SELECT quota_bytes, used_bytes FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(quota_bytes, Some(104_857_600));
+    assert_eq!(used_bytes, 0);
+
+    // Negative quota_bytes and negative used_bytes must be rejected by CHECK constraints
+    let neg_quota = sqlx::query("UPDATE users SET quota_bytes = -1 WHERE id = $1")
+        .bind(user_id)
+        .execute(&db.pool)
+        .await;
+    assert!(neg_quota.is_err(), "negative quota_bytes must fail CHECK");
+
+    let neg_used = sqlx::query("UPDATE users SET used_bytes = -1 WHERE id = $1")
+        .bind(user_id)
+        .execute(&db.pool)
+        .await;
+    assert!(neg_used.is_err(), "negative used_bytes must fail CHECK");
+
+    // 3. Setup assets, core_artifacts, two ROMs, builds, and asset_refs to verify pg_trgm + composite ownership FKs
+    let sha1 = "1".repeat(64);
+    let sha2 = "2".repeat(64);
+    let sha3 = "3".repeat(64);
+    let asset_js = ensure_asset_record(
+        &db.pool,
+        "core_js",
+        "local",
+        &format!("sha256/11/{sha1}"),
+        Some("text/javascript"),
+        100,
+        &sha1,
+    )
+    .await
+    .unwrap();
+    let asset_wasm = ensure_asset_record(
+        &db.pool,
+        "core_wasm",
+        "local",
+        &format!("sha256/22/{sha2}"),
+        Some("application/wasm"),
+        200,
+        &sha2,
+    )
+    .await
+    .unwrap();
+    let asset_zip = ensure_asset_record(
+        &db.pool,
+        "rom_archive",
+        "local",
+        &format!("sha256/33/{sha3}"),
+        Some("application/zip"),
+        4096,
+        &sha3,
+    )
+    .await
+    .unwrap();
+
+    let core_fp = "4".repeat(64);
+    let core_id: i64 = sqlx::query_scalar(
+        "INSERT INTO core_artifacts (
+            core_name, display_version, source_commit,
+            js_asset_id, js_sha256, wasm_asset_id, wasm_sha256,
+            artifact_fingerprint, is_enabled
+        ) VALUES ('fbneo', 'v1', 'builtin-seed', $1, $2, $3, $4, $5, TRUE)
+        RETURNING id",
+    )
+    .bind(asset_js.id)
+    .bind(&sha1)
+    .bind(asset_wasm.id)
+    .bind(&sha2)
+    .bind(&core_fp)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let rom_a: i64 = sqlx::query_scalar(
+        "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, is_public, set_name_normalized)
+         VALUES ($1, '合金弹头 X · Metal Slug X', 'arcade', 'mslugx.zip', $2, 4096, TRUE, 'mslugx')
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(&asset_zip.file_path)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let rom_b: i64 = sqlx::query_scalar(
+        "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, is_public, set_name_normalized)
+         VALUES ($1, '拳皇 97 · King of Fighters 97', 'arcade', 'kof97.zip', $2, 4096, TRUE, 'kof97')
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(&asset_zip.file_path)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Bilingual pg_trgm search query
+    let matched_cn: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM roms WHERE title ILIKE '%合金弹头%'")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(matched_cn, vec![rom_a]);
+
+    let matched_trgm: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM roms WHERE similarity(title, 'Metal Slug') > 0.2")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(matched_trgm, vec![rom_a]);
+
+    let build_fp_a = "5".repeat(64);
+    let build_fp_b = "6".repeat(64);
+    let manifest_sha = "7".repeat(64);
+    let build_a: i64 = sqlx::query_scalar(
+        "INSERT INTO rom_builds (
+            rom_id, core_artifact_id, archive_asset_id, archive_sha256,
+            content_manifest_sha256, build_fingerprint, static_status, archive_layout
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'complete', 'standalone')
+        RETURNING id",
+    )
+    .bind(rom_a)
+    .bind(core_id)
+    .bind(asset_zip.id)
+    .bind(&sha3)
+    .bind(&manifest_sha)
+    .bind(&build_fp_a)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let build_b: i64 = sqlx::query_scalar(
+        "INSERT INTO rom_builds (
+            rom_id, core_artifact_id, archive_asset_id, archive_sha256,
+            content_manifest_sha256, build_fingerprint, static_status, archive_layout
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'complete', 'standalone')
+        RETURNING id",
+    )
+    .bind(rom_b)
+    .bind(core_id)
+    .bind(asset_zip.id)
+    .bind(&sha3)
+    .bind(&manifest_sha)
+    .bind(&build_fp_b)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let ref_b: i64 = sqlx::query_scalar(
+        "INSERT INTO rom_asset_refs (rom_id, asset_id, match_kind)
+         VALUES ($1, $2, 'exact') RETURNING id",
+    )
+    .bind(rom_b)
+    .bind(asset_zip.id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Same-ROM active_build_id succeeds; cross-ROM active_build_id & active_thumbnail_ref_id fail composite FK
+    sqlx::query("UPDATE roms SET active_build_id = $1 WHERE id = $2")
+        .bind(build_a)
+        .bind(rom_a)
+        .execute(&db.pool)
+        .await
+        .expect("matching active_build_id ownership succeeds");
+
+    let cross_build_fk = sqlx::query("UPDATE roms SET active_build_id = $1 WHERE id = $2")
+        .bind(build_b)
+        .bind(rom_a)
+        .execute(&db.pool)
+        .await;
+    assert!(
+        cross_build_fk.is_err(),
+        "roms_active_build_ownership_fk must reject build belonging to another ROM"
+    );
+
+    let cross_thumb_fk =
+        sqlx::query("UPDATE roms SET active_thumbnail_ref_id = $1 WHERE id = $2")
+            .bind(ref_b)
+            .bind(rom_a)
+            .execute(&db.pool)
+            .await;
+    assert!(
+        cross_thumb_fk.is_err(),
+        "roms_active_thumbnail_ownership_fk must reject asset_ref belonging to another ROM"
+    );
+
+    // 4. save_states (user_id, rom_build_id, slot) unique constraint + ON CONFLICT upsert + slot=-1 SRAM + ownership FK
+    for (slot, size) in [(-1_i16, 8192_i64), (0_i16, 65536_i64), (0_i16, 70000_i64)] {
+        sqlx::query(
+            "INSERT INTO save_states (
+                user_id, rom_id, rom_build_id, build_fingerprint,
+                core_artifact_fingerprint, content_manifest_sha256,
+                slot, storage_backend, file_path, file_size
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'local', $8, $9)
+            ON CONFLICT (user_id, rom_build_id, slot) DO UPDATE
+            SET file_size = EXCLUDED.file_size, updated_at = NOW()",
+        )
+        .bind(user_id)
+        .bind(rom_a)
+        .bind(build_a)
+        .bind(&build_fp_a)
+        .bind(&core_fp)
+        .bind(&manifest_sha)
+        .bind(slot)
+        .bind(format!("saves/{user_id}/{build_fp_a}/slot_{slot}.state"))
+        .bind(size)
+        .execute(&db.pool)
+        .await
+        .expect("atomic save_states upsert");
+    }
+
+    let saves: Vec<(i16, i64)> = sqlx::query_as(
+        "SELECT slot, file_size FROM save_states
+         WHERE user_id = $1 AND rom_build_id = $2 ORDER BY slot",
+    )
+    .bind(user_id)
+    .bind(build_a)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(saves, vec![(-1, 8192), (0, 70000)]);
+
+    // Cross-ROM save_state and room must be rejected by composite ownership FKs
+    let cross_save_fk = sqlx::query(
+        "INSERT INTO save_states (
+            user_id, rom_id, rom_build_id, build_fingerprint,
+            core_artifact_fingerprint, content_manifest_sha256,
+            slot, storage_backend, file_path, file_size
+        ) VALUES ($1, $2, $3, $4, $5, $6, 1, 'local', 'saves/bad', 10)",
+    )
+    .bind(user_id)
+    .bind(rom_a)
+    .bind(build_b)
+    .bind(&build_fp_b)
+    .bind(&core_fp)
+    .bind(&manifest_sha)
+    .execute(&db.pool)
+    .await;
+    assert!(
+        cross_save_fk.is_err(),
+        "save_states_build_ownership_fk must reject mismatched (rom_build_id, rom_id)"
+    );
+
+    let cross_room_fk = sqlx::query(
+        "INSERT INTO rooms (code, host_user_id, rom_id, rom_build_id, name)
+         VALUES ('BAD001', $1, $2, $3, 'Invalid Ownership Room')",
+    )
+    .bind(user_id)
+    .bind(rom_a)
+    .bind(build_b)
+    .execute(&db.pool)
+    .await;
+    assert!(
+        cross_room_fk.is_err(),
+        "rooms_build_ownership_fk must reject mismatched (rom_build_id, rom_id)"
+    );
+
+    db.cleanup().await;
+}

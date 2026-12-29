@@ -1,0 +1,21 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.wasm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.zip binary
+*.rom binary
+*.bin binary
+*.chd binary
+*.pbp binary
+*.iso binary
+*.state binary
+
+contracts/arcade-import/*.json text eol=lf
+contracts/arcade-import/SHA256SUMS.txt text eol=lf
+migrations/*.sql text eol=lf
+data/cores/*.js text eol=lf
+data/cores/fbalpha2012*.js -text -whitespace

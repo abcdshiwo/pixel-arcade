@@ -1,0 +1,28 @@
+{
+  "name": "pixel-arcade-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test:unit": "node --test test/unit/*.test.js",
+    "test:component": "vitest run --config vitest.config.js",
+    "test:browser": "node --test test/browser/*.spec.mjs",
+    "test": "npm run test:unit && npm run test:component"
+  },
+  "dependencies": {
+    "nostalgist": "^0.21.0",
+    "vue": "^3.5.48",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.0",
+    "@vue/test-utils": "2.4.11",
+    "happy-dom": "20.11.2",
+    "playwright-core": "1.58.2",
+    "vite": "^6.0.0",
+    "vitest": "4.1.10"
+  }
+}

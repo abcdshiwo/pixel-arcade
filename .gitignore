@@ -1,0 +1,41 @@
+# Rust build artifacts (including parallel subagent target dirs)
+/target*/
+
+# Frontend build & dependencies
+/node_modules/
+/web/node_modules/
+/dist/
+/web/dist/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*
+!.env.example
+*.log
+*.db*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Runtime storage (data/cores and data/bios/*/.gitkeep ARE tracked; proprietary BIOS binaries in data/bios are ignored)
+/data/bios/*/*
+!/data/bios/*/.gitkeep
+/data/library-assets/
+/data/saves/
+/data/uploads/
+/data/roms/
+/data/postgres/
+/data/storage/
+/data/import/
+/data/archive/
+/data/legacy/
+/data/*.db*
+
+# Ephemeral local test PostgreSQL cluster & internal planning notes
+/.pg-test/
+/.superpowers/
+/docs/superpowers/
+/.qa-input/
+/.gstack/

@@ -1,0 +1,1440 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use chrono::DateTime;
+use http::{StatusCode, header};
+use pa_core::canonical::sha256_hex;
+use pa_server::build_app;
+use pa_server::config::{CookieSecureMode, ServerConfig};
+use pa_server::state::AppState;
+use pa_storage::{
+    BlobStore, LocalFsBlobStore, connect_pool, ensure_initial_admin, hash_password_bcrypt_cost,
+    run_migrations, seed_builtin_cores,
+};
+use rand::RngCore;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+use url::Url;
+
+struct TestHarness {
+    admin_url: String,
+    db_name: String,
+    pub pool: PgPool,
+    pub blob_store: Arc<dyn BlobStore>,
+    pub state: AppState,
+    pub base_url: String,
+    _temp_dir: TempDir,
+    server_task: Option<JoinHandle<()>>,
+    cleaned: bool,
+}
+
+impl TestHarness {
+    async fn spawn_with_config<F>(configure: F) -> Self
+    where
+        F: FnOnce(&mut ServerConfig),
+    {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:25432/postgres".to_string());
+
+        let mut rnd = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut rnd);
+        let db_name = format!("pa_srv_a_{}", hex::encode(rnd));
+
+        let admin_pool = connect_pool(&admin_url, 2)
+            .await
+            .expect("connect to PostgreSQL 17 admin DB");
+        sqlx::query(&format!("CREATE DATABASE {db_name}"))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated pa_srv_a test database");
+        admin_pool.close().await;
+
+        let mut db_url = Url::parse(&admin_url).expect("valid admin postgres URL");
+        db_url.set_path(&format!("/{db_name}"));
+
+        let pool = connect_pool(db_url.as_str(), 8)
+            .await
+            .expect("connect to isolated test database");
+        run_migrations(&pool).await.expect("run migrations");
+
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let asset_root = temp_dir.path().join("library-assets");
+        let saves_dir = temp_dir.path().join("saves");
+        let cores_dir = temp_dir.path().join("cores");
+        let bios_dir = temp_dir.path().join("bios");
+        let web_dist_dir = temp_dir.path().join("web-dist");
+        std::fs::create_dir_all(&asset_root).unwrap();
+        std::fs::create_dir_all(&saves_dir).unwrap();
+        std::fs::create_dir_all(&cores_dir).unwrap();
+        std::fs::create_dir_all(&bios_dir).unwrap();
+
+        let mut config = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            database_url: db_url.to_string(),
+            db_max_connections: 8,
+            cores_dir,
+            bios_dir,
+            saves_dir: saves_dir.clone(),
+            asset_root: asset_root.clone(),
+            web_dist_dir,
+            admin_username: "admin".to_string(),
+            admin_password: "admin-init-pw".to_string(),
+            cookie_secure: CookieSecureMode::Auto,
+            trust_proxy_headers: true,
+            rate_limit_auth_per_min: 60,
+            rate_limit_upload_per_min: 60,
+            max_upload_bytes: 64 * 1024 * 1024,
+            max_state_bytes: 8 * 1024 * 1024,
+            default_user_quota_bytes: 0,
+            registration_enabled_default: true,
+            experimental_unverified_enabled: false,
+            turn: None,
+        };
+        configure(&mut config);
+
+        ensure_initial_admin(&pool, &config.admin_username, &config.admin_password)
+            .await
+            .expect("bootstrap initial admin");
+
+        let blob_store: Arc<dyn BlobStore> =
+            Arc::new(LocalFsBlobStore::with_saves_dir(&asset_root, &saves_dir));
+        let state = AppState::new(config, pool.clone(), blob_store.clone());
+        let app = build_app(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let base_url = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        Self {
+            admin_url,
+            db_name,
+            pool,
+            blob_store,
+            state,
+            base_url,
+            _temp_dir: temp_dir,
+            server_task: Some(server_task),
+            cleaned: false,
+        }
+    }
+
+    async fn cleanup(mut self) {
+        self.cleaned = true;
+        if let Some(task) = self.server_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.pool.close().await;
+        drop_database(&self.admin_url, &self.db_name).await;
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            if let Some(task) = self.server_task.take() {
+                task.abort();
+            }
+            let admin_url = self.admin_url.clone();
+            let db_name = self.db_name.clone();
+            let _ = std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(drop_database(&admin_url, &db_name));
+                }
+            })
+            .join();
+        }
+    }
+}
+
+async fn drop_database(admin_url: &str, db_name: &str) {
+    if let Ok(admin_pool) = connect_pool(admin_url, 2).await {
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
+            .execute(&admin_pool)
+            .await;
+        admin_pool.close().await;
+    }
+}
+
+fn build_cookie_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build reqwest cookie client")
+}
+
+fn build_raw_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build reqwest raw client")
+}
+
+// ============================================================================
+// 1. Register -> /me -> Password Change -> Logout -> Login + registrationEnabled = "0" (403)
+// ============================================================================
+
+#[tokio::test]
+async fn auth_lifecycle_and_registration_gate_contract() {
+    let h = TestHarness::spawn_with_config(|_| {}).await;
+    let client = build_cookie_client();
+    let admin_client = build_cookie_client();
+
+    // Unauthenticated /api/auth/me returns {"user": null}
+    let me0: Value = client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me0, json!({ "user": null }));
+
+    // Invalid username / password validation -> 400
+    let bad_reg = client
+        .post(format!("{}/api/auth/register", h.base_url))
+        .json(&json!({ "username": "ab", "password": "123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_reg.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_reg.json::<Value>().await.unwrap(),
+        json!({ "error": "用户名或密码格式不正确" })
+    );
+
+    // Register valid user -> 200 + Set-Cookie + user payload
+    let reg_res = client
+        .post(format!("{}/api/auth/register", h.base_url))
+        .json(&json!({ "username": "player_one", "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_res.status(), StatusCode::OK);
+    let set_cookie = reg_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie on register")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.starts_with("session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    let session_cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    let reg_json: Value = reg_res.json().await.unwrap();
+    let player_id = reg_json["id"].as_i64().expect("numeric user id");
+    assert_eq!(reg_json["username"], "player_one");
+    assert_eq!(reg_json["role"], "user");
+    assert_eq!(reg_json["usedBytes"], 0);
+    assert_eq!(reg_json["quotaBytes"], Value::Null);
+
+    // Duplicate registration -> 409
+    let dup_res = build_raw_client()
+        .post(format!("{}/api/auth/register", h.base_url))
+        .json(&json!({ "username": "player_one", "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        dup_res.json::<Value>().await.unwrap(),
+        json!({ "error": "用户名已被占用" })
+    );
+
+    // /api/auth/me returns authenticated user
+    let me1: Value = client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        me1,
+        json!({
+            "user": {
+                "id": player_id,
+                "username": "player_one",
+                "role": "user",
+                "usedBytes": 0,
+                "quotaBytes": null,
+            }
+        })
+    );
+
+    // Password change: wrong current password -> 401; valid change -> 200
+    let wrong_pw = client
+        .post(format!("{}/api/auth/password", h.base_url))
+        .json(&json!({
+            "currentPassword": "wrong-password",
+            "newPassword": "newpassword456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_pw.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        wrong_pw.json::<Value>().await.unwrap(),
+        json!({ "error": "当前密码不正确" })
+    );
+
+    let ok_pw = client
+        .post(format!("{}/api/auth/password", h.base_url))
+        .json(&json!({
+            "currentPassword": "password123",
+            "newPassword": "newpassword456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_pw.status(), StatusCode::OK);
+    assert_eq!(ok_pw.json::<Value>().await.unwrap(), json!({ "ok": true }));
+
+    // Logout -> clears cookie and destroys server-side session
+    let logout_res = client
+        .post(format!("{}/api/auth/logout", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), StatusCode::OK);
+    let clear_hdr = logout_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(clear_hdr.contains("Max-Age=0"));
+    assert_eq!(
+        logout_res.json::<Value>().await.unwrap(),
+        json!({ "ok": true })
+    );
+
+    // Replaying old session cookie after logout must yield {"user": null}
+    let replay_me: Value = build_raw_client()
+        .get(format!("{}/api/auth/me", h.base_url))
+        .header(header::COOKIE, &session_cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_me, json!({ "user": null }));
+
+    // Login with old password fails (401), login with new password succeeds (200)
+    let old_login = client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "player_one", "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
+
+    let new_login = client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "player_one", "password": "newpassword456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_login.status(), StatusCode::OK);
+    let login_json: Value = new_login.json().await.unwrap();
+    assert_eq!(login_json["id"], player_id);
+    assert_eq!(login_json["username"], "player_one");
+
+    // Admin logs in and disables public registration + sets defaultUserQuotaBytes
+    let admin_login = admin_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_login.status(), StatusCode::OK);
+
+    // Non-object PATCH /api/admin/settings -> 400 {"error":"格式不正确"}
+    let bad_settings = admin_client
+        .patch(format!("{}/api/admin/settings", h.base_url))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("[1, 2, 3]")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_settings.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_settings.json::<Value>().await.unwrap(),
+        json!({ "error": "格式不正确" })
+    );
+
+    let patch_settings = admin_client
+        .patch(format!("{}/api/admin/settings", h.base_url))
+        .json(&json!({
+            "siteTitle": "  像素怀旧馆  ",
+            "siteSubtitle": "   ",
+            "registrationEnabled": false,
+            "defaultUserQuotaBytes": 104_857_600,
+            "guestPlayEnabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_settings.status(), StatusCode::OK);
+    let admin_settings_map: Value = patch_settings.json().await.unwrap();
+    assert_eq!(admin_settings_map["siteTitle"], "像素怀旧馆");
+    // Empty trimmed siteSubtitle was skipped, keeping default
+    assert_eq!(
+        admin_settings_map["siteSubtitle"],
+        "Pixel Arcade 在线怀旧游戏厅"
+    );
+    assert_eq!(admin_settings_map["registrationEnabled"], "0");
+    assert_eq!(admin_settings_map["guestPlayEnabled"], "1");
+    assert_eq!(admin_settings_map["defaultUserQuotaBytes"], "104857600");
+
+    // Public GET /api/settings reflects invalidated cache immediately
+    let pub_settings: Value = build_raw_client()
+        .get(format!("{}/api/settings", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_settings["siteTitle"], "像素怀旧馆");
+    assert_eq!(pub_settings["registrationEnabled"], "0");
+    assert_eq!(pub_settings["defaultUserQuotaBytes"], 104_857_600);
+    assert_eq!(pub_settings["maxUploadBytes"], 64 * 1024 * 1024);
+
+    // Public registration is now blocked with 403
+    let blocked_reg = build_raw_client()
+        .post(format!("{}/api/auth/register", h.base_url))
+        .json(&json!({ "username": "newcomer", "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_reg.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        blocked_reg.json::<Value>().await.unwrap(),
+        json!({ "error": "当前站点已关闭公开注册" })
+    );
+
+    h.cleanup().await;
+}
+
+// ============================================================================
+// 2. Legacy $2b$ Bcrypt Login -> Transparent PostgreSQL Upgrade to $argon2id$
+// ============================================================================
+
+#[tokio::test]
+async fn legacy_bcrypt_login_transparently_upgrades_hash_to_argon2id() {
+    let h = TestHarness::spawn_with_config(|_| {}).await;
+
+    let legacy_bcrypt = hash_password_bcrypt_cost("retro-1990-pw".to_string(), 4)
+        .await
+        .expect("generate legacy $2b$ bcrypt hash");
+    assert!(
+        legacy_bcrypt.starts_with("$2b$"),
+        "expected $2b$ prefix, got {legacy_bcrypt}"
+    );
+
+    let (legacy_user_id,): (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO users (username, password_hash, role, status)
+        VALUES ('legacy_hero', $1, 'user', 1)
+        RETURNING id
+        "#,
+    )
+    .bind(&legacy_bcrypt)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+
+    let client = build_cookie_client();
+
+    // Wrong password fails with 401 and does NOT touch the stored $2b$ hash
+    let wrong_res = client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "legacy_hero", "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_res.status(), StatusCode::UNAUTHORIZED);
+
+    let (hash_after_fail,): (String,) =
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
+            .bind(legacy_user_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(hash_after_fail, legacy_bcrypt);
+
+    // Correct password logs in and transparently upgrades users.password_hash to $argon2id$
+    let ok_res = client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "legacy_hero", "password": "retro-1990-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let body: Value = ok_res.json().await.unwrap();
+    assert_eq!(body["id"], legacy_user_id);
+    assert_eq!(body["username"], "legacy_hero");
+
+    let (upgraded_hash,): (String,) =
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
+            .bind(legacy_user_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(
+        upgraded_hash.starts_with("$argon2id$"),
+        "expected PostgreSQL password_hash to upgrade to $argon2id$, got {upgraded_hash}"
+    );
+
+    // Subsequent login verifies against the upgraded $argon2id$ hash
+    let second_res = build_raw_client()
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "legacy_hero", "password": "retro-1990-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_res.status(), StatusCode::OK);
+
+    h.cleanup().await;
+}
+
+// ============================================================================
+// 3. Adaptive Secure Cookie (COOKIE_SECURE=auto) & 429 Retry-After Rate Limit
+// ============================================================================
+
+#[tokio::test]
+async fn adaptive_secure_cookie_and_auth_token_bucket_rate_limiting() {
+    let h = TestHarness::spawn_with_config(|cfg| {
+        cfg.cookie_secure = CookieSecureMode::Auto;
+        cfg.trust_proxy_headers = true;
+        cfg.rate_limit_auth_per_min = 3; // Burst = 3, refill = 1 token / 20s
+    })
+    .await;
+    let raw = build_raw_client();
+
+    // 3a. Plain HTTP login -> Set-Cookie does NOT include `; Secure`
+    let http_login = raw
+        .post(format!("{}/api/auth/login", h.base_url))
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_login.status(), StatusCode::OK);
+    let http_cookie = http_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        !http_cookie.contains("Secure"),
+        "HTTP Set-Cookie must omit Secure under COOKIE_SECURE=auto: {http_cookie}"
+    );
+
+    // 3b. Proxied HTTPS login (`X-Forwarded-Proto: https`) -> Set-Cookie includes `; Secure`
+    let https_login = raw
+        .post(format!("{}/api/auth/login", h.base_url))
+        .header("x-forwarded-for", "198.51.100.11")
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(https_login.status(), StatusCode::OK);
+    let https_cookie = https_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        https_cookie.ends_with("; Secure"),
+        "X-Forwarded-Proto: https Set-Cookie must end with '; Secure': {https_cookie}"
+    );
+
+    // Proxied HTTPS logout also emits `; Secure` on the clearing cookie
+    let https_logout = raw
+        .post(format!("{}/api/auth/logout", h.base_url))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(https_logout.status(), StatusCode::OK);
+    let https_clear = https_logout
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(https_clear.contains("Max-Age=0") && https_clear.ends_with("; Secure"));
+
+    // 3c. Token-bucket rate limiting on repeated login attempts from 203.0.113.77
+    for attempt in 1..=3 {
+        let res = raw
+            .post(format!("{}/api/auth/login", h.base_url))
+            .header("x-forwarded-for", "203.0.113.77")
+            .json(&json!({ "username": "admin", "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt} within burst should reach auth check"
+        );
+    }
+
+    let throttled = raw
+        .post(format!("{}/api/auth/login", h.base_url))
+        .header("x-forwarded-for", "203.0.113.77")
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = throttled
+        .headers()
+        .get(header::RETRY_AFTER)
+        .expect("429 response must include Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric Retry-After seconds");
+    assert!(retry_after >= 1, "expected Retry-After >= 1, got {retry_after}");
+    assert_eq!(
+        throttled.json::<Value>().await.unwrap(),
+        json!({ "error": "请求过于频繁，请稍后再试" })
+    );
+
+    // Independent IP is unaffected
+    let other_ip = raw
+        .post(format!("{}/api/auth/login", h.base_url))
+        .header("x-forwarded-for", "203.0.113.88")
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ip.status(), StatusCode::OK);
+
+    h.cleanup().await;
+}
+
+// ============================================================================
+// 4. /api/cores/... & /api/bios/... Streaming (200, Range 206, If-None-Match 304)
+// ============================================================================
+
+#[tokio::test]
+async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
+    let h = TestHarness::spawn_with_config(|_| {}).await;
+
+    let cores_dir = h.state.config().cores_dir.clone();
+    let bios_dir = h.state.config().bios_dir.clone();
+    std::fs::create_dir_all(bios_dir.join("arcade")).unwrap();
+    std::fs::create_dir_all(bios_dir.join("fds")).unwrap();
+
+    let fbneo_js_bytes = b"// EmulatorJS fbneo loader\r\nexport function bootFbneo() { return 42; }\r\n";
+    let fbneo_js_canonical =
+        b"// EmulatorJS fbneo loader\nexport function bootFbneo() { return 42; }\n";
+    let fbneo_wasm_bytes: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(7)).collect();
+    let neogeo_zip_bytes: Vec<u8> = b"PK\x03\x04fake-neogeo-bios-archive-payload-0123456789".to_vec();
+
+    let fceumm_js_bytes = b"export const fceumm = true;\n";
+    let fceumm_wasm_bytes: Vec<u8> = (0..64u8).collect();
+    let disksys_rom_bytes: Vec<u8> = b"FDS-BIOS-DISKSYS-ROM-PAYLOAD-BYTES-1986".to_vec();
+
+    std::fs::write(cores_dir.join("fbneo.js"), fbneo_js_bytes).unwrap();
+    std::fs::write(cores_dir.join("fbneo.wasm"), &fbneo_wasm_bytes).unwrap();
+    std::fs::write(bios_dir.join("arcade").join("neogeo.zip"), &neogeo_zip_bytes).unwrap();
+
+    std::fs::write(cores_dir.join("fceumm.js"), fceumm_js_bytes).unwrap();
+    std::fs::write(cores_dir.join("fceumm.wasm"), &fceumm_wasm_bytes).unwrap();
+    std::fs::write(bios_dir.join("fds").join("disksys.rom"), &disksys_rom_bytes).unwrap();
+
+    let seeded = seed_builtin_cores(&h.pool, h.blob_store.as_ref(), &cores_dir, &bios_dir)
+        .await
+        .expect("seed builtin cores");
+    assert!(seeded.contains(&"fbneo".to_string()));
+    assert!(seeded.contains(&"fceumm".to_string()));
+
+    let (fbneo_fp, fbneo_js_sha, fbneo_wasm_sha): (String, String, String) = sqlx::query_as(
+        "SELECT artifact_fingerprint, js_sha256, wasm_sha256 FROM core_artifacts WHERE core_name = 'fbneo' AND is_enabled = TRUE",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let fbneo_fp = fbneo_fp.trim();
+    let fbneo_js_sha = fbneo_js_sha.trim();
+    let fbneo_wasm_sha = fbneo_wasm_sha.trim();
+    let neogeo_sha = sha256_hex(&neogeo_zip_bytes);
+
+    let (fceumm_fp,): (String,) = sqlx::query_as(
+        "SELECT artifact_fingerprint FROM core_artifacts WHERE core_name = 'fceumm' AND is_enabled = TRUE",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let fceumm_fp = fceumm_fp.trim();
+    let disksys_sha = sha256_hex(&disksys_rom_bytes);
+
+    let client = build_raw_client();
+
+    // --- /api/cores/{fp}/{sha}/fbneo.wasm: 200, Range 206, ETag 304 ---
+    let wasm_url = format!("{}/api/cores/{fbneo_fp}/{fbneo_wasm_sha}/fbneo.wasm", h.base_url);
+    let wasm_200 = client.get(&wasm_url).send().await.unwrap();
+    assert_eq!(wasm_200.status(), StatusCode::OK);
+    assert_eq!(
+        wasm_200.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/wasm"
+    );
+    assert_eq!(
+        wasm_200.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let wasm_etag = format!("\"{fbneo_wasm_sha}\"");
+    assert_eq!(
+        wasm_200.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+        wasm_etag
+    );
+    assert_eq!(wasm_200.bytes().await.unwrap().as_ref(), fbneo_wasm_bytes.as_slice());
+
+    // Canonicalized LF JS core asset
+    let js_url = format!("{}/api/cores/{fbneo_fp}/{fbneo_js_sha}/fbneo.js", h.base_url);
+    let js_200 = client.get(&js_url).send().await.unwrap();
+    assert_eq!(js_200.status(), StatusCode::OK);
+    assert_eq!(js_200.bytes().await.unwrap().as_ref(), fbneo_js_canonical);
+
+    // Range: bytes=0-15 on wasm -> 206 Partial Content
+    let wasm_206 = client
+        .get(&wasm_url)
+        .header(header::RANGE, "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wasm_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        wasm_206
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("bytes 0-15/{}", fbneo_wasm_bytes.len())
+    );
+    assert_eq!(
+        wasm_206.bytes().await.unwrap().as_ref(),
+        &fbneo_wasm_bytes[0..16]
+    );
+
+    // If-None-Match -> 304 Not Modified
+    let wasm_304 = client
+        .get(&wasm_url)
+        .header(header::IF_NONE_MATCH, &wasm_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wasm_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(wasm_304.bytes().await.unwrap().is_empty());
+
+    // Wrong core filename or non-hex fingerprint -> 404 plain text "not found"
+    let bad_core = client
+        .get(format!(
+            "{}/api/cores/{fbneo_fp}/{fbneo_wasm_sha}/wrong.wasm",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_core.status(), StatusCode::NOT_FOUND);
+    assert_eq!(bad_core.text().await.unwrap(), "not found");
+
+    // --- /api/bios/{fp}/{sha}/{file}: 200 (zip & octet-stream), Range 206, ETag 304 ---
+    let bios_zip_url = format!("{}/api/bios/{fbneo_fp}/{neogeo_sha}/neogeo.zip", h.base_url);
+    let bios_200 = client.get(&bios_zip_url).send().await.unwrap();
+    assert_eq!(bios_200.status(), StatusCode::OK);
+    assert_eq!(
+        bios_200.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/zip"
+    );
+    assert_eq!(
+        bios_200.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let bios_etag = format!("\"{neogeo_sha}\"");
+    assert_eq!(
+        bios_200.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+        bios_etag
+    );
+    assert_eq!(
+        bios_200.bytes().await.unwrap().as_ref(),
+        neogeo_zip_bytes.as_slice()
+    );
+
+    // Range: bytes=0-15 on BIOS -> 206 Partial Content
+    let bios_206 = client
+        .get(&bios_zip_url)
+        .header(header::RANGE, "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bios_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        bios_206
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("bytes 0-15/{}", neogeo_zip_bytes.len())
+    );
+    assert_eq!(
+        bios_206.bytes().await.unwrap().as_ref(),
+        &neogeo_zip_bytes[0..16]
+    );
+
+    // If-None-Match on BIOS -> 304 Not Modified
+    let bios_304 = client
+        .get(&bios_zip_url)
+        .header(header::IF_NONE_MATCH, &bios_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bios_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(bios_304.bytes().await.unwrap().is_empty());
+
+    // Non-.zip BIOS (`disksys.rom`) serves application/octet-stream
+    let bios_rom_url = format!("{}/api/bios/{fceumm_fp}/{disksys_sha}/disksys.rom", h.base_url);
+    let bios_rom_200 = client.get(&bios_rom_url).send().await.unwrap();
+    assert_eq!(bios_rom_200.status(), StatusCode::OK);
+    assert_eq!(
+        bios_rom_200.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        bios_rom_200.bytes().await.unwrap().as_ref(),
+        disksys_rom_bytes.as_slice()
+    );
+
+    h.cleanup().await;
+}
+
+// ============================================================================
+// 5. Admin Updating User Quota & Role, and Banning User Immediately Evicts Session
+// ============================================================================
+
+#[tokio::test]
+async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
+    let h = TestHarness::spawn_with_config(|_| {}).await;
+    let admin_client = build_cookie_client();
+    let alice_client = build_cookie_client();
+
+    // Admin logs in
+    let admin_login: Value = admin_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_id = admin_login["id"].as_i64().unwrap();
+
+    // Alice registers and primes her session in Moka session_cache via /api/auth/me
+    let alice_reg: Value = alice_client
+        .post(format!("{}/api/auth/register", h.base_url))
+        .json(&json!({ "username": "alice", "password": "alice-pw-123" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_id = alice_reg["id"].as_i64().unwrap();
+
+    // Regular user cannot call admin endpoints (403)
+    let forbidden_users = alice_client
+        .get(format!("{}/api/admin/users", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_users.status(), StatusCode::FORBIDDEN);
+
+    // Admin lists users
+    let list_json: Value = admin_client
+        .get(format!("{}/api/admin/users", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let users = list_json["users"].as_array().expect("users array");
+    assert_eq!(users.len(), 2);
+    for u in users {
+        let ts = u["createdAt"].as_str().expect("ISO8601 createdAt");
+        DateTime::parse_from_rfc3339(ts).expect("valid RFC3339 timestamp");
+    }
+
+    // Admin cannot modify own role or delete self
+    let self_role = admin_client
+        .patch(format!("{}/api/admin/users/{admin_id}", h.base_url))
+        .json(&json!({ "role": "user" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_role.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        self_role.json::<Value>().await.unwrap(),
+        json!({ "error": "不能修改自己的角色" })
+    );
+
+    let self_del = admin_client
+        .delete(format!("{}/api/admin/users/{admin_id}", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_del.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        self_del.json::<Value>().await.unwrap(),
+        json!({ "error": "不能删除自己" })
+    );
+
+    // Empty PATCH body -> 400 {"error": "没有可修改的字段"}
+    let empty_patch = admin_client
+        .patch(format!("{}/api/admin/users/{alice_id}", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_patch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        empty_patch.json::<Value>().await.unwrap(),
+        json!({ "error": "没有可修改的字段" })
+    );
+
+    // Prime Alice's Moka session cache entry before admin updates her quota
+    let alice_me_before: Value = alice_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_me_before["user"]["quotaBytes"], Value::Null);
+
+    // Admin sets Alice's per-user quotaBytes to 50 MiB
+    let quota_50mb: i64 = 50 * 1024 * 1024;
+    let patched_quota: Value = admin_client
+        .patch(format!("{}/api/admin/users/{alice_id}", h.base_url))
+        .json(&json!({ "quotaBytes": quota_50mb }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_quota["id"], alice_id);
+    assert_eq!(patched_quota["quotaBytes"], quota_50mb);
+    assert_eq!(patched_quota["role"], "user");
+
+    // Alice's /api/auth/me immediately sees the updated quotaBytes (cached session invalidated!)
+    let alice_me_quota: Value = alice_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_me_quota["user"]["quotaBytes"], quota_50mb);
+
+    // Admin promotes Alice to admin without touching her stored quota_bytes column
+    let patched_role: Value = admin_client
+        .patch(format!("{}/api/admin/users/{alice_id}", h.base_url))
+        .json(&json!({ "role": "admin" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_role["role"], "admin");
+    assert_eq!(patched_role["quotaBytes"], quota_50mb);
+
+    // Alice's /api/auth/me immediately reflects role="admin" and effective quotaBytes=null
+    let alice_me_admin: Value = alice_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_me_admin["user"]["role"], "admin");
+    assert_eq!(alice_me_admin["user"]["quotaBytes"], Value::Null);
+
+    // Admin demotes Alice back to user and clears per-user quota override via {"quotaBytes": null}
+    let patched_reset: Value = admin_client
+        .patch(format!("{}/api/admin/users/{alice_id}", h.base_url))
+        .json(&json!({ "role": "user", "quotaBytes": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_reset["role"], "user");
+    assert_eq!(patched_reset["quotaBytes"], Value::Null);
+
+    // Seed an active ROM owned by Alice so we can verify transactional soft-delete cascade
+    let (alice_rom_id,): (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO roms (
+            user_id, title, platform, file_name, file_path, file_size,
+            is_public, set_name_normalized, status
+        )
+        VALUES ($1, 'Contra', 'nes', 'contra.nes', 'legacy/contra.nes', 131072, TRUE, 'contra', 1)
+        RETURNING id
+        "#,
+    )
+    .bind(alice_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+
+    // Prime Alice's session in Moka session_cache right before ban!
+    let primed: Value = alice_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(primed["user"]["id"], alice_id);
+
+    // Admin bans Alice (`DELETE /api/admin/users/{alice_id}`)
+    let del_res = admin_client
+        .delete(format!("{}/api/admin/users/{alice_id}", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+    assert_eq!(del_res.json::<Value>().await.unwrap(), json!({ "ok": true }));
+
+    // Deleting an already-deleted user returns 404 {"error": "not found"}
+    let del_again = admin_client
+        .delete(format!("{}/api/admin/users/{alice_id}", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        del_again.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    // Alice's cached session is IMMEDIATELY invalidated!
+    let alice_after_ban: Value = alice_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_after_ban, json!({ "user": null }));
+
+    let alice_pw_after_ban = alice_client
+        .post(format!("{}/api/auth/password", h.base_url))
+        .json(&json!({
+            "currentPassword": "alice-pw-123",
+            "newPassword": "another-pw-456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_pw_after_ban.status(), StatusCode::UNAUTHORIZED);
+
+    // Verify PostgreSQL state: user status = 0, ROM status = 0, 0 remaining sessions
+    let (user_status,): (i16,) = sqlx::query_as("SELECT status FROM users WHERE id = $1")
+        .bind(alice_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(user_status, 0);
+
+    let (rom_status,): (i16,) = sqlx::query_as("SELECT status FROM roms WHERE id = $1")
+        .bind(alice_rom_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rom_status, 0);
+
+    let (remaining_sessions,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(alice_id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_sessions, 0);
+
+    // Banned user cannot log back in
+    let banned_login = build_raw_client()
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "alice", "password": "alice-pw-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(banned_login.status(), StatusCode::UNAUTHORIZED);
+
+    h.cleanup().await;
+}
+
+// ============================================================================
+// 6. Static SPA Fallback, JSON 404 on Unknown /api/*, Admin Stats,
+//    PATCH /api/admin/users/{id} (quotaBytes: 0, password reset, status ban/unban),
+//    and SessionCache Write-Behind Dirty Session Flush
+// ============================================================================
+
+#[tokio::test]
+async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quota_zero_and_session_flush()
+{
+    let h = TestHarness::spawn_with_config(|cfg| {
+        std::fs::create_dir_all(cfg.web_dist_dir.join("assets")).unwrap();
+        std::fs::write(
+            cfg.web_dist_dir.join("index.html"),
+            "<!doctype html><html><body><div id=\"app\">Pixel Arcade SPA</div></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.web_dist_dir.join("assets").join("main.js"),
+            "console.log('pixel-arcade-spa');\n",
+        )
+        .unwrap();
+    })
+    .await;
+
+    let raw = build_raw_client();
+    let admin_client = build_cookie_client();
+    let bob_client = build_cookie_client();
+
+    // 1. /api/health returns 200 {"ok": true}
+    let health_res = raw
+        .get(format!("{}/api/health", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_res.status(), StatusCode::OK);
+    assert_eq!(health_res.json::<Value>().await.unwrap(), json!({ "ok": true }));
+
+    // 2. Static asset in WEB_DIST_DIR is served directly
+    let asset_res = raw
+        .get(format!("{}/assets/main.js", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_res.status(), StatusCode::OK);
+    assert_eq!(
+        asset_res.text().await.unwrap(),
+        "console.log('pixel-arcade-spa');\n"
+    );
+
+    // 3. Vue Router SPA paths fall back to 200 index.html
+    for spa_path in ["/", "/rooms", "/play/1", "/my", "/my-roms", "/admin", "/auth"] {
+        let res = raw
+            .get(format!("{}{spa_path}", h.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "SPA path {spa_path} must return 200");
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            ct.contains("text/html"),
+            "SPA path {spa_path} expected text/html, got {ct}"
+        );
+        let html = res.text().await.unwrap();
+        assert!(html.contains("Pixel Arcade SPA"));
+    }
+
+    // 4. Unknown /api/* paths MUST return JSON 404 {"error":"not found"}, NOT index.html or text/plain
+    for unknown_api in ["/api", "/api/unknown", "/api/v99/does-not-exist"] {
+        let res = raw
+            .get(format!("{}{unknown_api}", h.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            ct.contains("application/json"),
+            "unknown API {unknown_api} must return JSON 404, got Content-Type {ct}"
+        );
+        assert_eq!(
+            res.json::<Value>().await.unwrap(),
+            json!({ "error": "not found" })
+        );
+    }
+
+    // 5. Admin logs in and sets site defaultUserQuotaBytes = 100 MiB
+    let admin_login: Value = admin_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "admin", "password": "admin-init-pw" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_id = admin_login["id"].as_i64().unwrap();
+
+    let set_quota = admin_client
+        .patch(format!("{}/api/admin/settings", h.base_url))
+        .json(&json!({ "defaultUserQuotaBytes": 104_857_600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_quota.status(), StatusCode::OK);
+
+    // 6. Bob registers -> inherits site defaultUserQuotaBytes (104857600)
+    let bob_reg: Value = bob_client
+        .post(format!("{}/api/auth/register", h.base_url))
+        .json(&json!({ "username": "bob_player", "password": "bob-init-pw" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_reg["id"].as_i64().unwrap();
+    assert_eq!(bob_reg["quotaBytes"], 104_857_600);
+
+    // 7. Write-behind SessionCache last_activity_at batch flush verification
+    sqlx::query(
+        "UPDATE sessions SET last_activity_at = NOW() - INTERVAL '1 hour' WHERE user_id = $1",
+    )
+    .bind(bob_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (before_flush_age_secs,): (f64,) = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM (NOW() - last_activity_at))::FLOAT8 FROM sessions WHERE user_id = $1",
+    )
+    .bind(bob_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(before_flush_age_secs > 1800.0);
+
+    // Hit /api/auth/me (served from Moka session_cache, marking dirty_sessions without synchronous DB write)
+    let bob_me1: Value = bob_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_me1["user"]["quotaBytes"], 104_857_600);
+
+    let flushed = pa_server::auth::flush_dirty_sessions(&h.state)
+        .await
+        .expect("flush dirty sessions");
+    assert!(flushed >= 1, "expected at least 1 dirty session flushed");
+
+    let (after_flush_age_secs,): (f64,) = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM (NOW() - last_activity_at))::FLOAT8 FROM sessions WHERE user_id = $1",
+    )
+    .bind(bob_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        after_flush_age_secs < 30.0,
+        "expected last_activity_at updated by batch flush, got age {after_flush_age_secs}s"
+    );
+
+    // 8. Negative quotaBytes rejected with 400; quotaBytes = 0 (unlimited override) preserved distinctly from null!
+    let neg_quota = admin_client
+        .patch(format!("{}/api/admin/users/{bob_id}", h.base_url))
+        .json(&json!({ "quotaBytes": -10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(neg_quota.status(), StatusCode::BAD_REQUEST);
+
+    let zero_quota: Value = admin_client
+        .patch(format!("{}/api/admin/users/{bob_id}", h.base_url))
+        .json(&json!({ "quotaBytes": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(zero_quota["quotaBytes"], 0);
+
+    let bob_me_unlimited: Value = bob_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_me_unlimited["user"]["quotaBytes"],
+        json!(0),
+        "per-user quotaBytes=0 (unlimited override) must serialize as 0 even when defaultUserQuotaBytes > 0"
+    );
+
+    // 9. GET /api/admin/stats: 403 for regular user, 200 with counts for admin
+    let bob_stats = bob_client
+        .get(format!("{}/api/admin/stats", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_stats.status(), StatusCode::FORBIDDEN);
+
+    let admin_stats: Value = admin_client
+        .get(format!("{}/api/admin/stats", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_stats["userCount"], 2);
+    assert_eq!(admin_stats["adminCount"], 1);
+    assert_eq!(admin_stats["romCount"], 0);
+    assert_eq!(admin_stats["activeRoomCount"], 0);
+    assert_eq!(admin_stats["onlineRoomCount"], 0);
+
+    // 10. Admin resets Bob's password via PATCH /api/admin/users/{bob_id} -> evicts Bob's active session
+    let reset_pw = admin_client
+        .patch(format!("{}/api/admin/users/{bob_id}", h.base_url))
+        .json(&json!({ "password": "admin-reset-bob-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_pw.status(), StatusCode::OK);
+
+    let bob_after_pw_reset: Value = bob_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_after_pw_reset, json!({ "user": null }));
+
+    let bob_relogin = bob_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "bob_player", "password": "admin-reset-bob-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_relogin.status(), StatusCode::OK);
+
+    // Prime Bob's new session in Moka cache
+    let bob_primed: Value = bob_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_primed["user"]["id"], bob_id);
+
+    // 11. Admin cannot disable self via PATCH status: 0, can disable Bob (immediate session eviction), and can re-enable Bob (status: 1)
+    let self_disable = admin_client
+        .patch(format!("{}/api/admin/users/{admin_id}", h.base_url))
+        .json(&json!({ "status": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_disable.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        self_disable.json::<Value>().await.unwrap(),
+        json!({ "error": "不能禁用自己" })
+    );
+
+    let disable_bob: Value = admin_client
+        .patch(format!("{}/api/admin/users/{bob_id}", h.base_url))
+        .json(&json!({ "status": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disable_bob["status"], 0);
+
+    let bob_after_disable: Value = bob_client
+        .get(format!("{}/api/auth/me", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_after_disable, json!({ "user": null }));
+
+    let reenable_bob: Value = admin_client
+        .patch(format!("{}/api/admin/users/{bob_id}", h.base_url))
+        .json(&json!({ "status": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reenable_bob["status"], 1);
+
+    let bob_login_again = bob_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "bob_player", "password": "admin-reset-bob-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_login_again.status(), StatusCode::OK);
+
+    h.cleanup().await;
+}

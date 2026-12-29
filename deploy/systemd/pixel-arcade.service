@@ -1,0 +1,38 @@
+# ==============================================================================
+# 像素游戏厅 · Pixel Arcade 裸机 systemd 服务单元模板
+# 放置位置：/etc/systemd/system/pixel-arcade.service
+# 启用方式：systemctl daemon-reload && systemctl enable --now pixel-arcade
+# ==============================================================================
+
+[Unit]
+Description=Pixel Arcade High-Concurrency Retro Gaming Gateway
+Documentation=https://github.com/abcdshiwo/pixel-arcade
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pixel
+Group=pixel
+WorkingDirectory=/opt/pixel-arcade
+EnvironmentFile=/etc/pixel-arcade/pixel-arcade.env
+ExecStart=/opt/pixel-arcade/pixel-arcade
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# 高并发 WebSocket 房间与流式 Range 下载文件描述符配额
+LimitNOFILE=65535
+
+# systemd 最小权限沙箱加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/pixel-arcade
+
+[Install]
+WantedBy=multi-user.target
