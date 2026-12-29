@@ -32,16 +32,26 @@ async fn spa_fallback(State(state): State<AppState>, req: Request) -> impl IntoR
 
     let dist_dir = state.config().web_dist_dir.clone();
     if dist_dir.is_dir() {
-        let res = ServeDir::new(&dist_dir)
-            .oneshot(req)
-            .await
-            .expect("ServeDir error is Infallible");
-        if res.status() != StatusCode::NOT_FOUND {
-            return res.into_response();
+        let req_headers = req.headers().clone();
+        let req_uri = req.uri().clone();
+
+        // For root `/` or SPA routes without a static file match, inject dynamic OG/SEO tags into index.html
+        if path != "/" && path != "/index.html" {
+            let res = ServeDir::new(&dist_dir)
+                .oneshot(req)
+                .await
+                .expect("ServeDir error is Infallible");
+            if res.status() != StatusCode::NOT_FOUND {
+                return res.into_response();
+            }
         }
+
         let index_path = dist_dir.join("index.html");
         if let Ok(index_html) = tokio::fs::read_to_string(&index_path).await {
-            return Html(index_html).into_response();
+            let rendered =
+                routes::og_seo::render_spa_index_html(&state, &req_headers, &req_uri, &index_html)
+                    .await;
+            return Html(rendered).into_response();
         }
     }
 

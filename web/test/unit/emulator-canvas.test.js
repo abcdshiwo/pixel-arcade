@@ -364,11 +364,11 @@ test('MyRoms can unpublish a public build even after compatibility regresses', a
 test('room Player boots only the room locked build and disables version switching', async () => {
   const source = await readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8')
 
-  assert.match(source, /api\.roomJoin\(roomCode, pw\)/)
+  assert.match(source, /api\.roomJoin\(roomCode(?:\.value)?, pw\)/)
   assert.match(source, /api\.romBuild\(room\.romBuildId\)/)
   assert.match(source, /activeBuild:\s*locked\?\.build/)
   assert.match(source, /v-if="!isRoomMode && siblings\.length > 1"/)
-  assert.match(source, /if \(isRoomMode\) return/)
+  assert.match(source, /if \(isRoomMode(?:\.value)?\) return/)
 })
 
 test('save state client and Player scope cloud and local saves to the immutable build', async () => {

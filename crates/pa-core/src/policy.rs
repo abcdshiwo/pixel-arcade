@@ -81,14 +81,13 @@ pub fn check_quota_allowance(
 ) -> Result<(), QuotaExceeded> {
     if let Some(limit) =
         effective_user_quota_bytes(user_role, user_quota_bytes, default_user_quota_bytes)
+        && used_bytes.saturating_add(incoming_bytes) > limit
     {
-        if used_bytes.saturating_add(incoming_bytes) > limit {
-            return Err(QuotaExceeded {
-                limit_bytes: limit,
-                used_bytes,
-                incoming_bytes,
-            });
-        }
+        return Err(QuotaExceeded {
+            limit_bytes: limit,
+            used_bytes,
+            incoming_bytes,
+        });
     }
     Ok(())
 }

@@ -453,7 +453,7 @@ test('allows entering offline-host open rooms from Rooms lobby and exercises Roo
   assert.equal((await copyBtn.textContent() || '').trim(), '复制邀请')
   await copyBtn.click()
   await page.waitForFunction(() => document.querySelector('[data-testid="copy-room-invite"]')?.textContent?.trim() === '已复制')
-  assert.match(await page.evaluate(() => window.__copiedText || ''), /__room_panel_test__/)
+  assert.match(await page.evaluate(() => window.__copiedText || ''), /\/join\/WAIT88/)
 
   assert.match(await page.locator('.room-panel').textContent() || '', /28ms/)
   assert.match(await page.locator('.room-panel').textContent() || '', /115ms/)

@@ -49,6 +49,15 @@ pub struct ChatEntry {
     pub at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomLiveSnapshot {
+    pub host_online: bool,
+    pub online_count: usize,
+    pub p2_occupied: bool,
+    pub has_vacant_p2: bool,
+}
+
 type OutboundDelivery = (mpsc::Sender<OutboundWs>, OutboundWs);
 
 #[derive(Debug)]
@@ -451,6 +460,32 @@ impl RoomHub {
     pub fn get_online_peer_count(&self, code: &str) -> usize {
         let code = normalize_room_code(code);
         self.rooms.get(&code).map_or(0, |room| room.peers.len())
+    }
+
+    pub fn room_snapshot(&self, code: &str, default_allow_play: bool) -> RoomLiveSnapshot {
+        let code = normalize_room_code(code);
+        let Some(room) = self.rooms.get(&code) else {
+            return RoomLiveSnapshot {
+                host_online: false,
+                online_count: 0,
+                p2_occupied: false,
+                has_vacant_p2: default_allow_play,
+            };
+        };
+        let host_online = room.peers.iter().any(|p| p.is_host);
+        let online_count = room.peers.len();
+        let p2_occupied = room.allow_play
+            && room
+                .p2_peer_id
+                .as_ref()
+                .is_some_and(|id| room.has_peer(id));
+        let has_vacant_p2 = room.allow_play && !p2_occupied;
+        RoomLiveSnapshot {
+            host_online,
+            online_count,
+            p2_occupied,
+            has_vacant_p2,
+        }
     }
 
     pub fn active_room_count(&self) -> usize {
@@ -1431,6 +1466,154 @@ mod tests {
                 code: 4000,
                 reason: "superseded".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn room_snapshot_tracks_absent_vacant_occupied_and_spectator_states() {
+        let hub = RoomHub::new();
+
+        // 1. Absent room falls back to default_allow_play and normalizes room code
+        assert_eq!(
+            hub.room_snapshot("ab12cd", true),
+            RoomLiveSnapshot {
+                host_online: false,
+                online_count: 0,
+                p2_occupied: false,
+                has_vacant_p2: true,
+            }
+        );
+        assert_eq!(
+            hub.room_snapshot("ab12cd", false),
+            RoomLiveSnapshot {
+                host_online: false,
+                online_count: 0,
+                p2_occupied: false,
+                has_vacant_p2: false,
+            }
+        );
+
+        // Verify camelCase serialization of RoomLiveSnapshot
+        let serialized = serde_json::to_value(hub.room_snapshot("ab12cd", true)).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "hostOnline": false,
+                "onlineCount": 0,
+                "p2Occupied": false,
+                "hasVacantP2": true,
+            })
+        );
+
+        // 2. Host-only online co-op room -> vacant 2P seat
+        let (host_id, mut host_rx) = hub.add_peer(
+            "coop01",
+            10,
+            true,
+            Some(PeerUser {
+                id: 10,
+                username: "host_1p".into(),
+            }),
+            Some("host-tab".into()),
+            vec![],
+        );
+        let _ = drain_all(&mut host_rx);
+        assert_eq!(
+            hub.room_snapshot("coop01", false),
+            RoomLiveSnapshot {
+                host_online: true,
+                online_count: 1,
+                p2_occupied: false,
+                has_vacant_p2: true,
+            }
+        );
+
+        // 3. Second player joins -> auto-claims 2P seat (p2_occupied = true, has_vacant_p2 = false)
+        let (p2_id, mut p2_rx) = hub.add_peer(
+            "COOP01",
+            10,
+            true,
+            Some(PeerUser {
+                id: 20,
+                username: "friend_2p".into(),
+            }),
+            Some("p2-tab".into()),
+            vec![],
+        );
+        let _ = drain_all(&mut host_rx);
+        let _ = drain_all(&mut p2_rx);
+        assert_eq!(
+            hub.room_snapshot("coop01", true),
+            RoomLiveSnapshot {
+                host_online: true,
+                online_count: 2,
+                p2_occupied: true,
+                has_vacant_p2: false,
+            }
+        );
+
+        // Releasing 2P seat restores has_vacant_p2 = true while keeping online_count = 2
+        hub.handle_client_text("COOP01", &p2_id, &json!({"type": "release-p2"}).to_string());
+        assert_eq!(
+            hub.room_snapshot("COOP01", true),
+            RoomLiveSnapshot {
+                host_online: true,
+                online_count: 2,
+                p2_occupied: false,
+                has_vacant_p2: true,
+            }
+        );
+
+        // Re-claiming 2P and switching room to allow_play = false clears p2_occupied and has_vacant_p2
+        hub.handle_client_text("COOP01", &p2_id, &json!({"type": "claim-p2"}).to_string());
+        assert!(hub.room_snapshot("COOP01", true).p2_occupied);
+
+        hub.set_room_allow_play("COOP01", false);
+        assert_eq!(
+            hub.room_snapshot("COOP01", true),
+            RoomLiveSnapshot {
+                host_online: true,
+                online_count: 2,
+                p2_occupied: false,
+                has_vacant_p2: false,
+            }
+        );
+
+        // Clean up COOP01 completely -> falls back to absent room snapshot again
+        hub.remove_peer("COOP01", &host_id);
+        hub.remove_peer("COOP01", &p2_id);
+        assert_eq!(
+            hub.room_snapshot("COOP01", true),
+            RoomLiveSnapshot {
+                host_online: false,
+                online_count: 0,
+                p2_occupied: false,
+                has_vacant_p2: true,
+            }
+        );
+
+        // 4. Dedicated spectator-only room (allow_play = false from creation)
+        let (_watch_host, _watch_rx) = hub.add_peer(
+            "WATCH1",
+            30,
+            false,
+            Some(PeerUser {
+                id: 30,
+                username: "watch_host".into(),
+            }),
+            Some("watch-h".into()),
+            vec![],
+        );
+        let (_watcher, _watcher_rx) =
+            hub.add_peer("WATCH1", 30, false, None, Some("watch-g".into()), vec![]);
+        assert_eq!(
+            hub.room_snapshot("watch1", true),
+            RoomLiveSnapshot {
+                host_online: true,
+                online_count: 2,
+                p2_occupied: false,
+                has_vacant_p2: false,
+            }
         );
     }
 }

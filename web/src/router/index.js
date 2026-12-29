@@ -37,6 +37,12 @@ const routes = [
     props: true,
     meta: { fullscreen: true },
   },
+  {
+    path: '/join/:code',
+    name: 'JoinRoom',
+    component: () => import('../views/JoinRoomLanding.vue'),
+    props: true,
+  },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 

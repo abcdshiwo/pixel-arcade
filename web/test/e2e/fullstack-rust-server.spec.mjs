@@ -136,11 +136,20 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   assert.equal(uploadResult.body.isPublic, true)
   const romId = uploadResult.body.id
 
-  // 4. Reload Gallery and verify uploaded ROM card appears
+  // 4. Reload Gallery and verify uploaded ROM card + Lobby Hero Banner appear
   await hostPage.goto(baseUrl, { waitUntil: 'networkidle' })
   await hostPage.waitForSelector('text=魂斗罗 E2E', { timeout: 10000 })
+  await hostPage.waitForSelector('[data-testid="lobby-hero-banner"]', { timeout: 10000 })
 
-  // 5. Create a live netplay room & verify two distinct browser contexts join the SAME room via WebSocket!
+  // 4b. Verify /robots.txt and /sitemap.xml list our newly published ROM
+  const robotsRes = await fetch(`${baseUrl}/robots.txt`)
+  assert.equal(robotsRes.status, 200)
+  assert.match(await robotsRes.text(), /Sitemap:/)
+  const sitemapRes = await fetch(`${baseUrl}/sitemap.xml`)
+  assert.equal(sitemapRes.status, 200)
+  assert.match(await sitemapRes.text(), new RegExp(`/play/${romId}</loc>`))
+
+  // 5. Create a live netplay room & verify OG card, quick-match, /join/:code 0-click redirect, and two-player WS!
   const roomCreated = await hostPage.evaluate(async (id) => {
     const res = await fetch('/api/rooms', {
       method: 'POST',
@@ -152,6 +161,39 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   }, romId)
   assert.equal(roomCreated.status, 200)
   const roomCode = roomCreated.body.code
+
+  // Verify dynamic server-side OG meta injection on /join/:code and 1200x630 PNG OG poster!
+  const joinHtmlRes = await fetch(`${baseUrl}/join/${roomCode}`)
+  assert.equal(joinHtmlRes.status, 200)
+  const joinHtml = await joinHtmlRes.text()
+  assert.match(joinHtml, /一起来玩《魂斗罗 E2E》/)
+  assert.match(joinHtml, new RegExp(`/api/og/room/${roomCode}\\.png`))
+  assert.ok(!joinHtml.includes('挑战书'), 'Friendly co-op wording only')
+
+  const ogPngRes = await fetch(`${baseUrl}/api/og/room/${roomCode}.png`)
+  assert.equal(ogPngRes.status, 200)
+  assert.equal(ogPngRes.headers.get('content-type'), 'image/png')
+  const ogBytes = Buffer.from(await ogPngRes.arrayBuffer())
+  assert.deepEqual([...ogBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  assert.equal(ogBytes.readUInt32BE(16), 1200, 'OG poster width is 1200px')
+  assert.equal(ogBytes.readUInt32BE(20), 630, 'OG poster height is 630px')
+
+  // Verify POST /api/rooms/quick-match finds our vacant-2P room
+  const qmRes = await fetch(`${baseUrl}/api/rooms/quick-match`, { method: 'POST' })
+  assert.equal(qmRes.status, 200)
+  const qmJson = await qmRes.json()
+  assert.equal(qmJson.room.code, roomCode)
+  assert.equal(qmJson.room.hasVacantP2, true)
+
+  // Verify friend opening /join/:code in a second browser context 0-click auto-redirects to /play/:id?room=:code!
+  const linkJoinCtx = await browser.newContext()
+  const linkJoinPage = await linkJoinCtx.newPage()
+  await linkJoinPage.goto(`${baseUrl}/join/${roomCode}`, { waitUntil: 'domcontentloaded' })
+  await linkJoinPage.waitForURL(
+    (url) => url.pathname === `/play/${romId}` && url.searchParams.get('room') === roomCode,
+    { timeout: 10000 },
+  )
+  await linkJoinCtx.close()
 
   // Connect Host WS in hostPage and Guest WS in a second independent browser context!
   const guestCtx = await browser.newContext()

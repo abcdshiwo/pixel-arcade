@@ -1321,3 +1321,483 @@ async fn public_rooms_alias_and_live_ws_room_closed_broadcast_on_delete() {
 
     harness.cleanup().await;
 }
+
+#[tokio::test]
+async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
+    let harness = TestHarness::start(60, false).await;
+    let client = reqwest::Client::new();
+
+    let (admin, admin_cookie) = harness.create_user_with_cookie("qm_admin", "admin").await;
+    let (_alice, alice_cookie) = harness.create_user_with_cookie("qm_alice", "user").await;
+    let (_bob, bob_cookie) = harness.create_user_with_cookie("qm_bob", "user").await;
+    let (_carol, carol_cookie) = harness.create_user_with_cookie("qm_carol", "user").await;
+
+    let arcade_core = harness.seed_core_artifact("fbneo", "1.0.0.3", '7').await;
+    let nes_core = harness.seed_core_artifact("fceumm", "2024.10", '8').await;
+
+    let (arcade_rom_id, _) = harness
+        .seed_rom_with_build(
+            admin.id,
+            arcade_core,
+            "合金弹头 3",
+            "arcade",
+            "mslug3",
+            true,
+            "verified",
+            0x71,
+        )
+        .await;
+    let (nes_rom_id, _) = harness
+        .seed_rom_with_build(
+            admin.id,
+            nes_core,
+            "双截龙 II",
+            "nes",
+            "dd2",
+            true,
+            "verified",
+            0x78,
+        )
+        .await;
+
+    // 1. Empty lobby -> 404 friendly co-op message (both empty body and {})
+    let empty_qm = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_qm.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        empty_qm.json::<Value>().await.unwrap(),
+        json!({ "error": "当前暂无可直接加入的公开房间，快去开一间吧" })
+    );
+
+    // 2. Private, password-protected, and closed public rooms are all excluded from quick-match
+    let _private_room: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({
+            "name": "私密一起玩",
+            "romId": arcade_rom_id,
+            "isPublic": false,
+            "allowPlay": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let _pw_room: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({
+            "name": "加密一起玩",
+            "romId": arcade_rom_id,
+            "isPublic": true,
+            "allowPlay": true,
+            "password": "coop-password",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let closed_room: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({
+            "name": "即将关闭房间",
+            "romId": arcade_rom_id,
+            "isPublic": true,
+            "allowPlay": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let closed_code = closed_room["code"].as_str().unwrap();
+    let del_closed = client
+        .delete(format!("{}/api/rooms/{closed_code}", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_closed.status(), StatusCode::OK);
+
+    let still_none = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_none.status(), StatusCode::NOT_FOUND);
+
+    // 3. Create Tier 3 room (offline spectator-only: allowPlay = false, host offline)
+    let tier3_room: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &admin_cookie)
+        .json(&json!({
+            "name": "离线纯围观房",
+            "romId": arcade_rom_id,
+            "isPublic": true,
+            "allowPlay": false,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tier3_code = tier3_room["code"].as_str().unwrap().to_string();
+
+    let qm_tier3: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_tier3["room"]["code"], tier3_code);
+    assert_eq!(qm_tier3["room"]["hostOnline"], false);
+    assert_eq!(qm_tier3["room"]["p2Occupied"], false);
+    assert_eq!(qm_tier3["room"]["hasVacantP2"], false);
+
+    // 4. Create full 2P room (Tier 2: hostOnline = true, p2Occupied = true, hasVacantP2 = false)
+    //    and verify live p2Occupied / hasVacantP2 transitions on GET /api/rooms, /mine, /join, PATCH!
+    let full_room: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &admin_cookie)
+        .json(&json!({
+            "name": "双人同乐已满房",
+            "romId": arcade_rom_id,
+            "isPublic": true,
+            "allowPlay": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let full_code = full_room["code"].as_str().unwrap().to_string();
+
+    // Before WS connects: p2Occupied = false, hasVacantP2 = true
+    let join_before_ws: Value = client
+        .post(format!("{}/api/rooms/{full_code}/join", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(join_before_ws["hostOnline"], false);
+    assert_eq!(join_before_ws["onlineCount"], 0);
+    assert_eq!(join_before_ws["p2Occupied"], false);
+    assert_eq!(join_before_ws["hasVacantP2"], true);
+
+    // Host connects -> hostOnline = true, p2Occupied = false, hasVacantP2 = true
+    let mut full_host_ws = connect_ws(
+        &format!("{}/api/rooms/{full_code}/ws?clientId=admin-h", harness.ws_base_url),
+        Some(&admin_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut full_host_ws).await;
+
+    let list_host_only: Value = client
+        .get(format!("{}/api/rooms", harness.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let full_in_list = list_host_only["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == full_code)
+        .expect("full_code in public rooms");
+    assert_eq!(full_in_list["hostOnline"], true);
+    assert_eq!(full_in_list["onlineCount"], 1);
+    assert_eq!(full_in_list["p2Occupied"], false);
+    assert_eq!(full_in_list["hasVacantP2"], true);
+
+    // Carol joins as 2P -> p2Occupied = true, hasVacantP2 = false
+    let mut full_p2_ws = connect_ws(
+        &format!("{}/api/rooms/{full_code}/ws?clientId=carol-p2", harness.ws_base_url),
+        Some(&carol_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut full_p2_ws).await;
+    let _ = recv_ws_json(&mut full_host_ws).await; // peer-joined
+
+    let list_with_p2: Value = client
+        .get(format!("{}/api/rooms", harness.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let full_occupied = list_with_p2["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == full_code)
+        .unwrap();
+    assert_eq!(full_occupied["hostOnline"], true);
+    assert_eq!(full_occupied["onlineCount"], 2);
+    assert_eq!(full_occupied["p2Occupied"], true);
+    assert_eq!(full_occupied["hasVacantP2"], false);
+
+    // Verify GET /api/rooms/mine and PATCH /api/rooms/{code} also expose p2Occupied & hasVacantP2
+    let admin_mine: Value = client
+        .get(format!("{}/api/rooms/mine", harness.base_url))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let full_in_mine = admin_mine["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == full_code)
+        .unwrap();
+    assert_eq!(full_in_mine["p2Occupied"], true);
+    assert_eq!(full_in_mine["hasVacantP2"], false);
+
+    let patched_full: Value = client
+        .patch(format!("{}/api/rooms/{full_code}", harness.base_url))
+        .header("Cookie", &admin_cookie)
+        .json(&json!({ "name": "双人同乐满员房" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_full["p2Occupied"], true);
+    assert_eq!(patched_full["hasVacantP2"], false);
+
+    // Quick-match now picks Tier 2 (full_code) over Tier 3 (tier3_code)
+    let qm_tier2: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_tier2["room"]["code"], full_code);
+    assert_eq!(qm_tier2["room"]["p2Occupied"], true);
+    assert_eq!(qm_tier2["room"]["hasVacantP2"], false);
+
+    // 5. Create Tier 1 room (host offline, allowPlay = true -> !hostOnline && hasVacantP2)
+    let tier1_room: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({
+            "name": "Alice 缺 2P 等人房",
+            "romId": nes_rom_id,
+            "isPublic": true,
+            "allowPlay": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tier1_code = tier1_room["code"].as_str().unwrap().to_string();
+
+    // Bob quick-matches -> Tier 1 (tier1_code) beats Tier 2 (full_code)!
+    let qm_for_bob: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &bob_cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_for_bob["room"]["code"], tier1_code);
+    assert_eq!(qm_for_bob["room"]["hostOnline"], false);
+    assert_eq!(qm_for_bob["room"]["hasVacantP2"], true);
+
+    // Alice quick-matches -> skips her own empty room (online_count == 0 <= 1) and lands in full_code!
+    let qm_for_alice: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_for_alice["room"]["code"], full_code);
+
+    // And if Alice filters to platform="nes" where only her own empty room exists -> 404!
+    let qm_alice_nes = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "platform": "nes" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(qm_alice_nes.status(), StatusCode::NOT_FOUND);
+
+    // 6. Create Tier 0 room (hostOnline && hasVacantP2) -> beats Tier 1, Tier 2, and Tier 3!
+    let tier0_older: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &admin_cookie)
+        .json(&json!({
+            "name": "在线缺 2P 一起玩 A",
+            "romId": arcade_rom_id,
+            "isPublic": true,
+            "allowPlay": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tier0_older_code = tier0_older["code"].as_str().unwrap().to_string();
+    let mut tier0_older_ws = connect_ws(
+        &format!("{}/api/rooms/{tier0_older_code}/ws?clientId=t0-old", harness.ws_base_url),
+        Some(&admin_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut tier0_older_ws).await;
+
+    let qm_tier0_first: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &bob_cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_tier0_first["room"]["code"], tier0_older_code);
+    assert_eq!(qm_tier0_first["room"]["hostOnline"], true);
+    assert_eq!(qm_tier0_first["room"]["p2Occupied"], false);
+    assert_eq!(qm_tier0_first["room"]["hasVacantP2"], true);
+
+    // Newer Tier 0 room wins tie-break by newest created_at DESC
+    let tier0_newer: Value = client
+        .post(format!("{}/api/rooms", harness.base_url))
+        .header("Cookie", &carol_cookie)
+        .json(&json!({
+            "name": "在线缺 2P 一起玩 B",
+            "romId": arcade_rom_id,
+            "isPublic": true,
+            "allowPlay": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tier0_newer_code = tier0_newer["code"].as_str().unwrap().to_string();
+    let mut tier0_newer_ws = connect_ws(
+        &format!("{}/api/rooms/{tier0_newer_code}/ws?clientId=t0-new", harness.ws_base_url),
+        Some(&carol_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut tier0_newer_ws).await;
+
+    let qm_tier0_newer: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &bob_cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_tier0_newer["room"]["code"], tier0_newer_code);
+
+    // Filter by platform="nes" or romId=nes_rom_id selects the NES room for Bob
+    let qm_nes_filter: Value = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &bob_cookie)
+        .json(&json!({ "platform": "nes", "romId": nes_rom_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(qm_nes_filter["room"]["code"], tier1_code);
+
+    // When Carol leaves full_code's 2P seat, full_code transitions back to p2Occupied = false, hasVacantP2 = true
+    let _ = full_p2_ws.close(None).await;
+    let left_evt = recv_ws_json(&mut full_host_ws).await;
+    assert_eq!(left_evt["type"], "peer-left");
+
+    let after_leave_join: Value = client
+        .post(format!("{}/api/rooms/{full_code}/join", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_leave_join["onlineCount"], 1);
+    assert_eq!(after_leave_join["p2Occupied"], false);
+    assert_eq!(after_leave_join["hasVacantP2"], true);
+
+    // 7. Netplay kill-switch blocks non-admin quick-match with 403 while admin bypasses
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('netplayEnabled', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
+        .execute(&harness.pool)
+        .await
+        .unwrap();
+    harness.state.invalidate_settings_cache().await;
+
+    let disabled_qm = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_qm.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        disabled_qm.json::<Value>().await.unwrap(),
+        json!({ "error": "管理员已关闭对战功能" })
+    );
+
+    let admin_qm = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &admin_cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_qm.status(), StatusCode::OK);
+
+    let _ = full_host_ws.close(None).await;
+    let _ = tier0_older_ws.close(None).await;
+    let _ = tier0_newer_ws.close(None).await;
+    harness.cleanup().await;
+}

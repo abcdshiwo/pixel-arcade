@@ -41,6 +41,25 @@
           </div>
         </div>
 
+        <button
+          v-if="!isRoomMode && netplayEnabled && romMeta"
+          type="button"
+          class="solo-coop-btn"
+          data-testid="solo-to-room-btn"
+          title="一键开房邀好友一起玩"
+          aria-label="一键开房邀好友一起玩"
+          :disabled="creatingSoloRoom"
+          @click.stop="startSoloCoopRoom"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          <span class="solo-coop-label">{{ creatingSoloRoom ? '开房中…' : '邀好友' }}</span>
+        </button>
+
         <button v-if="isRoomMode" class="room-chip" :class="{ active: showRoom }" @click="showRoom = !showRoom" title="房间">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
           <span class="chip-count">{{ Object.keys(signalPeers).length }}</span>
@@ -206,6 +225,7 @@
       @assign-p2="(peerId) => signal?.assignP2?.(peerId)"
       @claim-p2="() => signal?.claimP2?.()"
       @release-p2="() => signal?.releaseP2?.()"
+      @share-card="onOpenRoomShareCard"
     />
 
     <SaveDrawer
@@ -257,8 +277,30 @@
       @close="showInput = false; refocusEmulatorCanvas()"
       @apply-now="onHotApplyInput"
     />
+
+    <ShareCardDialog
+      :open="showShareCard"
+      :mode="shareMode"
+      :room-code="shareRoomCode"
+      :room-name="shareRoomName"
+      :host-username="shareHostUsername"
+      :has-password="shareHasPassword"
+      :has-vacant-p2="shareHasVacantP2"
+      :rom-id="shareRomId"
+      :game-title="shareGameTitle"
+      :game-title-en="shareGameTitleEn"
+      :platform="sharePlatform"
+      :thumbnail-url="shareThumbnailUrl"
+      :live-preview-blob="sharePreviewBlob"
+      @close="onCloseShareCard"
+    />
   </div>
 </template>
+
+<script>
+let nextPlayerInstanceSeq = 1
+let pendingSoloShareHandoff = null
+</script>
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick, reactive, shallowRef } from 'vue'
@@ -285,6 +327,7 @@ import {
 } from '../composables/useInputMapping.js'
 import { setNativeGamepadMask } from '../utils/physicalGamepads.js'
 import { useAuth } from '../composables/useAuth.js'
+import { useSettings } from '../composables/useSettings.js'
 import { useRecentPlays } from '../composables/useRecentPlays.js'
 import { useRoomSignal } from '../composables/useRoomSignal.js'
 import { useWebRTC } from '../composables/useWebRTC.js'
@@ -297,12 +340,16 @@ import SaveDrawer from '../components/emulator-portal/SaveDrawer.vue'
 import ControlPopover from '../components/emulator-portal/ControlPopover.vue'
 import KeymapHintOverlay from '../components/emulator-portal/KeymapHintOverlay.vue'
 import InputSettings from '../components/InputSettings.vue'
+import ShareCardDialog from '../components/ShareCardDialog.vue'
 
 const props = defineProps({ id: String })
 const router = useRouter()
 const route = useRoute()
+const playerInstanceId = nextPlayerInstanceSeq++
+let instanceUnmounted = false
 const { retroarchConfig: inputCfg, mapping } = useInputMapping()
 const { user: authUser, isAuthed, loading: authLoading } = useAuth()
+const { settings } = useSettings()
 const { recordRecentPlay } = useRecentPlays()
 const player1KeyMap = shallowRef({ ...(mapping.value?.players?.[1]?.keyboard || mapping.value?.keyboard || {}) })
 const player2KeyMap = shallowRef(buildPlayer2KeyMap(player1KeyMap.value))
@@ -374,8 +421,34 @@ const activeControlPulses = new Map()
 const guestControlLocks = new Map()
 
 // Room mode
-const roomCode = (route.query.room || '').toString().toUpperCase() || null
-const isRoomMode = !!roomCode
+const activeRoomCode = ref((route?.query?.room || '').toString().toUpperCase() || null)
+watch(
+  () => route?.query?.room,
+  (nextRoom) => {
+    const normalized = (nextRoom || '').toString().toUpperCase() || null
+    if (normalized && normalized !== activeRoomCode.value) {
+      activeRoomCode.value = normalized
+    }
+  },
+)
+const roomCode = computed(() => activeRoomCode.value)
+const isRoomMode = computed(() => Boolean(roomCode.value))
+const netplayEnabled = computed(() => (
+  settings?.value?.netplayEnabled !== false && settings?.value?.netplayEnabled !== '0'
+))
+const creatingSoloRoom = ref(false)
+let inPlaceSoloHostPromotion = false
+let guestKeysBound = false
+
+// Share card state
+const showShareCard = ref(false)
+const shareMode = ref('room')
+const shareRoomCode = ref('')
+const shareRoomName = ref('')
+const shareHostUsername = ref('')
+const shareHasPassword = ref(false)
+const shareHasVacantP2 = ref(true)
+const sharePreviewBlob = shallowRef(null)
 let signal = null
 const signalConnected = ref(false)
 const signalMe = ref(null)
@@ -440,8 +513,8 @@ const guestReconnectTimers = new Map()
 let drainingGuestInvites = false
 let hostCaptureStream = null
 let hostCaptureCanvas = null
-const isHostMode = computed(() => isRoomMode && !!signalMe.value?.isHost)
-const isGuestMode = computed(() => isRoomMode && signalMe.value && !signalMe.value.isHost)
+const isHostMode = computed(() => isRoomMode.value && !!signalMe.value?.isHost)
+const isGuestMode = computed(() => isRoomMode.value && signalMe.value && !signalMe.value.isHost)
 const roomAllowPlay = computed(() => {
   if (liveRoomAllowPlay.value !== null) return Boolean(liveRoomAllowPlay.value)
   return roomInfo.value?.allowPlay !== false
@@ -454,7 +527,7 @@ const canGuestPlay = computed(() => {
   return true
 })
 const primaryRoomPingMs = computed(() => {
-  if (!isRoomMode) return null
+  if (!isRoomMode.value) return null
   if (isHostMode.value) {
     if (p2PeerId.value && Number.isFinite(peerLatencies[p2PeerId.value])) {
       return Math.round(peerLatencies[p2PeerId.value])
@@ -606,7 +679,7 @@ function pressArcadeControl(button) {
 }
 
 function pressLocalPlayerArcadeControl({ player, button }) {
-  if (!arcadeControlsEnabled.value || isRoomMode) return
+  if (!arcadeControlsEnabled.value || isRoomMode.value) return
   const keyMap = localPlayerKeyMaps.value?.[player]
   if (keyMap?.[button]) {
     startMappedPulse(`p${player}`, keyMap, button)
@@ -628,7 +701,7 @@ const initialSram = shallowRef(null)
 const biosReady = ref(false)
 const artifactGeneration = createArtifactGenerationGuard()
 const canUseSaves = computed(() => (
-  isRoomMode ? Boolean(isHostMode.value && isAuthed?.value) : !isGuestMode.value
+  isRoomMode.value ? Boolean(isHostMode.value && isAuthed?.value) : !isGuestMode.value
 ))
 const emulatorPaused = computed(() => Boolean(portalRef.value?.isPaused))
 const emulatorFastForward = computed(() => Boolean(portalRef.value?.isFastForward))
@@ -660,7 +733,7 @@ const emulatorReady = computed(() => (
   && !authLoading.value
   && !fatalError.value
   && !roomPasswordRequired.value
-  && (!isRoomMode || isHostMode.value)
+  && (!isRoomMode.value || isHostMode.value)
 ))
 
 function freezeBootMappings() {
@@ -718,12 +791,23 @@ async function resolveRuntimeArtifacts() {
 // A reconnect assigns a fresh peerId to signalMe but does not change the
 // room role. Only a ROM change or an actual host/guest role change should
 // invalidate the emulator runtime.
-watch([romMeta, () => signalMe.value?.isHost], () => {
+watch([romMeta, () => signalMe.value?.isHost], ([nextMeta, nextIsHost], [prevMeta, prevIsHost] = []) => {
+  if (
+    inPlaceSoloHostPromotion
+    && nextMeta === prevMeta
+    && nextIsHost === true
+    && rom.value
+    && biosReady.value
+  ) {
+    inPlaceSoloHostPromotion = false
+    return
+  }
+  inPlaceSoloHostPromotion = false
   artifactGeneration.invalidate()
   rom.value = null
   bios.value = []
   biosReady.value = false
-  if (isRoomMode) {
+  if (isRoomMode.value) {
     if (!signalMe.value) return
     if (!signalMe.value.isHost) return
   }
@@ -800,6 +884,142 @@ const localizedRom = computed(() => {
 const localizedTitle = computed(() => localizedRom.value ? getArcadeTitle(localizedRom.value) : null)
 const displayName = computed(() => localizedTitle.value?.titleZh || (isGuestMode.value ? '连接中…' : '加载中…'))
 const displayNameEn = computed(() => localizedTitle.value?.showEnglish ? localizedTitle.value.titleEn : '')
+const shareRomId = computed(() => romMeta.value?.id ?? (Number(props.id) || null))
+const shareGameTitle = computed(() => displayName.value || romMeta.value?.title || '')
+const shareGameTitleEn = computed(() => displayNameEn.value || '')
+const sharePlatform = computed(() => romMeta.value?.platform || 'arcade')
+const shareThumbnailUrl = computed(() => (
+  romMeta.value?.thumbnailUrl || (romMeta.value?.id ? `/api/roms/${romMeta.value.id}/thumbnail` : '')
+))
+
+function openShareCard(opts = {}) {
+  shareMode.value = opts.mode || (isRoomMode.value ? 'room' : 'rom')
+  shareRoomCode.value = opts.roomCode ?? (roomCode.value || '')
+  shareRoomName.value = opts.roomName ?? (roomInfo.value?.name || displayName.value || '')
+  shareHostUsername.value = opts.hostUsername ?? (authUser?.value?.username || '')
+  shareHasPassword.value = Boolean(opts.hasPassword ?? roomInfo.value?.hasPassword)
+  shareHasVacantP2.value = opts.hasVacantP2 ?? Boolean(roomAllowPlay.value && !p2PeerId.value)
+  sharePreviewBlob.value = opts.previewBlob ?? null
+  showShareCard.value = true
+}
+
+function onCloseShareCard() {
+  showShareCard.value = false
+  refocusEmulatorCanvas()
+}
+
+async function onOpenRoomShareCard() {
+  let liveBlob = null
+  if (isHostMode.value && booted.value) {
+    liveBlob = await Promise.resolve(portalRef.value?.captureCoverBlob?.()).catch(() => null)
+  }
+  const hostPeer = Object.values(signalPeers).find((p) => p?.isHost)
+  const hostUsername = isHostMode.value
+    ? (authUser?.value?.username || hostPeer?.username || '')
+    : (roomInfo.value?.hostUsername || hostPeer?.username || '')
+  openShareCard({
+    mode: isRoomMode.value ? 'room' : 'rom',
+    roomCode: roomCode.value || '',
+    roomName:
+      roomInfo.value?.name ||
+      (hostUsername ? `${hostUsername} 的 ${displayName.value}` : displayName.value),
+    hostUsername,
+    hasPassword: Boolean(roomInfo.value?.hasPassword || readRoomPassword(roomCode.value)),
+    hasVacantP2: Boolean(roomAllowPlay.value && !p2PeerId.value),
+    previewBlob: liveBlob,
+  })
+}
+
+function bindGuestKeyHandlers() {
+  if (guestKeysBound) return
+  guestKeysBound = true
+  document.addEventListener('keydown', guestKeyHandler, true)
+  document.addEventListener('keyup', guestKeyHandler, true)
+}
+
+async function startSoloCoopRoom() {
+  if (isRoomMode.value || !netplayEnabled.value) return
+  if (!isAuthed?.value) {
+    const redirectPath = route?.fullPath || route?.path || `/play/${romMeta.value?.id || props.id}`
+    router.push({ path: '/auth', query: { redirect: redirectPath } })
+    return
+  }
+  if (creatingSoloRoom.value || !romMeta.value?.id) return
+  creatingSoloRoom.value = true
+  try {
+    await flushProgressBeforeExit().catch(() => {})
+    const hostUsername = authUser?.value?.username || '玩家'
+    const roomName = `${hostUsername} 的 ${displayName.value}`.slice(0, 60)
+    const created = await api.roomCreate({
+      name: roomName,
+      romId: Number(romMeta.value.id),
+      isPublic: true,
+      allowPlay: true,
+    })
+    if (!created?.code) throw new Error('创建房间失败')
+
+    const liveBlob = await Promise.resolve(portalRef.value?.captureCoverBlob?.()).catch(() => null)
+    pendingSoloShareHandoff = {
+      sourceInstanceId: playerInstanceId,
+      code: created.code,
+      roomName: created.name || roomName,
+      hostUsername,
+      hasPassword: Boolean(created.hasPassword),
+      hasVacantP2: true,
+      previewBlob: liveBlob || null,
+      at: Date.now(),
+    }
+
+    const nextLocation = {
+      path: route?.path || `/play/${romMeta.value.id}`,
+      query: { ...(route?.query || {}), room: created.code },
+    }
+    if (typeof router?.replace === 'function') {
+      await router.replace(nextLocation)
+    } else if (typeof router?.push === 'function') {
+      await router.push(nextLocation)
+    }
+
+    await nextTick()
+    if (!instanceUnmounted) {
+      roomInfo.value = {
+        ...(roomInfo.value || {}),
+        ...created,
+        roomCode: created.code,
+        romId: Number(romMeta.value.id),
+        allowPlay: true,
+      }
+      inPlaceSoloHostPromotion = Boolean(rom.value && biosReady.value)
+      signalMe.value = { peerId: signalMe.value?.peerId || 'host-local', isHost: true }
+      activeRoomCode.value = created.code
+      setupRoom()
+      bindGuestKeyHandlers()
+      if (booted.value && typeof portalRef.value?.reboot === 'function') {
+        const stateSnapshot = await Promise.resolve(portalRef.value?.saveState?.()).catch(() => null)
+        await Promise.resolve(
+          portalRef.value.reboot({
+            retroarchConfig: retroarchConfig.value,
+            sram: initialSram.value,
+            state: stateSnapshot,
+          }),
+        ).catch(() => {})
+      }
+      openShareCard({
+        mode: 'room',
+        roomCode: created.code,
+        roomName: created.name || roomName,
+        hostUsername,
+        hasPassword: Boolean(created.hasPassword),
+        hasVacantP2: true,
+        previewBlob: liveBlob || null,
+      })
+    }
+  } catch (err) {
+    showToast(err?.message || '创建房间失败')
+  } finally {
+    creatingSoloRoom.value = false
+  }
+}
 watch(() => signalMe.value?.isHost, (isHost, wasHost) => {
   if (isHost !== wasHost) {
     releaseHeldNetplayP2Buttons()
@@ -823,7 +1043,7 @@ watch(authLoading, (loading) => {
 // letting a local gamepad hijack the remote guest's Player 2 slot.
 const retroarchConfig = computed(() => {
   const base = inputCfg.value || {}
-  if (isRoomMode && signalMe.value?.isHost) {
+  if (isRoomMode.value && signalMe.value?.isHost) {
     return {
       ...base,
       ...buildPlayer2RetroarchConfig(player2KeyMap.value),
@@ -837,9 +1057,9 @@ const retroarchConfig = computed(() => {
 async function loadMeta() {
   const id = Number(props.id)
   try {
-    if (isRoomMode) {
-      const pw = readRoomPassword(roomCode)
-      const room = await api.roomJoin(roomCode, pw)
+    if (isRoomMode.value) {
+      const pw = readRoomPassword(roomCode.value)
+      const room = await api.roomJoin(roomCode.value, pw)
       roomPasswordRequired.value = false
       roomInfo.value = room
       let locked = null
@@ -897,8 +1117,8 @@ async function loadMeta() {
       siblings.value = [found]
     }
   } catch (err) {
-    if (isRoomMode && (err?.data?.needsPassword || err?.status === 401)) {
-      const hadPw = Boolean(readRoomPassword(roomCode))
+    if (isRoomMode.value && (err?.data?.needsPassword || err?.status === 401)) {
+      const hadPw = Boolean(readRoomPassword(roomCode.value))
       promptRoomPassword(hadPw ? (err?.message || '房间密码不正确') : '')
       return
     }
@@ -908,12 +1128,12 @@ async function loadMeta() {
 
 async function submitDirectRoomPassword() {
   const pw = roomPasswordDraft.value
-  if (!pw || roomPasswordBusy.value || !roomCode) return
+  if (!pw || roomPasswordBusy.value || !roomCode.value) return
   roomPasswordBusy.value = true
   roomPasswordError.value = ''
   try {
-    await api.roomJoin(roomCode, pw)
-    writeRoomPassword(roomCode, pw)
+    await api.roomJoin(roomCode.value, pw)
+    writeRoomPassword(roomCode.value, pw)
     roomPasswordRequired.value = false
     fatalError.value = null
     await loadMeta()
@@ -933,7 +1153,7 @@ const currentVersionLabel = computed(() => {
 
 async function switchVersion(v) {
   versionMenuOpen.value = false
-  if (isRoomMode) return
+  if (isRoomMode.value) return
   if (!v || v.id === romMeta.value?.id) return
   await flushProgressBeforeExit()
   router.push(`/play/${v.id}`)
@@ -955,7 +1175,7 @@ function legacySaveDecisionKey(key) {
 }
 
 function offerLegacySaveImport() {
-  if (isRoomMode || typeof window === 'undefined') return
+  if (isRoomMode.value || typeof window === 'undefined') return
   const oldKey = legacySaveKey()
   const decisionKey = legacySaveDecisionKey(oldKey)
   const destinationKey = localKey.value
@@ -1233,7 +1453,7 @@ function onUpdateVolume(nextVal) {
 }
 
 function onToggleFastForward() {
-  if (isRoomMode || isGuestMode.value || !booted.value || applyingInput.value) return
+  if (isRoomMode.value || isGuestMode.value || !booted.value || applyingInput.value) return
   portalRef.value?.toggleFastForward?.()
   showToast(portalRef.value?.isFastForward ? '倍速快进已开启' : '已恢复原速')
   refocusEmulatorCanvas()
@@ -1311,8 +1531,8 @@ async function goBack() {
   try {
     await flushProgressBeforeExit()
   } finally {
-    if (isRoomMode) {
-      clearRoomPassword(roomCode)
+    if (isRoomMode.value) {
+      clearRoomPassword(roomCode.value)
       router.push('/rooms')
     } else {
       router.push('/')
@@ -1343,6 +1563,12 @@ function onKeyDown(e) {
   }
   if (e.key === 'Escape') {
     if (showInput.value) return
+    if (showShareCard.value) {
+      e.preventDefault()
+      showShareCard.value = false
+      refocusEmulatorCanvas()
+      return
+    }
     if (versionMenuOpen.value) {
       e.preventDefault()
       versionMenuOpen.value = false
@@ -1372,7 +1598,7 @@ function onKeyDown(e) {
     return
   }
 
-  const soloExtraKeyboards = isRoomMode
+  const soloExtraKeyboards = isRoomMode.value
     ? []
     : [
         localPlayerKeyMaps.value?.[2],
@@ -1381,8 +1607,8 @@ function onKeyDown(e) {
       ]
 
   const hk = resolvePlayerHotkey(e, {
-    inputModalOpen: showInput.value,
-    isRoomMode,
+    inputModalOpen: showInput.value || showShareCard.value,
+    isRoomMode: isRoomMode.value,
     isGuestMode: Boolean(isGuestMode.value),
     canSave: canUseSaves.value,
     player1Keyboard: player1KeyMap.value,
@@ -1400,7 +1626,7 @@ function onKeyDown(e) {
 }
 
 function onKeyUp(e) {
-  const soloExtraKeyboards = isRoomMode
+  const soloExtraKeyboards = isRoomMode.value
     ? []
     : [
         localPlayerKeyMaps.value?.[2],
@@ -1408,8 +1634,8 @@ function onKeyUp(e) {
         localPlayerKeyMaps.value?.[4],
       ]
   const hk = resolvePlayerHotkey(e, {
-    inputModalOpen: showInput.value,
-    isRoomMode,
+    inputModalOpen: showInput.value || showShareCard.value,
+    isRoomMode: isRoomMode.value,
     isGuestMode: Boolean(isGuestMode.value),
     canSave: canUseSaves.value,
     player1Keyboard: player1KeyMap.value,
@@ -1510,8 +1736,8 @@ watch(remoteVideoRef, (video) => {
 function setupRoom() {
   try { rtc?.close() } catch {}
   try { signal?.close() } catch {}
-  const password = readRoomPassword(roomCode)
-  signal = useRoomSignal({ code: roomCode, password })
+  const password = readRoomPassword(roomCode.value)
+  signal = useRoomSignal({ code: roomCode.value, password })
 
   rtc = useWebRTC({
     signal,
@@ -1673,7 +1899,7 @@ function setupRoom() {
   })
   signal.on('error', (msg) => {
     if (msg.reason === 'bad-password') {
-      const hadPw = Boolean(readRoomPassword(roomCode))
+      const hadPw = Boolean(readRoomPassword(roomCode.value))
       promptRoomPassword(hadPw ? '房间密码错误，请重新输入' : '')
       return
     }
@@ -1862,7 +2088,7 @@ function guestKeyHandler(e) {
 // (=handled) if we're a room guest and we forward the input over the DC
 // instead of letting it dispatch a local keyboard event.
 function guestButtonInterceptor(action, button) {
-  if (!isRoomMode) return false
+  if (!isRoomMode.value) return false
   if (!signalMe.value || signalMe.value.isHost) return false
   if (!canGuestPlay.value) return true   // observer mode: swallow
   rtc?.sendData({ type: 'input', action, button })
@@ -1873,7 +2099,7 @@ function guestButtonInterceptor(action, button) {
 // room welcome as a non-modal side panel and must never pause guest gamepads
 // or mask host controller input (C1).
 const blockingOverlayOpen = computed(() => Boolean(
-  showInput.value || showControls.value || showSaves.value || versionMenuOpen.value,
+  showInput.value || showControls.value || showSaves.value || versionMenuOpen.value || showShareCard.value,
 ))
 
 watch(
@@ -1965,14 +2191,32 @@ onMounted(() => {
   // If the emulator still hasn't booted after 30 s, surface a "long load" hint
   // so the user knows they can refresh instead of staring at a spinner.
   slowTimer = setTimeout(() => { if (!booted.value) loadingSlow.value = true }, 30000)
-  if (isRoomMode) {
+  if (isRoomMode.value) {
     setupRoom()
-    document.addEventListener('keydown', guestKeyHandler, true)
-    document.addEventListener('keyup', guestKeyHandler, true)
+    bindGuestKeyHandlers()
+    if (
+      pendingSoloShareHandoff
+      && pendingSoloShareHandoff.sourceInstanceId !== playerInstanceId
+      && pendingSoloShareHandoff.code === roomCode.value
+      && Date.now() - pendingSoloShareHandoff.at < 15_000
+    ) {
+      const handoff = pendingSoloShareHandoff
+      pendingSoloShareHandoff = null
+      openShareCard({
+        mode: 'room',
+        roomCode: handoff.code,
+        roomName: handoff.roomName,
+        hostUsername: handoff.hostUsername,
+        hasPassword: handoff.hasPassword,
+        hasVacantP2: handoff.hasVacantP2,
+        previewBlob: handoff.previewBlob,
+      })
+    }
   }
 })
 
 onBeforeUnmount(() => {
+  instanceUnmounted = true
   setNativeGamepadMask(gamepadOverlayMaskToken, false)
   onPageHide()
   try { unregisterRouterGuard?.() } catch {}
@@ -2267,6 +2511,34 @@ onBeforeUnmount(() => {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
+.solo-coop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(74, 222, 128, 0.38);
+  background: rgba(52, 199, 89, 0.18);
+  color: #dcfce7;
+  font-size: 12px;
+  font-weight: 650;
+  font-family: inherit;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.solo-coop-btn:hover:not(:disabled) {
+  background: rgba(52, 199, 89, 0.3);
+  border-color: rgba(74, 222, 128, 0.65);
+  color: #fff;
+}
+.solo-coop-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .ver-switch { position: relative; }
 .ver-btn {
   display: inline-flex;
@@ -2392,9 +2664,22 @@ onBeforeUnmount(() => {
   opacity: 0; transform: translateX(-50%) translateY(12px);
 }
 
+@media (max-width: 768px) {
+  .solo-coop-label { display: none; }
+  .solo-coop-btn {
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 6px;
+  }
+}
+
 @media (max-width: 380px) {
   .room-chip,
-  .ver-btn {
+  .ver-btn,
+  .solo-coop-btn {
     width: 30px;
     min-width: 30px;
     height: 34px;
@@ -2404,7 +2689,8 @@ onBeforeUnmount(() => {
   }
   .chip-count,
   .chip-ping,
-  .ver-cur { display: none; }
+  .ver-cur,
+  .solo-coop-label { display: none; }
 }
 
 @media (min-width: 769px) {

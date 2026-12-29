@@ -12,6 +12,14 @@
           >
             {{ copiedInvite ? '已复制' : '复制邀请' }}
           </button>
+          <button
+            type="button"
+            class="rp-copy-btn rp-share-btn"
+            data-testid="open-room-share-card"
+            @click="$emit('share-card')"
+          >
+            分享卡片
+          </button>
           <span class="rp-state" :class="connected ? 'ok' : 'pending'">
             {{ connected ? (isHost ? '主机' : '已连接') : '连接中…' }}
           </span>
@@ -151,7 +159,7 @@ const props = defineProps({
   peers: { type: Object, default: () => ({}) },
   chat: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['close', 'send', 'assign-p2', 'claim-p2', 'release-p2'])
+const emit = defineEmits(['close', 'send', 'assign-p2', 'claim-p2', 'release-p2', 'share-card'])
 
 const draft = ref('')
 const logRef = ref(null)
@@ -161,10 +169,14 @@ let cooldownTimer = null
 let copiedTimer = null
 
 async function copyInvite() {
-  const inviteUrl =
-    typeof window !== 'undefined' && window.location?.href
-      ? window.location.href
-      : String(props.code || '')
+  const cleanCode = String(props.code || '').trim()
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : ''
+  const inviteUrl = cleanCode
+    ? `${origin}/join/${encodeURIComponent(cleanCode)}`
+    : (typeof window !== 'undefined' && window.location?.href ? window.location.href : '')
   try {
     await navigator?.clipboard?.writeText?.(inviteUrl)
     copiedInvite.value = true
@@ -258,7 +270,7 @@ onBeforeUnmount(() => {
   padding: 14px 16px 10px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
-.rp-title { display: flex; align-items: center; gap: 8px; }
+.rp-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .rp-code  { font-family: ui-monospace, monospace; font-size: 14px; letter-spacing: 0.12em; }
 .rp-copy-btn {
   padding: 2px 8px;
@@ -271,6 +283,15 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .rp-copy-btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.rp-share-btn {
+  border-color: rgba(74, 222, 128, 0.38);
+  background: rgba(52, 199, 89, 0.16);
+  color: #bbf7d0;
+}
+.rp-share-btn:hover {
+  background: rgba(52, 199, 89, 0.28);
+  color: #fff;
+}
 .rp-state {
   font-size: 11px;
   padding: 2px 8px;

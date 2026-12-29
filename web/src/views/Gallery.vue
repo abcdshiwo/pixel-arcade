@@ -44,6 +44,8 @@
         </div>
       </header>
 
+      <LobbyHeroBanner v-if="netplayEnabled" />
+
       <nav class="library-tabs" aria-label="平台筛选">
         <button
           type="button"
@@ -197,6 +199,26 @@
                 <path d="M12 17.3 5.82 21l1.64-7.03L2 9.24l7.19-.61L12 2l2.81 6.63 7.19.61-5.46 4.73L18.18 21z" />
               </svg>
             </button>
+
+            <button
+              v-if="netplayEnabled"
+              type="button"
+              class="coop-quick-button"
+              data-testid="card-quick-coop-btn"
+              title="开房邀好友一起玩"
+              :aria-label="`开房邀好友一起玩 ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
+              :disabled="quickCoopBusyId === rom.id"
+              @click.stop="openQuickCoop(rom)"
+              @keydown.stop
+            >
+              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+              <span>{{ quickCoopBusyId === rom.id ? '开房中' : '一起玩' }}</span>
+            </button>
           </div>
 
           <div class="game-card-body">
@@ -249,9 +271,10 @@ import { useSettings } from '../composables/useSettings.js'
 import { useRecentPlays } from '../composables/useRecentPlays.js'
 import { getPlatform, platforms, tabGroups } from '../constants/platforms.js'
 import { arcadeAccessibleTitle, arcadeSearchText, getArcadeTitle } from '../utils/arcadeTitles.js'
+import LobbyHeroBanner from '../components/LobbyHeroBanner.vue'
 
 const router = useRouter()
-const { isAuthed } = useAuth()
+const { isAuthed, user } = useAuth()
 const { settings } = useSettings()
 const { recentIds, refreshRecentPlays } = useRecentPlays()
 
@@ -268,7 +291,11 @@ const platformFilter = ref('all')
 const coreFilter = ref('all')
 const variantFilter = ref('all')
 const failedThumbnailIds = ref(new Set())
+const quickCoopBusyId = ref(null)
 
+const netplayEnabled = computed(() => (
+  settings.value?.netplayEnabled !== false && settings.value?.netplayEnabled !== '0'
+))
 const guestPlayEnabled = computed(() => (
   settings.value?.guestPlayEnabled === true || settings.value?.guestPlayEnabled === '1'
 ))
@@ -481,6 +508,39 @@ function play(rom) {
     return
   }
   router.push(`/play/${rom.id}`)
+}
+
+async function openQuickCoop(rom) {
+  if (!rom?.id) return
+  if (!isAuthed.value) {
+    router.push(`/auth?redirect=${encodeURIComponent(`/play/${rom.id}`)}`)
+    return
+  }
+  if (quickCoopBusyId.value !== null) return
+  if (typeof api?.roomCreate !== 'function') {
+    router.push('/rooms')
+    return
+  }
+  quickCoopBusyId.value = rom.id
+  try {
+    const hostName = user?.value?.username || '玩家'
+    const gameTitle = titleFor(rom)?.titleZh || rom.title || '联机房'
+    const created = await api.roomCreate({
+      name: `${hostName} 的 ${gameTitle}`.slice(0, 60),
+      romId: Number(rom.id),
+      isPublic: true,
+      allowPlay: true,
+    })
+    if (created?.code) {
+      router.push(`/play/${rom.id}?room=${encodeURIComponent(created.code)}`)
+    } else {
+      router.push('/rooms')
+    }
+  } catch (error) {
+    window.alert?.(error?.message || '开房失败')
+  } finally {
+    quickCoopBusyId.value = null
+  }
 }
 
 function onCardKeydown(event, rom) {
@@ -890,7 +950,7 @@ function onCardKeydown(event, rom) {
   z-index: 2;
   bottom: 7px;
   left: 7px;
-  max-width: calc(100% - 50px);
+  max-width: calc(100% - 92px);
   padding: 3px 6px;
   overflow: hidden;
   color: var(--arcade-green);
@@ -936,6 +996,44 @@ function onCardKeydown(event, rom) {
 }
 .favorite-button:focus-visible { box-shadow: 0 0 0 3px rgba(255, 194, 71, 0.2); }
 .favorite-button.active { color: var(--arcade-amber); border-color: rgba(255, 194, 71, 0.7); }
+
+.coop-quick-button {
+  position: absolute;
+  z-index: 3;
+  right: 7px;
+  bottom: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  color: #d6fbff;
+  background: rgba(5, 12, 18, 0.9);
+  border: 1px solid rgba(33, 230, 255, 0.45);
+  border-radius: 3px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.9;
+  transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast), opacity var(--t-fast);
+}
+.game-card:hover .coop-quick-button,
+.coop-quick-button:focus-visible {
+  opacity: 1;
+}
+.coop-quick-button:hover:not(:disabled),
+.coop-quick-button:focus-visible {
+  color: #03151a;
+  background: var(--arcade-cyan);
+  border-color: #9ff3ff;
+  outline: 0;
+}
+.coop-quick-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
 
 .game-card-body {
   display: grid;

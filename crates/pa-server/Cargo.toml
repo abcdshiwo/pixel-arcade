@@ -9,6 +9,7 @@ name = "pixel-arcade"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -20,11 +21,13 @@ futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+image.workspace = true
 moka.workspace = true
 pa-core.workspace = true
 pa-netplay.workspace = true
 pa-storage.workspace = true
 percent-encoding.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

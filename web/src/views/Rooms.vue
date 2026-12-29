@@ -6,11 +6,24 @@
         <p class="page-sub">和朋友一起开房联机，支持全平台主机和街机 · 游客可直接围观公开房间</p>
       </div>
       <div class="page-head-actions">
+        <button
+          type="button"
+          class="btn btn-quick-match"
+          data-testid="rooms-quick-match-btn"
+          :disabled="quickMatching"
+          @click="onQuickMatch"
+        >
+          {{ quickMatching ? '匹配中…' : '⚡ 快速加入缺 2P 房间' }}
+        </button>
         <button class="btn" @click="showJoin = true">输入房间码</button>
         <button v-if="isAuthed" class="btn btn-primary" @click="showCreate = true">新建房间</button>
         <router-link v-else to="/auth" class="btn btn-primary">登录后创建</router-link>
       </div>
     </header>
+
+    <p v-if="quickMatchNotice" class="quick-match-notice" role="status" data-testid="rooms-quick-match-notice">
+      {{ quickMatchNotice }}
+    </p>
 
     <section v-if="isAuthed && myOpenRooms.length" class="section">
       <h2 class="section-title">我主持的</h2>
@@ -29,6 +42,13 @@
               <span class="badge" :class="r.isPublic ? 'badge-success' : ''">
                 {{ r.isPublic ? '公开' : '私密' }}
               </span>
+              <span v-if="r.allowPlay === false" class="badge">仅观战</span>
+              <span
+                v-else-if="r.hasVacantP2 !== false"
+                class="badge badge-success badge-vacant-p2"
+                data-testid="vacant-p2-badge"
+              >缺 2P · 来一起玩</span>
+              <span v-else class="badge">2P 已满 · 可围观</span>
               <span v-if="r.onlineCount > 0" class="badge">{{ r.onlineCount }} 人在线</span>
             </div>
             <div class="row-meta">
@@ -46,6 +66,7 @@
           </div>
           <div class="row-actions" @click.stop>
             <button class="btn btn-sm btn-primary" @click="resume(r)">进入</button>
+            <button type="button" class="btn btn-sm" data-testid="room-row-share-btn" @click.stop="openRoomShare(r)">分享</button>
             <button class="btn btn-sm" @click="editRoom = r">编辑</button>
             <button class="btn btn-sm btn-danger" @click="closeRoom(r)">关闭</button>
           </div>
@@ -81,6 +102,13 @@
                 <span class="dot" :class="{ on: r.hostOnline, off: r.hostOnline === false }"></span>
                 {{ r.hostOnline === false ? '等待房主' : '在线' }}
               </span>
+              <span v-if="r.allowPlay === false" class="badge">仅观战</span>
+              <span
+                v-else-if="r.hasVacantP2 !== false"
+                class="badge badge-success badge-vacant-p2"
+                data-testid="vacant-p2-badge"
+              >缺 2P · 来一起玩</span>
+              <span v-else class="badge">2P 已满 · 可围观</span>
               <span v-if="r.onlineCount > 0" class="badge">{{ r.onlineCount }} 人在线</span>
               <span v-if="r.hasPassword" class="badge">需密码</span>
             </div>
@@ -99,6 +127,9 @@
             </div>
           </div>
           <div class="row-actions">
+            <button type="button" class="btn btn-sm" data-testid="room-row-share-btn" @click.stop="openRoomShare(r)">
+              分享
+            </button>
             <button class="btn btn-sm btn-primary">
               {{ isAuthed ? '加入' : '围观' }}
             </button>
@@ -110,11 +141,27 @@
     <CreateRoomDialog v-if="showCreate" @close="showCreate = false" @created="onCreated" />
     <JoinRoomDialog v-if="showJoin || pendingRoom" :room="pendingRoom" @close="showJoin = false; pendingRoom = null" @joined="onJoined" />
     <EditRoomDialog v-if="editRoom" :room="editRoom" @close="editRoom = null" @updated="onEdited" />
+    <ShareCardDialog
+      :open="showShareCard"
+      :mode="shareMode"
+      :room-code="shareRoomCode"
+      :room-name="shareRoomName"
+      :host-username="shareHostUsername"
+      :has-password="shareHasPassword"
+      :has-vacant-p2="shareHasVacantP2"
+      :rom-id="shareRomId"
+      :game-title="shareGameTitle"
+      :game-title-en="shareGameTitleEn"
+      :platform="sharePlatform"
+      :thumbnail-url="shareThumbnailUrl"
+      :live-preview-blob="sharePreviewBlob"
+      @close="showShareCard = false"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client.js'
 import { useAuth } from '../composables/useAuth.js'
@@ -123,9 +170,10 @@ import { getArcadeTitle } from '../utils/arcadeTitles.js'
 import CreateRoomDialog from '../components/CreateRoomDialog.vue'
 import JoinRoomDialog from '../components/JoinRoomDialog.vue'
 import EditRoomDialog from '../components/EditRoomDialog.vue'
+import ShareCardDialog from '../components/ShareCardDialog.vue'
 
 const router = useRouter()
-const { isAuthed } = useAuth()
+const { isAuthed, user } = useAuth()
 
 const publicRooms = ref([])
 const myRooms = ref([])
@@ -134,6 +182,23 @@ const showCreate = ref(false)
 const showJoin = ref(false)
 const pendingRoom = ref(null)
 const editRoom = ref(null)
+const quickMatching = ref(false)
+const quickMatchNotice = ref('')
+let noticeTimer = null
+
+const showShareCard = ref(false)
+const shareMode = ref('room')
+const shareRoomCode = ref('')
+const shareRoomName = ref('')
+const shareHostUsername = ref('')
+const shareHasPassword = ref(false)
+const shareHasVacantP2 = ref(true)
+const shareRomId = ref(null)
+const shareGameTitle = ref('')
+const shareGameTitleEn = ref('')
+const sharePlatform = ref('arcade')
+const shareThumbnailUrl = ref('')
+const sharePreviewBlob = ref(null)
 
 const myOpenRooms = computed(() => myRooms.value.filter((r) => !r.closedAt))
 
@@ -154,6 +219,65 @@ function pickRoom(r) {
   else router.push(`/play/${r.romId}?room=${r.code}`)
 }
 function resume(r) { router.push(`/play/${r.romId}?room=${r.code}`) }
+
+function showNotice(msg) {
+  quickMatchNotice.value = msg
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => {
+    quickMatchNotice.value = ''
+    noticeTimer = null
+  }, 3600)
+}
+
+async function onQuickMatch() {
+  if (quickMatching.value) return
+  quickMatchNotice.value = ''
+  if (typeof api?.roomQuickMatch !== 'function') {
+    const candidate = publicRooms.value.find(
+      (r) => r && r.allowPlay !== false && r.hasVacantP2 !== false && !r.hasPassword,
+    )
+    if (candidate?.code) router.push(`/join/${encodeURIComponent(candidate.code)}`)
+    else showNotice('暂无空位公开房，新建一间邀好友一起玩吧')
+    return
+  }
+  quickMatching.value = true
+  try {
+    const res = await api.roomQuickMatch()
+    const matchedCode = res?.room?.code || res?.code
+    if (matchedCode) {
+      router.push(`/join/${encodeURIComponent(String(matchedCode).trim().toUpperCase())}`)
+    } else {
+      showNotice('暂无空位公开房，新建一间邀好友一起玩吧')
+    }
+  } catch {
+    showNotice('暂无空位公开房，新建一间邀好友一起玩吧')
+  } finally {
+    quickMatching.value = false
+  }
+}
+
+function openRoomShare(r) {
+  if (!r) return
+  const t = roomTitle(r)
+  shareMode.value = 'room'
+  shareRoomCode.value = r.code || ''
+  shareRoomName.value = r.name || ''
+  shareHostUsername.value = r.hostUsername || user?.value?.username || ''
+  shareHasPassword.value = Boolean(r.hasPassword)
+  shareHasVacantP2.value = r.allowPlay !== false && r.hasVacantP2 !== false
+  shareRomId.value = r.romId ?? null
+  shareGameTitle.value = t?.titleZh || r.romTitle || ''
+  shareGameTitleEn.value = t?.showEnglish ? t.titleEn : ''
+  sharePlatform.value = r.romPlatform || 'arcade'
+  shareThumbnailUrl.value =
+    r.romThumbnailUrl || r.thumbnailUrl || (r.romId ? `/api/roms/${r.romId}/thumbnail` : '')
+  sharePreviewBlob.value = null
+  showShareCard.value = true
+}
+
+onBeforeUnmount(() => {
+  if (noticeTimer) clearTimeout(noticeTimer)
+})
 async function closeRoom(r) {
   if (!confirm(`关闭房间 "${r.name}"？已连接的玩家会被踢出。`)) return
   try {
@@ -202,6 +326,31 @@ function roomTitle(room) {
 
 <style scoped>
 .rooms-page { padding-bottom: 60px; }
+
+.btn-quick-match {
+  color: var(--success, #16a34a);
+  border-color: color-mix(in srgb, var(--success, #16a34a) 38%, var(--border));
+  background: color-mix(in srgb, var(--success, #16a34a) 10%, var(--bg-1));
+  font-weight: 600;
+}
+.btn-quick-match:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--success, #16a34a) 18%, var(--bg-1));
+  border-color: color-mix(in srgb, var(--success, #16a34a) 55%, var(--border));
+}
+
+.quick-match-notice {
+  margin: -10px 0 20px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-1));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.badge-vacant-p2 {
+  font-weight: 650;
+}
 
 .section { margin-bottom: 32px; }
 .section-title {

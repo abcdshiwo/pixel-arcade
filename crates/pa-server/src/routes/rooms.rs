@@ -16,7 +16,7 @@ use pa_core::fingerprint::compute_compatibility_status;
 use pa_core::policy::{
     PublicationInputs, generate_room_code, is_manual_build_details, publication_mode,
 };
-use pa_netplay::{OutboundWs, PeerUser};
+use pa_netplay::{OutboundWs, PeerUser, RoomLiveSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -31,6 +31,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/rooms", get(list_public_rooms).post(create_room))
         .route("/api/rooms/public", get(list_public_rooms))
         .route("/api/rooms/mine", get(list_my_rooms))
+        .route("/api/rooms/quick-match", post(quick_match_room))
         .route("/api/rooms/{code}/join", post(join_room))
         .route("/api/rooms/{code}", patch(update_room).delete(close_room))
         .route("/api/rooms/{code}/ws", get(room_ws))
@@ -278,14 +279,17 @@ struct RoomResponse {
     host_online: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     online_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_occupied: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_vacant_p2: Option<bool>,
 }
 
 impl JoinedRoomRow {
     fn into_response(
         self,
         publication_mode: Option<&'static str>,
-        host_online: Option<bool>,
-        online_count: Option<usize>,
+        snapshot: RoomLiveSnapshot,
     ) -> RoomResponse {
         RoomResponse {
             id: self.id,
@@ -312,8 +316,10 @@ impl JoinedRoomRow {
             core_version: self.core_version,
             core_artifact_fingerprint: self.core_artifact_fingerprint.trim().to_string(),
             publication_mode,
-            host_online,
-            online_count,
+            host_online: Some(snapshot.host_online),
+            online_count: Some(snapshot.online_count),
+            p2_occupied: Some(snapshot.p2_occupied),
+            has_vacant_p2: Some(snapshot.has_vacant_p2),
         }
     }
 }
@@ -370,9 +376,8 @@ async fn list_public_rooms(State(state): State<AppState>) -> AppResult<Json<Room
     let rooms = rows
         .into_iter()
         .map(|row| {
-            let host_online = hub.is_host_online(&row.code);
-            let online_count = hub.get_online_peer_count(&row.code);
-            row.into_response(None, Some(host_online), Some(online_count))
+            let snapshot = hub.room_snapshot(&row.code, row.allow_play);
+            row.into_response(None, snapshot)
         })
         .collect();
 
@@ -398,13 +403,161 @@ async fn list_my_rooms(
     let rooms = rows
         .into_iter()
         .map(|row| {
-            let host_online = hub.is_host_online(&row.code);
-            let online_count = hub.get_online_peer_count(&row.code);
-            row.into_response(None, Some(host_online), Some(online_count))
+            let snapshot = hub.room_snapshot(&row.code, row.allow_play);
+            row.into_response(None, snapshot)
         })
         .collect();
 
     Ok(Json(RoomsListResponse { rooms }))
+}
+
+#[derive(Debug, Serialize)]
+struct QuickMatchResponse {
+    room: RoomResponse,
+}
+
+struct ParsedQuickMatch {
+    platform: Option<String>,
+    rom_id: Option<i64>,
+}
+
+fn parse_quick_match_body(body: &Bytes) -> AppResult<ParsedQuickMatch> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(ParsedQuickMatch {
+            platform: None,
+            rom_id: None,
+        });
+    }
+
+    let bad_req = || AppError::BadRequest("参数不合法".into());
+    let val: Value = serde_json::from_slice(body).map_err(|_| bad_req())?;
+    if val.is_null() {
+        return Ok(ParsedQuickMatch {
+            platform: None,
+            rom_id: None,
+        });
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(bad_req());
+    };
+
+    let platform = match obj.get("platform") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err(bad_req()),
+    };
+
+    let rom_id = match obj.get("romId") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let id = n.as_i64().ok_or_else(bad_req)?;
+            if id > 0 { Some(id) } else { None }
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let id = trimmed.parse::<i64>().map_err(|_| bad_req())?;
+                if id > 0 { Some(id) } else { None }
+            }
+        }
+        Some(_) => return Err(bad_req()),
+    };
+
+    Ok(ParsedQuickMatch { platform, rom_id })
+}
+
+async fn quick_match_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Json<QuickMatchResponse>> {
+    let me = auth::optional_user(&state, &headers).await?;
+
+    if state.get_setting("netplayEnabled").await? != "1"
+        && me.as_ref().map(|u| u.role.as_str()) != Some("admin")
+    {
+        return Err(AppError::Forbidden("管理员已关闭对战功能".into()));
+    }
+
+    let filter = parse_quick_match_body(&body)?;
+
+    let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(JOINED_ROOM_SELECT);
+    qb.push(
+        " WHERE r.status = 1 AND r.closed_at IS NULL AND r.is_public = TRUE AND r.password_hash IS NULL",
+    );
+    if let Some(ref platform) = filter.platform {
+        qb.push(" AND rom.platform = ");
+        qb.push_bind(platform);
+    }
+    if let Some(rom_id) = filter.rom_id {
+        qb.push(" AND r.rom_id = ");
+        qb.push_bind(rom_id);
+    }
+    qb.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT 100");
+
+    let rows: Vec<JoinedRoomRow> = qb
+        .build_query_as()
+        .fetch_all(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+
+    let hub = state.room_hub();
+    let my_user_id = me.as_ref().map(|u| u.id);
+
+    let mut best: Option<(u8, JoinedRoomRow, RoomLiveSnapshot)> = None;
+    for row in rows {
+        let snapshot = hub.room_snapshot(&row.code, row.allow_play);
+        if my_user_id == Some(row.host_user_id) && snapshot.online_count <= 1 {
+            continue;
+        }
+
+        let tier: u8 = if snapshot.host_online && snapshot.has_vacant_p2 {
+            0
+        } else if !snapshot.host_online && snapshot.has_vacant_p2 {
+            1
+        } else if snapshot.host_online {
+            2
+        } else {
+            3
+        };
+
+        let should_replace = match &best {
+            None => true,
+            Some((best_tier, best_row, _)) => {
+                (
+                    tier,
+                    std::cmp::Reverse(row.created_at),
+                    std::cmp::Reverse(row.id),
+                ) < (
+                    *best_tier,
+                    std::cmp::Reverse(best_row.created_at),
+                    std::cmp::Reverse(best_row.id),
+                )
+            }
+        };
+        if should_replace {
+            best = Some((tier, row, snapshot));
+        }
+    }
+
+    let Some((_, row, snapshot)) = best else {
+        return Err(AppError::NotFound(
+            "当前暂无可直接加入的公开房间，快去开一间吧".into(),
+        ));
+    };
+
+    Ok(Json(QuickMatchResponse {
+        room: row.into_response(None, snapshot),
+    }))
 }
 
 struct ParsedCreateRoom {
@@ -592,6 +745,8 @@ async fn create_room(
         publication_mode: Some(ready.publication_mode),
         host_online: None,
         online_count: None,
+        p2_occupied: None,
+        has_vacant_p2: None,
     }))
 }
 
@@ -644,12 +799,9 @@ async fn join_room(
         }
     }
 
-    let host_online = state.room_hub().is_host_online(&code);
-    let online_count = state.room_hub().get_online_peer_count(&code);
+    let snapshot = state.room_hub().room_snapshot(&code, row.allow_play);
 
-    Ok(Json(
-        row.into_response(None, Some(host_online), Some(online_count)),
-    ))
+    Ok(Json(row.into_response(None, snapshot)))
 }
 
 struct ParsedPatchRoom {
@@ -821,8 +973,8 @@ async fn update_room(
         .await
         .map_err(map_sqlx_error)?;
 
-    let online_count = state.room_hub().get_online_peer_count(&code);
-    Ok(Json(joined.into_response(None, None, Some(online_count))))
+    let snapshot = state.room_hub().room_snapshot(&code, joined.allow_play);
+    Ok(Json(joined.into_response(None, snapshot)))
 }
 
 async fn close_room(

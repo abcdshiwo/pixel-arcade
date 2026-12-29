@@ -38,6 +38,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        fonts-wqy-microhei \
         gosu \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 pixel \

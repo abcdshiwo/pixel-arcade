@@ -118,6 +118,7 @@ export const api = {
   roomsMine:   () => request('/api/rooms/mine'),
   roomCreate:  (body) => request('/api/rooms', { method: 'POST', body }),
   roomJoin:    (code, password) => request(`/api/rooms/${encodeURIComponent(code)}/join`, { method: 'POST', body: { password: password || '' } }),
+  roomQuickMatch: (body = {}) => request('/api/rooms/quick-match', { method: 'POST', body }),
   roomUpdate:  (code, patch) => request(`/api/rooms/${encodeURIComponent(code)}`, { method: 'PATCH', body: patch }),
   roomClose:   (code) => request(`/api/rooms/${encodeURIComponent(code)}`, { method: 'DELETE' }),
 
