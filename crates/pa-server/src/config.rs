@@ -23,7 +23,7 @@ pub const DEFAULT_RATE_LIMIT_DOWNLOAD_PER_MIN: u32 = 120;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 536_870_912; // 512 MiB
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 16_777_216; // 16 MiB
-pub const DEFAULT_USER_QUOTA_BYTES: i64 = 0;
+pub const DEFAULT_USER_QUOTA_BYTES: i64 = 2 * 1024 * 1024 * 1024; // 2 GiB (0 = unlimited)
 
 pub const MIN_INITIAL_ADMIN_PASSWORD_CHARS: usize = 10;
 
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(cfg.request_timeout_secs, 30);
         assert_eq!(cfg.max_upload_bytes, 536_870_912);
         assert_eq!(cfg.max_state_bytes, 16_777_216);
-        assert_eq!(cfg.default_user_quota_bytes, 0);
+        assert_eq!(cfg.default_user_quota_bytes, 2 * 1024 * 1024 * 1024);
         assert!(cfg.registration_enabled_default);
         assert!(!cfg.experimental_unverified_enabled);
         assert!(cfg.turn.is_none());

@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -9,7 +10,8 @@ use http::HeaderMap;
 use moka::future::Cache;
 use pa_netplay::RoomHub;
 use pa_storage::{BlobStore, StorageError};
-use sqlx::PgPool;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::config::ServerConfig;
 use crate::error::{AppError, AppResult};
@@ -46,8 +48,12 @@ pub struct AppStateInner {
     pub upload_limiter: KeyedRateLimiter,
     pub download_limiter: KeyedRateLimiter,
     pub session_cache: Cache<String, CachedSession>,
+    pub user_sessions: Arc<DashMap<i64, HashSet<String>>>,
+    pub auth_epoch: AtomicU64,
+    pub user_auth_epochs: DashMap<i64, u64>,
     pub dirty_sessions: DashMap<i64, DateTime<Utc>>,
     pub settings_cache: Cache<&'static str, HashMap<String, String>>,
+    pub admin_stats_cache: Cache<&'static str, Value>,
     pub mutation_lock: tokio::sync::Mutex<()>,
 }
 
@@ -56,14 +62,47 @@ impl AppState {
         let auth_limiter = KeyedRateLimiter::new(config.rate_limit_auth_per_min);
         let upload_limiter = KeyedRateLimiter::new(config.rate_limit_upload_per_min);
         let download_limiter = KeyedRateLimiter::new(config.rate_limit_download_per_min);
+        let user_sessions: Arc<DashMap<i64, HashSet<String>>> = Arc::new(DashMap::new());
+        let user_sessions_for_eviction = user_sessions.clone();
         let session_cache = Cache::builder()
             .max_capacity(50_000)
             .time_to_live(Duration::from_secs(60))
+            .eviction_listener(
+                move |token_hash: Arc<String>, cached: CachedSession, cause| {
+                    // Explicit invalidations and replacements are managed directly by auth.rs so a
+                    // delayed eviction callback cannot drop a newly re-inserted session hash.
+                    if matches!(
+                        cause,
+                        moka::notification::RemovalCause::Explicit
+                            | moka::notification::RemovalCause::Replaced
+                    ) {
+                        return;
+                    }
+                    let uid = cached.user.id;
+                    if let Some(mut entry) = user_sessions_for_eviction.get_mut(&uid) {
+                        entry.remove(token_hash.as_str());
+                        if entry.is_empty() {
+                            drop(entry);
+                            user_sessions_for_eviction.remove_if(&uid, |_, set| set.is_empty());
+                        }
+                    }
+                },
+            )
             .build();
         let settings_cache = Cache::builder()
             .max_capacity(4)
             .time_to_live(Duration::from_secs(30))
             .build();
+        let admin_stats_cache = Cache::builder()
+            .max_capacity(2)
+            .time_to_live(Duration::from_secs(15))
+            .build();
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async {
+                let _ = pa_storage::crypto::warm_dummy_password_hash().await;
+            });
+        }
 
         Self {
             inner: Arc::new(AppStateInner {
@@ -76,8 +115,12 @@ impl AppState {
                 upload_limiter,
                 download_limiter,
                 session_cache,
+                user_sessions,
+                auth_epoch: AtomicU64::new(0),
+                user_auth_epochs: DashMap::new(),
                 dirty_sessions: DashMap::new(),
                 settings_cache,
+                admin_stats_cache,
                 mutation_lock: tokio::sync::Mutex::new(()),
             }),
         }
@@ -139,6 +182,48 @@ impl AppState {
             .remove_if(&key, |_, tx| tx.receiver_count() == 0);
     }
 
+    /// Marks all currently open rooms hosted by `user_id` as closed in the provided transaction
+    /// and returns their normalized room codes so callers can notify listeners after commit.
+    pub async fn close_hosted_rooms_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: i64,
+    ) -> AppResult<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"
+            UPDATE rooms
+            SET status = 0, closed_at = NOW(), updated_at = NOW()
+            WHERE host_user_id = $1 AND status = 1 AND closed_at IS NULL
+            RETURNING code
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(rows.into_iter().map(|(code,)| code).collect())
+    }
+
+    /// Thin integration wrapper for disconnecting a user's live WebSocket connections and
+    /// optionally closing rooms they host.
+    ///
+    /// Once `fx-rooms` exposes `RoomHub::disconnect_user(user_id, code)` and
+    /// `RoomHub::close_room(code)`, delegate to them here. Until then, hosted room closures
+    /// are broadcast via `room_close_channels` (`notify_room_closed`).
+    pub fn kick_user_everywhere(
+        &self,
+        user_id: i64,
+        close_hosted_rooms: bool,
+        closed_room_codes: &[String],
+    ) {
+        let _ = user_id;
+        if close_hosted_rooms {
+            for code in closed_room_codes {
+                self.notify_room_closed(code);
+            }
+        }
+    }
+
     pub fn default_settings_map(&self) -> HashMap<String, String> {
         let cfg = self.config();
         HashMap::from([
@@ -163,19 +248,23 @@ impl AppState {
     }
 
     pub async fn get_all_settings(&self) -> AppResult<HashMap<String, String>> {
-        if let Some(cached) = self.inner.settings_cache.get(&"all").await {
-            return Ok(cached);
-        }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
-            .fetch_all(self.pool())
+        let pool = self.pool().clone();
+        let defaults = self.default_settings_map();
+        self.inner
+            .settings_cache
+            .try_get_with("all", async move {
+                let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                let mut map = defaults;
+                for (k, v) in rows {
+                    map.insert(k, v);
+                }
+                Ok::<_, AppError>(map)
+            })
             .await
-            .map_err(map_sqlx_error)?;
-        let mut map = self.default_settings_map();
-        for (k, v) in rows {
-            map.insert(k, v);
-        }
-        self.inner.settings_cache.insert("all", map.clone()).await;
-        Ok(map)
+            .map_err(|err| (*err).clone())
     }
 
     pub async fn get_setting(&self, key: &str) -> AppResult<String> {
@@ -185,6 +274,10 @@ impl AppState {
 
     pub async fn invalidate_settings_cache(&self) {
         self.inner.settings_cache.invalidate(&"all").await;
+    }
+
+    pub async fn invalidate_admin_stats_cache(&self) {
+        self.inner.admin_stats_cache.invalidate(&"stats").await;
     }
 
     pub async fn effective_default_user_quota_bytes(&self) -> AppResult<i64> {
@@ -221,6 +314,11 @@ impl From<StorageError> for AppError {
             StorageError::Database(e) => map_sqlx_error(e),
             StorageError::Io(e) => Self::Internal(format!("storage I/O error: {e}")),
             StorageError::Http(e) => Self::Internal(format!("object storage HTTP error: {e}")),
+            StorageError::Crypto(e)
+                if e.starts_with(pa_storage::crypto::HASH_OVERLOADED_PREFIX) =>
+            {
+                Self::ServiceUnavailable("认证服务繁忙，请稍后重试".into())
+            }
             StorageError::Crypto(e) => Self::Internal(format!("crypto error: {e}")),
         }
     }

@@ -223,7 +223,7 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(bad_reg.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_reg.json::<Value>().await.unwrap(),
-        json!({ "error": "用户名或密码格式不正确", "code": "bad_request" })
+        json!({ "error": "用户名需为 3~32 位字母、数字、下划线或短横线", "code": "bad_request" })
     );
 
     // Register valid user -> 200 + Set-Cookie + user payload
@@ -389,11 +389,25 @@ async fn auth_lifecycle_and_registration_gate_contract() {
         json!({ "error": "格式不正确", "code": "bad_request" })
     );
 
+    // Invalid setting returns 400 {code: "invalid_setting", field} and never silently drops or partially commits
+    let invalid_settings = admin_client
+        .patch(format!("{}/api/admin/settings", h.base_url))
+        .json(&json!({
+            "siteTitle": "不应该被写入",
+            "siteSubtitle": "   "
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_settings.status(), StatusCode::BAD_REQUEST);
+    let invalid_body: Value = invalid_settings.json().await.unwrap();
+    assert_eq!(invalid_body["code"], "invalid_setting");
+    assert_eq!(invalid_body["field"], "siteSubtitle");
+
     let patch_settings = admin_client
         .patch(format!("{}/api/admin/settings", h.base_url))
         .json(&json!({
             "siteTitle": "  像素怀旧馆  ",
-            "siteSubtitle": "   ",
             "registrationEnabled": false,
             "defaultUserQuotaBytes": 104_857_600,
             "guestPlayEnabled": true
@@ -404,7 +418,6 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(patch_settings.status(), StatusCode::OK);
     let admin_settings_map: Value = patch_settings.json().await.unwrap();
     assert_eq!(admin_settings_map["siteTitle"], "像素怀旧馆");
-    // Empty trimmed siteSubtitle was skipped, keeping default
     assert_eq!(
         admin_settings_map["siteSubtitle"],
         "Pixel Arcade 在线怀旧游戏厅"
@@ -798,17 +811,34 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
     assert_eq!(bad_core.status(), StatusCode::NOT_FOUND);
     assert_eq!(bad_core.text().await.unwrap(), "not found");
 
-    // --- /api/bios/{fp}/{sha}/{file}: 200 (zip & octet-stream), Range 206, ETag 304 ---
+    // --- /api/bios/{fp}/{sha}/{file}: gated by login or guestPlayEnabled=1, private cache ---
     let bios_zip_url = format!("{}/api/bios/{fbneo_fp}/{neogeo_sha}/neogeo.zip", h.base_url);
+    // Default guestPlayEnabled=0 => anonymous request MUST return 401
+    let bios_anon = client.get(&bios_zip_url).send().await.unwrap();
+    assert_eq!(bios_anon.status(), StatusCode::UNAUTHORIZED);
+
+    // Enable guestPlayEnabled=1 and verify anonymous read returns 200 with private Cache-Control
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('guestPlayEnabled', '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.state.invalidate_settings_cache().await;
+
     let bios_200 = client.get(&bios_zip_url).send().await.unwrap();
     assert_eq!(bios_200.status(), StatusCode::OK);
     assert_eq!(
         bios_200.headers().get(header::CONTENT_TYPE).unwrap(),
         "application/zip"
     );
-    assert_eq!(
-        bios_200.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=31536000, immutable"
+    assert!(
+        bios_200
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("private,"),
+        "BIOS must use private Cache-Control"
     );
     let bios_etag = format!("\"{neogeo_sha}\"");
     assert_eq!(
@@ -1021,8 +1051,8 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
     assert_eq!(patched_role["role"], "admin");
     assert_eq!(patched_role["quotaBytes"], quota_50mb);
 
-    // Alice's /api/auth/me immediately reflects role="admin" and effective quotaBytes=null
-    let alice_me_admin: Value = alice_client
+    // Role change immediately invalidates Alice's existing sessions (CONTRACT §5)
+    let alice_me_after_promote: Value = alice_client
         .get(format!("{}/api/auth/me", h.base_url))
         .send()
         .await
@@ -1030,8 +1060,20 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
         .json()
         .await
         .unwrap();
-    assert_eq!(alice_me_admin["user"]["role"], "admin");
-    assert_eq!(alice_me_admin["user"]["quotaBytes"], Value::Null);
+    assert_eq!(alice_me_after_promote, json!({ "user": null }));
+
+    // Re-login reflects role="admin" and effective quotaBytes=null
+    let alice_relogin_admin: Value = alice_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "alice", "password": "alice-pw-123" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_relogin_admin["role"], "admin");
+    assert_eq!(alice_relogin_admin["quotaBytes"], Value::Null);
 
     // Admin demotes Alice back to user and clears per-user quota override via {"quotaBytes": null}
     let patched_reset: Value = admin_client
@@ -1045,6 +1087,15 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
         .unwrap();
     assert_eq!(patched_reset["role"], "user");
     assert_eq!(patched_reset["quotaBytes"], Value::Null);
+
+    // Re-login Alice so her session is active again before the ban test below
+    let alice_relogin_user = alice_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "alice", "password": "alice-pw-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_relogin_user.status(), StatusCode::OK);
 
     // Seed an active ROM owned by Alice so we can verify transactional soft-delete cascade
     let (alice_rom_id,): (i64,) = sqlx::query_as(

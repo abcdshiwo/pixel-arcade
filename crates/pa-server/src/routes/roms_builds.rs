@@ -2008,7 +2008,7 @@ async fn finalize_rom_upload(
         .map_err(map_sqlx_error)?;
 
     tx.commit().await.map_err(map_sqlx_error)?;
-    auth::invalidate_cached_user_state(state).await;
+    auth::invalidate_cached_user_state(state, me.id).await;
 
     serialize_rom_by_id(state, rom.id)
         .await?
@@ -2782,7 +2782,7 @@ async fn delete_rom(
     .map_err(map_sqlx_error)?;
 
     tx.commit().await.map_err(map_sqlx_error)?;
-    auth::invalidate_cached_user_state(&state).await;
+    auth::invalidate_cached_user_state(&state, owner_user_id).await;
 
     for asset_id in candidate_asset_ids {
         if count_asset_references(state.pool(), asset_id).await? > 0 {
