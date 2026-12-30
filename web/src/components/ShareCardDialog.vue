@@ -7,6 +7,7 @@
       @click.self="emit('close')"
     >
       <div
+        ref="dialogRef"
         class="dialog"
         role="dialog"
         aria-modal="true"
@@ -19,16 +20,16 @@
           </div>
           <button
             type="button"
-            class="btn btn-ghost btn-icon btn-sm"
+            class="btn btn-ghost btn-icon btn-sm close-btn"
             aria-label="关闭"
             @click="emit('close')"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </header>
 
         <!-- Visual Arcade Share Card Preview -->
-        <section class="preview-card" :style="{ '--plat-color': platformInfo.color || '#6366F1' }">
+        <section class="preview-card" :style="{ '--plat-color': platformInfo.color || '#4F46E5' }">
           <div class="preview-accent-bar"></div>
           <div class="preview-body">
             <!-- Cover / Live Screenshot / Fallback -->
@@ -63,9 +64,9 @@
                 <span
                   v-if="isRoomMode"
                   class="status-pill"
-                  :class="hasVacantP2 ? 'status-pill--vacant' : 'status-pill--active'"
+                  :class="roomStatusPillClass"
                 >
-                  {{ hasVacantP2 ? '缺 2P · 来一起玩' : '同房游玩中' }}
+                  {{ roomStatusPillText }}
                 </span>
                 <span v-else class="status-pill status-pill--active">浏览器即点即玩</span>
                 <span v-if="isRoomMode && hasPassword" class="status-pill status-pill--pw">需密码</span>
@@ -76,13 +77,13 @@
                 <p v-if="showEnglishTitle" class="game-title-en">{{ gameTitleEn }}</p>
               </div>
 
-              <div v-if="hostUsername || roomName" class="preview-meta">
-                <span v-if="hostUsername" class="host-tag">@{{ hostUsername }}</span>
-                <span v-if="hostUsername && roomName && roomName !== displayTitle" class="meta-sep">·</span>
-                <span v-if="roomName && roomName !== displayTitle" class="room-label">{{ roomName }}</span>
+              <div v-if="hostUsername || displayRoomLabel" class="preview-meta">
+                <span v-if="hostUsername" class="host-tag">房主 @{{ hostUsername }}</span>
+                <span v-if="hostUsername && displayRoomLabel" class="meta-sep">·</span>
+                <span v-if="displayRoomLabel" class="room-label">{{ displayRoomLabel }}</span>
               </div>
 
-              <div v-if="isRoomMode && normalizedRoomCode" class="room-code-box">
+              <div v-if="isRoomMode && normalizedRoomCode" class="room-code-box" data-testid="share-room-code">
                 <span class="rc-label">房间码</span>
                 <strong class="rc-value mono">{{ normalizedRoomCode }}</strong>
               </div>
@@ -99,7 +100,7 @@
                 v-html="qrSvg"
               ></div>
               <div class="qr-caption">
-                {{ isRoomMode ? '微信 / 手机扫码直接进房' : '微信 / 手机扫码即刻开玩' }}
+                {{ isRoomMode ? '扫码直接进房' : '扫码即刻开玩' }}
               </div>
             </div>
           </div>
@@ -107,12 +108,34 @@
 
         <!-- Invite Slogan Preview -->
         <div class="slogan-box">
-          <div class="slogan-text">{{ slogan }}</div>
+          <div class="slogan-text">{{ sloganPrefix }}<span class="slogan-url">{{ shareUrl }}</span>{{ sloganSuffix }}</div>
         </div>
 
         <!-- Copy / Save Feedback -->
-        <div v-if="feedbackText" class="feedback-banner" role="status">
+        <div
+          v-if="feedbackText"
+          class="feedback-banner"
+          :class="feedbackKind === 'error' ? 'feedback-banner--error' : 'feedback-banner--success'"
+          :role="feedbackKind === 'error' ? 'alert' : 'status'"
+          aria-live="polite"
+          data-testid="share-feedback"
+        >
           {{ feedbackText }}
+        </div>
+
+        <!-- Manual copy fallback when clipboard permission is unavailable -->
+        <div v-if="manualCopyText" class="manual-copy-box" data-testid="manual-copy-box">
+          <label class="label" :for="manualCopyInputId">{{ manualCopyLabel }}</label>
+          <textarea
+            :id="manualCopyInputId"
+            ref="manualCopyRef"
+            class="input manual-copy-textarea"
+            :value="manualCopyText"
+            readonly
+            rows="3"
+            @focus="$event.target.select?.()"
+            @click="$event.target.select?.()"
+          ></textarea>
         </div>
 
         <!-- Action Buttons -->
@@ -149,9 +172,10 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { getPlatform } from '../constants/platforms.js'
 import { useSettings } from '../composables/useSettings.js'
+import { useFocusTrap } from '../composables/useFocusTrap.js'
 import {
   buildShareUrl,
   buildShareSlogan,
@@ -167,6 +191,7 @@ const props = defineProps({
   hostUsername: { type: String, default: '' },
   hasPassword: { type: Boolean, default: false },
   hasVacantP2: { type: Boolean, default: true },
+  hostOnline: { type: Boolean, default: true },
   romId: { type: [Number, String], default: null },
   gameTitle: { type: String, default: '' },
   gameTitleEn: { type: String, default: '' },
@@ -177,10 +202,27 @@ const props = defineProps({
 
 const emit = defineEmits(['close'])
 
+const dialogRef = ref(null)
+const manualCopyRef = ref(null)
+const manualCopyInputId = 'share-manual-copy-input'
+
+useFocusTrap(dialogRef, {
+  enabled: computed(() => props.open),
+  onEscape: () => emit('close'),
+})
+
 const { settings } = useSettings()
 const siteTitle = computed(() => settings.value?.siteTitle || '像素游戏厅')
 
 const isRoomMode = computed(() => props.mode === 'room')
+const roomStatusPillText = computed(() => {
+  if (!props.hostOnline) return '等待房主'
+  return props.hasVacantP2 ? '缺 2P · 来一起玩' : '同房游玩中'
+})
+const roomStatusPillClass = computed(() => {
+  if (!props.hostOnline) return 'status-pill--muted'
+  return props.hasVacantP2 ? 'status-pill--vacant' : 'status-pill--active'
+})
 const normalizedRoomCode = computed(() => String(props.roomCode || '').trim().toUpperCase())
 const platformInfo = computed(() => getPlatform(props.platform || 'arcade'))
 
@@ -193,6 +235,17 @@ const displayTitle = computed(() => {
 const showEnglishTitle = computed(() => {
   const en = String(props.gameTitleEn || '').trim()
   return Boolean(en && en !== displayTitle.value)
+})
+
+const displayRoomLabel = computed(() => {
+  const rn = String(props.roomName || '').trim()
+  if (!rn || rn === displayTitle.value) return ''
+  const host = String(props.hostUsername || '').trim()
+  if (host) {
+    const autoName = `${host} 的 ${displayTitle.value}`
+    if (rn === autoName) return ''
+  }
+  return rn
 })
 
 const shareUrl = computed(() =>
@@ -215,11 +268,24 @@ const slogan = computed(() =>
   }),
 )
 
+const sloganPrefix = computed(() => {
+  const idx = slogan.value.indexOf(shareUrl.value)
+  return idx >= 0 ? slogan.value.slice(0, idx) : slogan.value
+})
+
+const sloganSuffix = computed(() => {
+  const idx = slogan.value.indexOf(shareUrl.value)
+  return idx >= 0 ? slogan.value.slice(idx + shareUrl.value.length) : ''
+})
+
 const qrSvg = computed(() => generateQrSvg(shareUrl.value))
 
 const liveBlobUrl = ref('')
 const coverFailed = ref(false)
 const feedbackText = ref('')
+const feedbackKind = ref('success')
+const manualCopyText = ref('')
+const manualCopyLabel = ref('请选中并复制下方内容')
 const savingImage = ref(false)
 let feedbackTimer = null
 
@@ -237,6 +303,8 @@ watch(
     coverFailed.value = false
     if (!isOpen) {
       feedbackText.value = ''
+      feedbackKind.value = 'success'
+      manualCopyText.value = ''
       return
     }
     if (
@@ -269,49 +337,89 @@ function onCoverError() {
   coverFailed.value = true
 }
 
-function showFeedback(msg) {
+function showFeedback(msg, kind = 'success') {
+  feedbackKind.value = kind
   feedbackText.value = msg
   if (feedbackTimer) clearTimeout(feedbackTimer)
   feedbackTimer = setTimeout(() => {
     feedbackText.value = ''
-  }, 3200)
+    feedbackTimer = null
+  }, kind === 'error' ? 5000 : 3200)
 }
 
 async function writeClipboardText(text) {
   if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-    await navigator.clipboard.writeText(text)
-    return true
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fallback to execCommand below when clipboard API permission is denied
+    }
   }
   if (typeof document !== 'undefined') {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
-    document.body.removeChild(ta)
-    return ok
+    let ta = null
+    try {
+      ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      ta.style.left = '-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      if (typeof ta.setSelectionRange === 'function') {
+        ta.setSelectionRange(0, text.length)
+      }
+      const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+      return Boolean(ok)
+    } catch {
+      return false
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta)
+    }
   }
   return false
 }
 
+async function openManualCopy(text, label, feedbackMsg) {
+  manualCopyLabel.value = label
+  manualCopyText.value = text
+  showFeedback(feedbackMsg, 'error')
+  await nextTick()
+  const el = manualCopyRef.value
+  if (el) {
+    try {
+      el.focus()
+      el.select?.()
+    } catch {}
+  }
+}
+
 async function onCopySlogan() {
-  try {
-    await writeClipboardText(slogan.value)
-    showFeedback('已复制口令！发给好友吧')
-  } catch {
-    showFeedback('复制失败，请手动长按复制上方口令')
+  manualCopyText.value = ''
+  const ok = await writeClipboardText(slogan.value)
+  if (ok) {
+    showFeedback('已复制口令！发给好友吧', 'success')
+  } else {
+    await openManualCopy(
+      slogan.value,
+      '无法自动复制，请长按或全选下方口令手动复制',
+      '当前环境没有剪贴板权限，请手动复制下方口令',
+    )
   }
 }
 
 async function onCopyLink() {
-  try {
-    await writeClipboardText(shareUrl.value)
-    showFeedback('已复制链接！发给好友吧')
-  } catch {
-    showFeedback('复制链接失败，请手动复制')
+  manualCopyText.value = ''
+  const ok = await writeClipboardText(shareUrl.value)
+  if (ok) {
+    showFeedback('已复制链接！发给好友吧', 'success')
+  } else {
+    await openManualCopy(
+      shareUrl.value,
+      '无法自动复制，请长按或全选下方链接手动复制',
+      '当前环境没有剪贴板权限，请手动复制下方链接',
+    )
   }
 }
 
@@ -373,30 +481,16 @@ async function onDownloadImage() {
       copiedImage
         ? '已保存并复制分享卡图片！可直接粘贴发给好友'
         : '已保存分享卡图片！快发给好友一起玩吧',
+      'success',
     )
   } catch {
-    showFeedback('生成分享卡图片失败，请稍后重试')
+    showFeedback('生成分享卡图片失败，请稍后重试', 'error')
   } finally {
     savingImage.value = false
   }
 }
 
-function onKeydown(e) {
-  if (props.open && e.key === 'Escape') {
-    emit('close')
-  }
-}
-
-onMounted(() => {
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', onKeydown)
-  }
-})
-
 onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', onKeydown)
-  }
   if (feedbackTimer) clearTimeout(feedbackTimer)
   revokeLiveBlobUrl()
 })
@@ -421,8 +515,9 @@ onBeforeUnmount(() => {
 .dialog {
   width: 100%;
   max-width: 600px;
-  max-height: 92vh;
+  max-height: 92dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 22px 24px;
   background: var(--bg-elevated, var(--bg-1));
   border: 1px solid var(--border);
@@ -432,6 +527,9 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 14px;
   animation: popIn 0.2s var(--ease-spring);
+}
+.dialog > * {
+  flex-shrink: 0;
 }
 @keyframes popIn {
   from { opacity: 0; transform: scale(0.96); }
@@ -443,6 +541,9 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
+}
+.dh-title-wrap {
+  min-width: 0;
 }
 .dh-title-wrap h3 {
   margin: 0;
@@ -460,6 +561,7 @@ onBeforeUnmount(() => {
 /* Sleek dark-slate arcade preview card matching the exported canvas card */
 .preview-card {
   position: relative;
+  flex-shrink: 0;
   border-radius: var(--r-md);
   background: linear-gradient(135deg, #090D16 0%, #111827 58%, #0F172A 100%);
   border: 1px solid rgba(148, 163, 184, 0.22);
@@ -470,7 +572,7 @@ onBeforeUnmount(() => {
 .preview-accent-bar {
   height: 4px;
   width: 100%;
-  background: linear-gradient(90deg, var(--plat-color, #6366F1) 0%, #6366F1 55%, #22D3EE 100%);
+  background: linear-gradient(90deg, var(--plat-color, #4F46E5) 0%, #6366F1 55%, #22D3EE 100%);
 }
 .preview-body {
   display: grid;
@@ -573,7 +675,7 @@ onBeforeUnmount(() => {
 }
 .kicker-dot,
 .kicker-brand {
-  color: #94A3B8;
+  color: #CBD5E1;
   font-weight: 500;
 }
 
@@ -601,17 +703,22 @@ onBeforeUnmount(() => {
 .status-pill--vacant {
   background: rgba(16, 185, 129, 0.18);
   border: 1px solid rgba(52, 211, 153, 0.36);
-  color: #34D399;
+  color: #6EE7B7;
 }
 .status-pill--active {
-  background: rgba(99, 102, 241, 0.2);
-  border: 1px solid rgba(129, 140, 248, 0.36);
-  color: #C7D2FE;
+  background: rgba(99, 102, 241, 0.22);
+  border: 1px solid rgba(129, 140, 248, 0.4);
+  color: #E0E7FF;
 }
 .status-pill--pw {
   background: rgba(245, 158, 11, 0.18);
   border: 1px solid rgba(251, 191, 36, 0.36);
-  color: #FBBF24;
+  color: #FCD34D;
+}
+.status-pill--muted {
+  background: rgba(148, 163, 184, 0.18);
+  border: 1px solid rgba(148, 163, 184, 0.36);
+  color: #E2E8F0;
 }
 
 .preview-titles {
@@ -627,11 +734,12 @@ onBeforeUnmount(() => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
 .game-title-en {
   margin: 2px 0 0;
   font-size: 12px;
-  color: #94A3B8;
+  color: #CBD5E1;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -644,17 +752,19 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: #CBD5E1;
   min-width: 0;
+  flex-wrap: wrap;
 }
 .host-tag {
   font-weight: 600;
   color: #E2E8F0;
 }
-.meta-sep { color: #64748B; }
+.meta-sep { color: #94A3B8; }
 .room-label {
-  color: #94A3B8;
+  color: #CBD5E1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
 }
 
 .room-code-box {
@@ -667,21 +777,24 @@ onBeforeUnmount(() => {
   background: rgba(30, 41, 59, 0.85);
   border: 1px solid rgba(129, 140, 248, 0.3);
   align-self: flex-start;
+  max-width: 100%;
 }
 .rc-label {
   font-size: 11px;
-  color: #94A3B8;
+  color: #CBD5E1;
+  white-space: nowrap;
 }
 .rc-value {
   font-size: 20px;
   font-weight: 700;
   letter-spacing: 0.08em;
   color: #F8FAFC;
+  white-space: nowrap;
 }
 .rom-hint-box {
   margin-top: 2px;
   font-size: 12px;
-  color: #94A3B8;
+  color: #CBD5E1;
 }
 
 .preview-qr-col {
@@ -709,6 +822,7 @@ onBeforeUnmount(() => {
   color: #CBD5E1;
   text-align: center;
   line-height: 1.3;
+  white-space: nowrap;
 }
 
 .slogan-box {
@@ -721,19 +835,49 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   line-height: 1.55;
   color: var(--text-secondary);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  word-break: normal;
   user-select: text;
+}
+.slogan-url {
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
 .feedback-banner {
   padding: 8px 12px;
   border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--success) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--success) 32%, transparent);
-  color: var(--success);
   font-size: 13px;
   font-weight: 600;
   text-align: center;
+}
+.feedback-banner--success {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 32%, transparent);
+  color: var(--success-text, var(--success));
+}
+.feedback-banner--error {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 34%, transparent);
+  color: var(--error-text, var(--error));
+}
+
+.manual-copy-box {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+}
+.manual-copy-textarea {
+  height: auto;
+  min-height: 68px;
+  padding: 8px 10px;
+  resize: none;
+  font-size: 12.5px;
+  line-height: 1.5;
+  user-select: text;
 }
 
 .actions {
@@ -753,31 +897,75 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 560px) {
+  .mask {
+    padding: 10px;
+    align-items: flex-start;
+  }
   .dialog {
-    padding: 18px 16px;
+    padding: 16px 14px;
+    max-height: calc(100dvh - 20px);
+    gap: 12px;
   }
   .preview-body {
-    grid-template-columns: 92px minmax(0, 1fr);
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 12px;
+    padding: 12px;
   }
   .preview-cover {
-    width: 92px;
-    height: 132px;
+    width: 84px;
+    height: 120px;
+  }
+  .game-title {
+    font-size: 16px;
+  }
+  .room-code-box {
+    gap: 8px;
+    padding: 4px 10px;
+  }
+  .rc-value {
+    font-size: 18px;
   }
   .preview-qr-col {
     grid-column: 1 / -1;
     flex-direction: row;
     justify-content: center;
-    padding-top: 8px;
+    padding-top: 10px;
     border-top: 1px solid rgba(148, 163, 184, 0.16);
     gap: 12px;
   }
   .qr-box {
-    width: 84px;
-    height: 84px;
+    width: 96px;
+    height: 96px;
   }
   .qr-caption {
     text-align: left;
     font-size: 12px;
+  }
+}
+
+@media (max-height: 500px) {
+  .mask {
+    padding: 8px;
+    align-items: flex-start;
+  }
+  .dialog {
+    padding: 14px 16px;
+    max-height: calc(100dvh - 16px);
+    gap: 10px;
+  }
+  .preview-body {
+    padding: 12px;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .close-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .actions .btn {
+    min-height: 44px;
   }
 }
 </style>

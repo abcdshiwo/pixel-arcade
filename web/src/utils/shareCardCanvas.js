@@ -421,7 +421,7 @@ export async function renderShareCardPngBlob({
     pillX += pWidth + 8
 
     if (mode === 'room') {
-      const statusLabel = hasVacantP2 ? '缺 2P · 来一起玩' : '可围观'
+      const statusLabel = hasVacantP2 ? '缺 2P · 来一起玩' : '可观战'
       const sWidth = drawPill(ctx, {
         x: pillX,
         y: 96,
