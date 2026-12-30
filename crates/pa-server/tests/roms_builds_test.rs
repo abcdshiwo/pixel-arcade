@@ -147,6 +147,7 @@ impl TestHarness {
 
         let body_limit = (max_upload_bytes as usize).saturating_add(4 * 1024 * 1024);
         let app = Router::new()
+            .merge(pa_server::routes::roms_list::router())
             .merge(pa_server::routes::roms_builds::router())
             .layer(DefaultBodyLimit::max(body_limit))
             .with_state(state.clone());
@@ -935,7 +936,7 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
     let priv_child: Value = priv_child_res.json().await.unwrap();
     assert_eq!(priv_child["versionLabel"], json!("变体"));
 
-    // Public list shows versionCount = 2 on parent (2 live child ROMs in DB)
+    // Public list only counts visible child versions: anonymous sees versionCount = 1, owner sees 2
     let pub_list: Value = h
         .client
         .get(format!("{}/api/roms/public", h.base_url))
@@ -951,7 +952,28 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
         .iter()
         .find(|r| r["id"].as_i64() == Some(parent_id))
         .unwrap();
-    assert_eq!(parent_in_pub["versionCount"], json!(2));
+    assert_eq!(parent_in_pub["versionCount"], json!(1));
+    assert!(
+        parent_in_pub.get("activeBuild").is_none(),
+        "public list card must not inline full activeBuild"
+    );
+    let owner_parent_pub: Value = h
+        .client
+        .get(format!("{}/api/roms/public", h.base_url))
+        .header(header::COOKIE, &owner_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let parent_for_owner = owner_parent_pub["roms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(parent_id))
+        .unwrap();
+    assert_eq!(parent_for_owner["versionCount"], json!(2));
 
     // GET /api/roms/{child_id}/versions: stranger sees [parent, public child], owner sees all 3
     let stranger_versions: Value = h
@@ -1961,6 +1983,7 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
     s3_cfg.rate_limit_upload_per_min = 1;
     let s3_state = AppState::new(s3_cfg, h.pool().clone(), Arc::new(s3_store));
     let s3_app = Router::new()
+        .merge(pa_server::routes::roms_list::router())
         .merge(pa_server::routes::roms_builds::router())
         .with_state(s3_state);
     let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

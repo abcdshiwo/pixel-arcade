@@ -87,6 +87,11 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    let backfilled = pa_server::routes::roms_list::backfill_search_text(&pool).await?;
+    if backfilled > 0 {
+        tracing::info!(count = backfilled, "backfilled roms.search_text");
+    }
+
     let state = AppState::new(config.clone(), pool, blob_store);
     if let Err(err) = pa_server::routes::rooms::close_all_open_rooms_on_startup(&state).await {
         tracing::warn!(error = %err, "failed to close leftover open rooms on startup");

@@ -22,6 +22,7 @@ use pa_core::policy::{
     PublicationInputs, can_publish_manual_rom, effective_user_quota_bytes, is_manual_build_details,
     publication_mode,
 };
+use pa_core::titles::{LocalizedTitle, build_search_text, lookup_localized_title};
 use pa_storage::{
     AssetRow, ByteStream, StorageError, StoredCasBlob, ensure_asset_record, lock_asset_xact,
     recompute_user_used_bytes,
@@ -37,8 +38,8 @@ use crate::blob_http::{self, ServeBlobOptions};
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
-const STATUS_DELETED: i16 = 0;
-const STATUS_NORMAL: i16 = 1;
+pub(crate) const STATUS_DELETED: i16 = 0;
+pub(crate) const STATUS_NORMAL: i16 = 1;
 const MAX_THUMBNAIL_BYTES: usize = 5 * 1024 * 1024; // 5 MiB = 5,242,880 B
 const MAX_THUMBNAIL_INPUT_DIM: u32 = 4096;
 const MAX_THUMBNAIL_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -68,17 +69,12 @@ fn encode_uri_component(input: &str) -> String {
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/roms/public", get(list_public_roms))
-        .route("/api/roms/mine", get(list_my_roms))
-        .route("/api/roms/trash", get(list_trashed_roms))
-        .route("/api/roms/favorites", get(list_favorite_roms))
         .route("/api/roms/upload", post(upload_rom))
         .route(
             "/api/roms/{id}",
             get(get_rom_detail).patch(update_rom).delete(delete_rom),
         )
         .route("/api/roms/{id}/restore", post(restore_rom))
-        .route("/api/roms/{id}/versions", get(list_rom_versions))
         .route(
             "/api/roms/{id}/favorite",
             post(add_favorite).delete(remove_favorite),
@@ -96,7 +92,6 @@ pub fn router() -> Router<AppState> {
             "/api/rom-builds/{buildId}/file/{name}",
             get(get_rom_build_file),
         )
-        .route("/api/admin/roms", get(list_admin_roms))
 }
 
 // ============================================================================
@@ -300,6 +295,8 @@ struct HydratedBuild {
 pub struct RomView {
     pub id: i64,
     pub title: String,
+    #[serde(rename = "localizedTitle")]
+    pub localized_title: Option<LocalizedTitle>,
     pub platform: String,
     #[serde(rename = "hardwareFamily")]
     pub hardware_family: Option<String>,
@@ -329,6 +326,8 @@ pub struct RomView {
     pub is_favorite: bool,
     #[serde(rename = "buildId")]
     pub build_id: Option<i64>,
+    #[serde(rename = "activeBuildId")]
+    pub active_build_id: Option<i64>,
     #[serde(rename = "coreName")]
     pub core_name: Option<String>,
     #[serde(rename = "coreVersion")]
@@ -341,6 +340,8 @@ pub struct RomView {
     pub publication_mode: Option<String>,
     #[serde(rename = "archiveLayout")]
     pub archive_layout: Option<String>,
+    #[serde(rename = "canNetplay")]
+    pub can_netplay: bool,
     #[serde(rename = "activeBuild")]
     pub active_build: Option<BuildView>,
     #[serde(rename = "thumbnailUrl")]
@@ -371,7 +372,7 @@ fn is_public_hydrated_build(build: &HydratedBuild) -> bool {
         && build.view.publication_mode.is_some()
 }
 
-fn parse_positive_id(raw: &str) -> Option<i64> {
+pub(crate) fn parse_positive_id(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok().filter(|&id| id > 0)
 }
 
@@ -801,9 +802,17 @@ async fn serialize_rom_rows(
             None
         };
 
+        let core_name = build.map(|b| b.view.core.name.clone());
+        let localized_title =
+            lookup_localized_title(core_name.as_deref(), &rom.set_name_normalized);
+        let build_id = build.map(|b| b.view.id);
+        let pub_mode = build.and_then(|b| b.view.publication_mode.clone());
+        let can_netplay = build_id.is_some() && pub_mode.is_some();
+
         views.push(RomView {
             id: rom.id,
             title: rom.title.clone(),
+            localized_title,
             platform: rom.platform.clone(),
             hardware_family: build_hardware_family(build),
             set_name: rom.set_name_normalized.clone(),
@@ -818,13 +827,15 @@ async fn serialize_rom_rows(
             parent_rom_id: rom.parent_rom_id,
             version_count: ctx.version_counts.get(&rom.id).copied(),
             is_favorite: ctx.favorite_ids.contains(&rom.id),
-            build_id: build.map(|b| b.view.id),
-            core_name: build.map(|b| b.view.core.name.clone()),
+            build_id,
+            active_build_id: build_id,
+            core_name,
             core_version: build.map(|b| b.view.core.version.clone()),
             core_artifact_fingerprint: build.map(|b| b.view.core.artifact_fingerprint.clone()),
             compat_status: build.map(|b| b.view.compat_status.clone()),
-            publication_mode: build.and_then(|b| b.view.publication_mode.clone()),
+            publication_mode: pub_mode,
             archive_layout: build.map(|b| b.view.archive_layout.clone()),
+            can_netplay,
             active_build: build.map(|b| b.view.clone()),
             thumbnail_url: thumbnail_asset
                 .map(|a| format!("/api/roms/{}/thumbnail?v={}", rom.id, a.sha256)),
@@ -854,24 +865,6 @@ async fn serialize_rom_by_id(state: &AppState, id: i64) -> AppResult<Option<RomV
     Ok(views.pop())
 }
 
-async fn child_counts_for(pool: &PgPool, parent_ids: &[i64]) -> AppResult<HashMap<i64, i64>> {
-    if parent_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT parent_rom_id, COUNT(*)::BIGINT
-         FROM roms
-         WHERE status = $1 AND parent_rom_id = ANY($2)
-         GROUP BY parent_rom_id",
-    )
-    .bind(STATUS_NORMAL)
-    .bind(parent_ids)
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx_error)?;
-    Ok(rows.into_iter().collect())
-}
-
 async fn favorite_set_for(
     pool: &PgPool,
     user: Option<&AuthenticatedUser>,
@@ -893,223 +886,12 @@ async fn favorite_set_for(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-fn escape_ilike_pattern(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len() + 4);
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
+// List endpoints moved to `routes/roms_list.rs`:
+// GET /api/roms/public, /api/roms/mine, /api/roms/trash, /api/roms/favorites,
+// /api/roms/{id}/versions, /api/admin/roms.
 
 // ============================================================================
-// Route 1: GET /api/roms/public
-// ============================================================================
-
-#[derive(Debug, Default, Deserialize)]
-struct PublicRomsQuery {
-    q: Option<String>,
-    platform: Option<String>,
-}
-
-async fn list_public_roms(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<PublicRomsQuery>,
-) -> AppResult<Json<Value>> {
-    let q_trimmed = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let platform_norm = query
-        .platform
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(str::to_ascii_lowercase);
-
-    let ilike_pattern = q_trimmed.map(|q| format!("%{}%", escape_ilike_pattern(q)));
-
-    let rows: Vec<RomWithOwnerRow> = match (ilike_pattern.as_deref(), platform_norm.as_deref()) {
-        (None, None) => sqlx::query_as(
-            "SELECT r.*, u.username AS owner_username
-             FROM roms r
-             INNER JOIN users u ON u.id = r.user_id
-             WHERE r.status = $1 AND r.is_public = TRUE
-             ORDER BY r.created_at DESC, r.id DESC",
-        )
-        .bind(STATUS_NORMAL)
-        .fetch_all(state.pool())
-        .await
-        .map_err(map_sqlx_error)?,
-        (Some(pattern), None) => sqlx::query_as(
-            "SELECT r.*, u.username AS owner_username
-             FROM roms r
-             INNER JOIN users u ON u.id = r.user_id
-             WHERE r.status = $1 AND r.is_public = TRUE
-               AND (r.title ILIKE $2 OR r.set_name_normalized ILIKE $2)
-             ORDER BY r.created_at DESC, r.id DESC",
-        )
-        .bind(STATUS_NORMAL)
-        .bind(pattern)
-        .fetch_all(state.pool())
-        .await
-        .map_err(map_sqlx_error)?,
-        (None, Some(plat)) => sqlx::query_as(
-            "SELECT r.*, u.username AS owner_username
-             FROM roms r
-             INNER JOIN users u ON u.id = r.user_id
-             WHERE r.status = $1 AND r.is_public = TRUE
-               AND r.platform = $2
-             ORDER BY r.created_at DESC, r.id DESC",
-        )
-        .bind(STATUS_NORMAL)
-        .bind(plat)
-        .fetch_all(state.pool())
-        .await
-        .map_err(map_sqlx_error)?,
-        (Some(pattern), Some(plat)) => sqlx::query_as(
-            "SELECT r.*, u.username AS owner_username
-             FROM roms r
-             INNER JOIN users u ON u.id = r.user_id
-             WHERE r.status = $1 AND r.is_public = TRUE
-               AND r.platform = $2
-               AND (r.title ILIKE $3 OR r.set_name_normalized ILIKE $3)
-             ORDER BY r.created_at DESC, r.id DESC",
-        )
-        .bind(STATUS_NORMAL)
-        .bind(plat)
-        .bind(pattern)
-        .fetch_all(state.pool())
-        .await
-        .map_err(map_sqlx_error)?,
-    };
-
-    let me = auth::optional_user(&state, &headers).await?;
-    let mut owner_by_id = HashMap::new();
-    let mut rom_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        owner_by_id
-            .entry(row.rom.user_id)
-            .or_insert_with(|| OwnerView {
-                id: row.rom.user_id,
-                username: row.owner_username,
-            });
-        rom_rows.push(row.rom);
-    }
-
-    let all_ids: Vec<i64> = rom_rows.iter().map(|r| r.id).collect();
-    let root_ids: Vec<i64> = rom_rows
-        .iter()
-        .filter(|r| r.parent_rom_id.is_none())
-        .map(|r| r.id)
-        .collect();
-
-    let favorite_ids = favorite_set_for(state.pool(), me.as_ref(), &all_ids).await?;
-    let version_counts = child_counts_for(state.pool(), &root_ids).await?;
-
-    let serialized = serialize_rom_rows(
-        &state,
-        &rom_rows,
-        SerializeRomContext {
-            owner_by_id,
-            favorite_ids,
-            version_counts,
-        },
-    )
-    .await?;
-
-    let filtered: Vec<RomView> = serialized.into_iter().filter(is_public_rom_view).collect();
-    Ok(Json(json!({ "roms": filtered })))
-}
-
-// ============================================================================
-// Route 2: GET /api/roms/mine
-// ============================================================================
-
-async fn list_my_roms(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Json<Value>> {
-    let me = auth::require_user(&state, &headers).await?;
-
-    let user_quota_row: Option<(i64, Option<i64>, String)> =
-        sqlx::query_as("SELECT used_bytes, quota_bytes, role FROM users WHERE id = $1 LIMIT 1")
-            .bind(me.id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(map_sqlx_error)?;
-
-    let (fresh_used_bytes, fresh_quota_bytes, fresh_role) =
-        user_quota_row.unwrap_or((me.used_bytes, me.quota_bytes, me.role.clone()));
-    let default_quota = state.effective_default_user_quota_bytes().await?;
-    let effective_quota =
-        effective_user_quota_bytes(&fresh_role, fresh_quota_bytes, default_quota).unwrap_or(0);
-
-    let rom_rows: Vec<RomRow> = sqlx::query_as(
-        "SELECT * FROM roms
-         WHERE status = $1 AND user_id = $2
-         ORDER BY created_at DESC, id DESC",
-    )
-    .bind(STATUS_NORMAL)
-    .bind(me.id)
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
-
-    let all_ids: Vec<i64> = rom_rows.iter().map(|r| r.id).collect();
-    let root_ids: Vec<i64> = rom_rows
-        .iter()
-        .filter(|r| r.parent_rom_id.is_none())
-        .map(|r| r.id)
-        .collect();
-
-    let favorite_ids = favorite_set_for(state.pool(), Some(&me), &all_ids).await?;
-    let version_counts = child_counts_for(state.pool(), &root_ids).await?;
-
-    let views = serialize_rom_rows(
-        &state,
-        &rom_rows,
-        SerializeRomContext {
-            owner_by_id: HashMap::new(),
-            favorite_ids,
-            version_counts,
-        },
-    )
-    .await?;
-
-    Ok(Json(json!({
-        "roms": views,
-        "usedBytes": fresh_used_bytes,
-        "quotaBytes": effective_quota,
-    })))
-}
-
-// ============================================================================
-// Route 3: GET /api/roms/trash
-// ============================================================================
-
-async fn list_trashed_roms(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Value>> {
-    let me = auth::require_user(&state, &headers).await?;
-    let rom_rows: Vec<RomRow> = sqlx::query_as(
-        "SELECT * FROM roms
-         WHERE status = $1 AND user_id = $2
-         ORDER BY updated_at DESC, id DESC",
-    )
-    .bind(STATUS_DELETED)
-    .bind(me.id)
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
-
-    let views = serialize_rom_rows(&state, &rom_rows, SerializeRomContext::default()).await?;
-    Ok(Json(json!({ "roms": views })))
-}
-
-// ============================================================================
-// Route 4: POST /api/roms/{id}/restore
+// Route: POST /api/roms/{id}/restore
 // ============================================================================
 
 async fn restore_rom(
@@ -1197,136 +979,8 @@ async fn restore_rom(
 }
 
 // ============================================================================
-// Route 5: GET /api/roms/{id}/versions
+// Route: Favorites (add / remove)
 // ============================================================================
-
-async fn list_rom_versions(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(raw_id): Path<String>,
-) -> AppResult<Json<Value>> {
-    let Some(id) = parse_positive_id(&raw_id) else {
-        return Ok(Json(json!({ "versions": [] })));
-    };
-
-    let seed: Option<RomRow> =
-        sqlx::query_as("SELECT * FROM roms WHERE id = $1 AND status = $2 LIMIT 1")
-            .bind(id)
-            .bind(STATUS_NORMAL)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(map_sqlx_error)?;
-
-    let Some(seed) = seed else {
-        return Ok(Json(json!({ "versions": [] })));
-    };
-
-    let parent_id = seed.parent_rom_id.unwrap_or(seed.id);
-    let rows: Vec<RomWithOwnerRow> = sqlx::query_as(
-        "SELECT r.*, u.username AS owner_username
-         FROM roms r
-         INNER JOIN users u ON u.id = r.user_id
-         WHERE r.status = $1 AND (r.id = $2 OR r.parent_rom_id = $2)
-         ORDER BY r.id ASC",
-    )
-    .bind(STATUS_NORMAL)
-    .bind(parent_id)
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
-
-    let me = auth::optional_user(&state, &headers).await?;
-    let mut owner_by_id = HashMap::new();
-    let mut rom_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        owner_by_id
-            .entry(row.rom.user_id)
-            .or_insert_with(|| OwnerView {
-                id: row.rom.user_id,
-                username: row.owner_username,
-            });
-        rom_rows.push(row.rom);
-    }
-
-    let serialized = serialize_rom_rows(
-        &state,
-        &rom_rows,
-        SerializeRomContext {
-            owner_by_id,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let is_admin = me.as_ref().is_some_and(|u| u.role == "admin");
-    let me_id = me.as_ref().map(|u| u.id);
-    let versions: Vec<RomView> = serialized
-        .into_iter()
-        .filter(|rom| is_admin || Some(rom.user_id) == me_id || is_public_rom_view(rom))
-        .collect();
-
-    Ok(Json(json!({
-        "parentId": parent_id,
-        "versions": versions,
-    })))
-}
-
-// ============================================================================
-// Route 6, 7, 8: Favorites
-// ============================================================================
-
-async fn list_favorite_roms(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Value>> {
-    let me = auth::require_user(&state, &headers).await?;
-    let rows: Vec<RomWithOwnerRow> = sqlx::query_as(
-        "SELECT r.*, u.username AS owner_username
-         FROM favorites f
-         INNER JOIN roms r ON r.id = f.rom_id
-         INNER JOIN users u ON u.id = r.user_id
-         WHERE f.user_id = $1 AND r.status = $2
-         ORDER BY f.created_at DESC, r.id DESC",
-    )
-    .bind(me.id)
-    .bind(STATUS_NORMAL)
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
-
-    let mut owner_by_id = HashMap::new();
-    let mut favorite_ids = HashSet::with_capacity(rows.len());
-    let mut rom_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        favorite_ids.insert(row.rom.id);
-        owner_by_id
-            .entry(row.rom.user_id)
-            .or_insert_with(|| OwnerView {
-                id: row.rom.user_id,
-                username: row.owner_username,
-            });
-        rom_rows.push(row.rom);
-    }
-
-    let serialized = serialize_rom_rows(
-        &state,
-        &rom_rows,
-        SerializeRomContext {
-            owner_by_id,
-            favorite_ids,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let is_admin = me.role == "admin";
-    let filtered: Vec<RomView> = serialized
-        .into_iter()
-        .filter(|rom| is_admin || rom.user_id == me.id || is_public_rom_view(rom))
-        .collect();
-
-    Ok(Json(json!({ "roms": filtered })))
-}
 
 async fn add_favorite(
     State(state): State<AppState>,
@@ -2212,6 +1866,8 @@ async fn finalize_rom_upload(
         rom.version_label.clone()
     };
 
+    let search_text = build_search_text(&title, &set_name, Some(&core.core_name));
+
     sqlx::query(
         "UPDATE roms
          SET title = $1,
@@ -2222,8 +1878,9 @@ async fn finalize_rom_upload(
              is_public = $6,
              active_build_id = $7,
              status = $8,
+             search_text = $9,
              updated_at = NOW()
-         WHERE id = $9",
+         WHERE id = $10",
     )
     .bind(next_title)
     .bind(&up.file_name)
@@ -2233,6 +1890,7 @@ async fn finalize_rom_upload(
     .bind(effective_is_public)
     .bind(build.id)
     .bind(STATUS_NORMAL)
+    .bind(&search_text)
     .bind(rom.id)
     .execute(&mut *tx)
     .await
@@ -2298,7 +1956,13 @@ async fn get_rom_detail(
     );
     let favorite_ids = favorite_set_for(state.pool(), me.as_ref(), &[id]).await?;
     let version_counts = if row.rom.parent_rom_id.is_none() {
-        child_counts_for(state.pool(), &[id]).await?
+        crate::routes::roms_list::child_counts_for_viewer(
+            state.pool(),
+            &[id],
+            me.as_ref(),
+            state.config().experimental_unverified_enabled,
+        )
+        .await?
     } else {
         HashMap::new()
     };
@@ -2390,15 +2054,40 @@ async fn update_rom(
     }
 
     if next_title.is_some() || next_is_public.is_some() {
+        let next_search_text = if let Some(ref nt) = next_title {
+            let core_name: Option<String> = match rom.active_build_id {
+                Some(bid) => sqlx::query_scalar(
+                    "SELECT ca.core_name
+                     FROM rom_builds rb
+                     INNER JOIN core_artifacts ca ON ca.id = rb.core_artifact_id
+                     WHERE rb.id = $1
+                     LIMIT 1",
+                )
+                .bind(bid)
+                .fetch_optional(state.pool())
+                .await
+                .map_err(map_sqlx_error)?,
+                None => None,
+            };
+            Some(build_search_text(
+                nt,
+                &rom.set_name_normalized,
+                core_name.as_deref(),
+            ))
+        } else {
+            None
+        };
         sqlx::query(
             "UPDATE roms
              SET title = COALESCE($1, title),
                  is_public = COALESCE($2, is_public),
+                 search_text = COALESCE($3, search_text),
                  updated_at = NOW()
-             WHERE id = $3",
+             WHERE id = $4",
         )
         .bind(&next_title)
         .bind(next_is_public)
+        .bind(&next_search_text)
         .bind(id)
         .execute(state.pool())
         .await
@@ -3402,51 +3091,4 @@ async fn get_rom_build_file(
         AppError::NotFound(_) | AppError::BadRequest(_) => AppError::NotFound("not found".into()),
         other => other,
     })
-}
-
-// ============================================================================
-// Route 15: GET /api/admin/roms
-// ============================================================================
-
-async fn list_admin_roms(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Value>> {
-    let _admin = auth::require_admin(&state, &headers).await?;
-
-    let rows: Vec<RomWithOwnerRow> = sqlx::query_as(
-        "SELECT r.*, u.username AS owner_username
-         FROM roms r
-         INNER JOIN users u ON u.id = r.user_id
-         WHERE r.status = $1
-         ORDER BY r.created_at DESC, r.id DESC",
-    )
-    .bind(STATUS_NORMAL)
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
-
-    let mut owner_by_id = HashMap::new();
-    let mut rom_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        owner_by_id
-            .entry(row.rom.user_id)
-            .or_insert_with(|| OwnerView {
-                id: row.rom.user_id,
-                username: row.owner_username,
-            });
-        rom_rows.push(row.rom);
-    }
-
-    let views = serialize_rom_rows(
-        &state,
-        &rom_rows,
-        SerializeRomContext {
-            owner_by_id,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    Ok(Json(json!({ "roms": views })))
 }
