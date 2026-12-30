@@ -731,6 +731,7 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
             assets_root: legacy_assets_dir.clone(),
             saves_root: legacy_saves_dir.clone(),
             dry_run: true,
+            allow_non_empty: false,
         },
     )
     .await
@@ -753,6 +754,7 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
             assets_root: legacy_assets_dir,
             saves_root: legacy_saves_dir,
             dry_run: false,
+            allow_non_empty: false,
         },
     )
     .await
@@ -1446,7 +1448,8 @@ async fn end_to_end_import_batch_idempotency_and_rollback_batch() {
     assert_eq!(rb_report.kind, "w165-import-rollback-evidence-v1");
     assert_eq!(rb_report.status, "rolled_back");
     assert!(!rb_report.noop);
-    assert_eq!(rb_report.deleted_blobs, 5);
+    assert_eq!(rb_report.deleted_blobs, 0);
+    assert_eq!(rb_report.unreferenced_blobs, 5);
     assert!(rb_report.preserved.is_empty());
 
     for table in [
@@ -1473,10 +1476,11 @@ async fn end_to_end_import_batch_idempotency_and_rollback_batch() {
             .unwrap();
     assert_eq!(batch_status, "rolled_back");
 
+    // 按统一约定：回滚仅解除数据库引用，不直接删除 CAS 文件（留给 pa_storage::gc 宽限期后回收）
     for key in &fixture.expected_cas_keys {
         assert!(
-            !blob_store.key_exists(key).await.unwrap(),
-            "expected unreferenced CAS blob {key} to be deleted from BlobStore"
+            blob_store.key_exists(key).await.unwrap(),
+            "expected CAS blob {key} to remain on disk until gc runs"
         );
     }
 
@@ -1705,8 +1709,12 @@ async fn rollback_batch_preserves_shared_assets_and_cores_referenced_elsewhere()
 
     assert_eq!(rb.status, "rolled_back");
     assert_eq!(
-        rb.deleted_blobs, 2,
-        "only the 2 unreferenced ROM ZIP blobs should be deleted"
+        rb.deleted_blobs, 0,
+        "rollback must not delete CAS blobs directly (gc owns deletion)"
+    );
+    assert_eq!(
+        rb.unreferenced_blobs, 2,
+        "only the 2 unreferenced ROM ZIP assets should be unreferenced from DB"
     );
     assert_eq!(
         rb.preserved.len(),
@@ -2092,8 +2100,9 @@ async fn end_to_end_prepare_batch_verify_import_and_rollback_pipeline() {
     .await
     .expect("rollback_batch on prepare-batch output must succeed");
     assert_eq!(rb_rep.status, "rolled_back");
-    // 2 ROM ZIPs + 1 WebP thumbnail + 2 cores * (JS + WASM) = 7 CAS blobs cleaned up
-    assert_eq!(rb_rep.deleted_blobs, 7);
+    // 2 ROM ZIPs + 1 WebP thumbnail + 2 cores * (JS + WASM) = 7 CAS assets unreferenced in DB (retained for gc)
+    assert_eq!(rb_rep.deleted_blobs, 0);
+    assert_eq!(rb_rep.unreferenced_blobs, 7);
 
     db.cleanup().await;
 }
@@ -2308,7 +2317,25 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
 
     let blob_store = LocalFsBlobStore::with_saves_dir(&target_assets_dir, &target_saves_dir);
 
-    // 1. Dry-run MUST succeed over bootstrap seed rows and roll back leaving `bootstrap_admin` intact!
+    // 1a. Without `--allow-non-empty`, migrating over a DB with bootstrap rows MUST fail closed!
+    let refused = migrate_legacy(
+        db.pool(),
+        &blob_store,
+        &MigrateLegacyOptions {
+            sqlite_path: sqlite_path.clone(),
+            assets_root: legacy_assets_dir.clone(),
+            saves_root: legacy_saves_dir.clone(),
+            dry_run: true,
+            allow_non_empty: false,
+        },
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "migrate_legacy without allow_non_empty must refuse non-empty DB"
+    );
+
+    // 1b. Dry-run WITH `allow_non_empty: true` MUST succeed and roll back leaving `bootstrap_admin` intact!
     let dry_rep = migrate_legacy(
         db.pool(),
         &blob_store,
@@ -2317,10 +2344,11 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
             assets_root: legacy_assets_dir.clone(),
             saves_root: legacy_saves_dir.clone(),
             dry_run: true,
+            allow_non_empty: true,
         },
     )
     .await
-    .expect("dry-run over bootstrap seed must succeed");
+    .expect("dry-run over bootstrap seed with allow_non_empty must succeed");
     assert!(dry_rep.ok && dry_rep.dry_run);
     let still_boot_admin: String = sqlx::query_scalar("SELECT username FROM users WHERE id = 1")
         .fetch_one(db.pool())
@@ -2328,7 +2356,7 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
         .unwrap();
     assert_eq!(still_boot_admin, "bootstrap_admin");
 
-    // 2. Live migration via `pixel-arcade-cli migrate-legacy` binary
+    // 2. Live migration via `pixel-arcade-cli migrate-legacy --allow-non-empty`
     let bin = env!("CARGO_BIN_EXE_pixel-arcade-cli");
     let mig_out = Command::new(bin)
         .env("STORAGE_BACKEND", "local")
@@ -2344,6 +2372,7 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
             legacy_saves_dir.to_str().unwrap(),
             "--database-url",
             &db.database_url,
+            "--allow-non-empty",
         ])
         .output()
         .expect("spawn pixel-arcade-cli migrate-legacy");
@@ -2361,7 +2390,21 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
     assert_eq!(mig_rep.tables.build_validation_runs, 0);
     assert_eq!(mig_rep.tables.import_operations, 0);
 
-    // 3. Verify migrated `users.used_bytes` for `retro_uploader` (manual ROM + manual thumbnail, excluding deleted ROM)
+    // 3. Verify `bootstrap_admin` (id=1) was preserved untouched, and `legacy_admin` was migrated without overwriting it!
+    let preserved_boot_admin: String =
+        sqlx::query_scalar("SELECT username FROM users WHERE id = 1")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(preserved_boot_admin, "bootstrap_admin");
+    let legacy_admin_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username = 'legacy_admin')")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(legacy_admin_exists);
+
+    // Verify migrated `users.used_bytes` for `retro_uploader` (manual ROM + manual thumbnail, excluding deleted ROM)
     let (admin_used, uploader_used): (i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT used_bytes FROM users WHERE id = 1),
@@ -2445,6 +2488,7 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
             assets_root: legacy_assets_dir,
             saves_root: legacy_saves_dir,
             dry_run: false,
+            allow_non_empty: true,
         },
     )
     .await;
