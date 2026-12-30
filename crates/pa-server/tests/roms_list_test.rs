@@ -831,3 +831,201 @@ async fn catalog_localized_title_search_backfill_literal_escaping_and_versions_p
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+async fn admin_roms_status_filter_covers_active_trash_and_removed() {
+    let h = ListTestHarness::start().await;
+    let (_admin_id, admin_cookie) = h.create_user("admin_fx3", "admin").await;
+    let (_alice_id, alice_cookie) = h.create_user("alice_fx3", "user").await;
+    let (_bob_id, bob_cookie) = h.create_user("bob_fx3", "user").await;
+
+    let active_rom = h
+        .upload(
+            &alice_cookie,
+            "active_game.nes",
+            b"NES\x1aACTIVE",
+            "nes",
+            "在架测试游戏",
+            false,
+            None,
+        )
+        .await;
+    let active_id = active_rom["id"].as_i64().unwrap();
+
+    let trashed_rom = h
+        .upload(
+            &alice_cookie,
+            "trash_game.nes",
+            b"NES\x1aTRASH",
+            "nes",
+            "爱丽丝回收站游戏",
+            false,
+            None,
+        )
+        .await;
+    let trashed_id = trashed_rom["id"].as_i64().unwrap();
+
+    let removed_rom = h
+        .upload(
+            &bob_cookie,
+            "removed_game.nes",
+            b"NES\x1aREMOVED",
+            "nes",
+            "鲍勃下架游戏",
+            true,
+            None,
+        )
+        .await;
+    let removed_id = removed_rom["id"].as_i64().unwrap();
+
+    // Alice soft-deletes her own game -> trash (removed_by_admin_at IS NULL)
+    let del_own = h
+        .client
+        .delete(format!("{}/api/roms/{trashed_id}", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_own.status(), StatusCode::OK);
+
+    // Admin soft-deletes Bob's game -> removed (removed_by_admin_at IS NOT NULL)
+    let del_other = h
+        .client
+        .delete(format!("{}/api/roms/{removed_id}", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_other.status(), StatusCode::OK);
+
+    // Default / active returns only active game
+    let active_res: Value = h
+        .client
+        .get(format!("{}/api/admin/roms", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(active_res["total"], json!(1));
+    assert_eq!(active_res["roms"][0]["id"], json!(active_id));
+
+    // status=trash returns Alice's self-trashed game (with owner), NOT Bob's admin-removed game
+    let trash_res: Value = h
+        .client
+        .get(format!("{}/api/admin/roms?status=trash", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_res["total"], json!(1));
+    assert_eq!(trash_res["roms"][0]["id"], json!(trashed_id));
+    assert_eq!(
+        trash_res["roms"][0]["owner"]["username"],
+        json!("alice_fx3")
+    );
+    assert!(trash_res["roms"][0].get("removedByAdminAt").is_none());
+
+    // status=removed returns Bob's admin-removed game (with owner and removedByAdminAt)
+    let removed_res: Value = h
+        .client
+        .get(format!("{}/api/admin/roms?status=removed", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed_res["total"], json!(1));
+    assert_eq!(removed_res["roms"][0]["id"], json!(removed_id));
+    assert_eq!(
+        removed_res["roms"][0]["owner"]["username"],
+        json!("bob_fx3")
+    );
+    assert!(
+        removed_res["roms"][0]["removedByAdminAt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    // Invalid status returns 400 with Chinese message
+    let bad_status = h
+        .client
+        .get(format!("{}/api/admin/roms?status=bogus", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_status.status(), StatusCode::BAD_REQUEST);
+    let bad_json: Value = bad_status.json().await.unwrap();
+    assert_eq!(bad_json["code"], json!("bad_request"));
+    assert!(
+        bad_json["error"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    );
+
+    // Non-admin gets 403
+    let non_admin = h
+        .client
+        .get(format!("{}/api/admin/roms?status=removed", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
+
+    // Admin can restore Bob's removed game -> disappears from removed, appears in active
+    let restore = h
+        .client
+        .post(format!("{}/api/roms/{removed_id}/restore", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore.status(), StatusCode::OK);
+
+    let removed_after: Value = h
+        .client
+        .get(format!("{}/api/admin/roms?status=removed", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed_after["total"], json!(0));
+
+    // Admin can permanently delete Alice's trashed game -> disappears from trash
+    let purge = h
+        .client
+        .delete(format!("{}/api/roms/{trashed_id}?permanent=1", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(purge.status(), StatusCode::OK);
+
+    let trash_after: Value = h
+        .client
+        .get(format!("{}/api/admin/roms?status=trash", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_after["total"], json!(0));
+
+    h.cleanup().await;
+}

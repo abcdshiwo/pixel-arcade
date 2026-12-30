@@ -24,7 +24,18 @@
             data-testid="admin-roms-tab-trash"
             @click="switchSubTab('trash')"
           >
-            我的回收站
+            全站回收站
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="subTab === 'removed'"
+            class="sub-seg-btn"
+            :class="{ active: subTab === 'removed' }"
+            data-testid="admin-roms-tab-removed"
+            @click="switchSubTab('removed')"
+          >
+            已下架
           </button>
         </div>
       </div>
@@ -41,7 +52,10 @@
     </div>
 
     <p v-if="subTab === 'trash'" class="trash-note" role="status">
-      当前仅显示当前管理员名下移至回收站的游戏；其他玩家被下架的游戏需待后端补充全站回收站查询接口后才能在此统一浏览与恢复。
+      显示全站玩家自行移至回收站的游戏（仍占用上传者存储空间）。管理员可协助恢复或彻底删除。
+    </p>
+    <p v-else-if="subTab === 'removed'" class="trash-note" role="status">
+      显示已被管理员下架的游戏，原上传者无法自行恢复；管理员可恢复上架或彻底删除。
     </p>
 
     <div class="filter-bar">
@@ -88,13 +102,39 @@
 
     <div v-else-if="loadError" class="error-box" role="alert" data-testid="admin-roms-error">
       <p class="error-msg">游戏列表加载失败：{{ loadError }}</p>
-      <button type="button" class="btn btn-primary touch-btn" @click="loadRoms">重试</button>
+      <div class="error-actions">
+        <button
+          v-if="loadErrorKind === 'unauthorized'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goLogin"
+        >
+          重新登录
+        </button>
+        <button
+          v-else-if="loadErrorKind === 'forbidden'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goHome"
+        >
+          返回游戏库
+        </button>
+        <button
+          type="button"
+          class="btn touch-btn"
+          :class="{ 'btn-primary': loadErrorKind !== 'unauthorized' && loadErrorKind !== 'forbidden' }"
+          @click="loadRoms"
+        >
+          重试
+        </button>
+      </div>
     </div>
 
     <div v-else-if="roms.length === 0" class="empty-state">
-      <h3>{{ subTab === 'trash' ? '回收站为空' : '没有找到匹配的游戏' }}</h3>
+      <h3>{{ emptyTitle }}</h3>
       <p v-if="query || platformFilter">可以尝试清空搜索词或切换平台筛选。</p>
-      <p v-else-if="subTab === 'trash'">你名下当前没有被移至回收站的游戏。</p>
+      <p v-else-if="subTab === 'trash'">全站当前没有玩家自行移至回收站的游戏。</p>
+      <p v-else-if="subTab === 'removed'">当前没有被管理员下架的游戏。</p>
       <p v-else>站点还没有上传任何在架游戏。</p>
     </div>
 
@@ -104,7 +144,7 @@
           <div>游戏</div>
           <div>平台</div>
           <div>上传者</div>
-          <div>时间</div>
+          <div>{{ timeColumnLabel }}</div>
           <div>状态</div>
           <div class="right">操作</div>
         </div>
@@ -141,8 +181,8 @@
           </div>
 
           <div class="meta-col">
-            <span class="cell-label">{{ subTab === 'trash' ? '更新' : '上传' }}</span>
-            <span>{{ fmtTime(r.updatedAt || r.createdAt, { showYear: true }) }}</span>
+            <span class="cell-label">{{ timeColumnLabel }}</span>
+            <span>{{ fmtTime(displayTime(r), { showYear: true }) }}</span>
           </div>
 
           <div class="status-col">
@@ -233,7 +273,7 @@ import { api } from '../../api/client.js'
 import { useDialog, useToast } from '../../composables/useDialog.js'
 import { getPlatform, platforms } from '../../constants/platforms.js'
 import { fmtSize, fmtTime } from '../../utils/format.js'
-import { formatAdminError } from './adminErrors.js'
+import { classifyAdminError, formatAdminError } from './adminErrors.js'
 import AdminPagination from './AdminPagination.vue'
 
 const props = defineProps({
@@ -241,7 +281,7 @@ const props = defineProps({
   currentUsername: { type: String, default: '' },
 })
 
-const emit = defineEmits(['open-upload', 'mutated'])
+const emit = defineEmits(['open-upload', 'mutated', 'load-error', 'load-ok'])
 
 const router = useRouter()
 const dialog = useDialog()
@@ -257,6 +297,7 @@ const hasMore = ref(false)
 const roms = ref([])
 const loading = ref(false)
 const loadError = ref('')
+const loadErrorKind = ref('other')
 
 const togglingId = ref(null)
 const busyId = ref(null)
@@ -268,6 +309,24 @@ let listEpoch = 0
 const platformOptions = computed(() => (
   Object.entries(platforms).map(([id, p]) => ({ id, label: p.shortLabel || id.toUpperCase() }))
 ))
+
+const emptyTitle = computed(() => {
+  if (query.value || platformFilter.value) return '没有找到匹配的游戏'
+  if (subTab.value === 'trash') return '全站回收站为空'
+  if (subTab.value === 'removed') return '暂无已下架游戏'
+  return '没有找到匹配的游戏'
+})
+
+const timeColumnLabel = computed(() => {
+  if (subTab.value === 'removed') return '下架时间'
+  if (subTab.value === 'trash') return '删除时间'
+  return '上传时间'
+})
+
+function displayTime(r) {
+  if (subTab.value === 'removed') return r.removedByAdminAt || r.updatedAt || r.createdAt
+  return r.updatedAt || r.createdAt
+}
 
 function isOwnRom(r) {
   return props.currentUserId != null && (r.userId === props.currentUserId || r.owner?.id === props.currentUserId)
@@ -299,22 +358,40 @@ async function loadRoms() {
   const epoch = ++listEpoch
   loading.value = true
   loadError.value = ''
+  loadErrorKind.value = 'other'
   try {
-    const params = { q: query.value.trim(), platform: platformFilter.value, page: page.value, limit }
-    const res = subTab.value === 'trash'
-      ? await api.romsTrash(params, { signal: controller.signal })
-      : await api.adminRoms(params, { signal: controller.signal })
+    const params = {
+      q: query.value.trim(),
+      platform: platformFilter.value,
+      status: subTab.value,
+      page: page.value,
+      limit,
+    }
+    const res = await api.adminRoms(params, { signal: controller.signal })
     if (epoch !== listEpoch) return
     roms.value = Array.isArray(res?.roms) ? res.roms : []
     total.value = typeof res?.total === 'number' ? res.total : roms.value.length
     hasMore.value = Boolean(res?.hasMore)
     if (typeof res?.page === 'number' && res.page >= 1) page.value = res.page
+    emit('load-ok', 'roms')
   } catch (err) {
     if (epoch !== listEpoch || err?.aborted) return
-    loadError.value = formatAdminError(err, '无法加载游戏列表，请重试')
+    const kind = classifyAdminError(err)
+    const msg = formatAdminError(err, '无法加载游戏列表，请重试')
+    loadErrorKind.value = kind
+    loadError.value = msg
+    emit('load-error', { source: 'roms', kind, message: msg })
   } finally {
     if (epoch === listEpoch) loading.value = false
   }
+}
+
+function goLogin() {
+  router?.push?.({ path: '/auth', query: { redirect: '/admin' } })
+}
+
+function goHome() {
+  router?.push?.('/')
 }
 
 function switchSubTab(next) {
@@ -378,7 +455,7 @@ async function softDeleteOrTakedown(r) {
   const confirmed = await dialog.confirm({
     title: own ? `移至回收站：${r.title}` : `下架游戏：${r.title}`,
     message: own
-      ? `将《${r.title}》移至回收站后，关联房间会被关闭，你可随时在「我的回收站」恢复。`
+      ? `将《${r.title}》移至回收站后，关联房间会被关闭，你可随时在「全站回收站」恢复。`
       : `下架《${r.title}》后，该游戏会取消公开、立即关闭关联房间，且原上传者无法自行恢复。`,
     confirmText: own ? '移至回收站' : '确认下架',
     danger: true,
@@ -552,6 +629,7 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--error) 8%, var(--bg-1));
 }
 .error-msg { margin: 0 0 12px; font-size: 14px; font-weight: 500; color: var(--error-text); }
+.error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .tbl { display: flex; flex-direction: column; gap: 4px; }
 .trow {

@@ -624,7 +624,7 @@ async fn public_settings_handler(State(state): State<AppState>) -> AppResult<Jso
         "allowUserPublicUpload": all.get("allowUserPublicUpload").cloned().unwrap_or_else(|| "0".into()),
         "registrationEnabled": all.get("registrationEnabled").cloned().unwrap_or_else(|| "1".into()),
         "defaultUserQuotaBytes": default_quota_num,
-        "defaultUserQuotaNote": "默认 2 GiB，设为 0 表示不限",
+        "defaultUserQuotaNote": "默认 2 GB，设为 0 表示不限",
         "maxUploadBytes": state.config().max_upload_bytes,
         "maxStateBytes": state.config().max_state_bytes,
         "maxUserSaveQuotaBytes": state.config().max_user_save_quota_bytes,
@@ -642,7 +642,7 @@ async fn admin_get_settings_handler(
 
 fn validate_setting_value(key: &str, val: &Value) -> Result<String, String> {
     if !WRITABLE_SETTINGS_KEYS.contains(&key) {
-        return Err(format!("不支持的设置项：{key}"));
+        return Err("包含不支持的设置项".to_string());
     }
 
     if BOOL_SETTINGS_KEYS.contains(&key) {
@@ -656,7 +656,7 @@ fn validate_setting_value(key: &str, val: &Value) -> Result<String, String> {
                 } else if t == "0" || t.eq_ignore_ascii_case("false") {
                     Ok("0".to_string())
                 } else {
-                    Err("开关设置只接受 true/false 或 1/0".to_string())
+                    Err("开关设置只能为开启或关闭".to_string())
                 }
             }
             _ => Err("开关设置只接受布尔值".to_string()),
@@ -1106,9 +1106,7 @@ async fn admin_list_users_handler(
         "active" => Some(1),
         "disabled" => Some(0),
         _ => {
-            return Err(AppError::BadRequest(
-                "status 参数仅支持 all、active 或 disabled".into(),
-            ));
+            return Err(AppError::BadRequest("用户状态筛选参数无效".into()));
         }
     };
 
@@ -1238,7 +1236,7 @@ async fn admin_patch_user_handler(
                     return Err(AppError::BadRequest("配额必须是整数".into()));
                 }
             }
-            _ => return Err(AppError::BadRequest("配额必须是整数或 null".into())),
+            _ => return Err(AppError::BadRequest("配额必须是整数或留空".into())),
         }
     }
 
@@ -1256,13 +1254,13 @@ async fn admin_patch_user_handler(
 
     if let Some(disabled_val) = obj.get("disabled") {
         let Some(disabled) = disabled_val.as_bool() else {
-            return Err(AppError::BadRequest("disabled 必须是布尔值".into()));
+            return Err(AppError::BadRequest("禁用状态参数必须是开关值".into()));
         };
         let from_disabled = if disabled { 0_i16 } else { 1_i16 };
         if let Some(existing) = new_status
             && existing != from_disabled
         {
-            return Err(AppError::BadRequest("status 与 disabled 参数冲突".into()));
+            return Err(AppError::BadRequest("账号状态与禁用参数相互冲突".into()));
         }
         new_status = Some(from_disabled);
     }
@@ -1544,9 +1542,7 @@ async fn admin_list_rooms_handler(
         .filter(|s| !s.is_empty())
         .unwrap_or("open");
     if !matches!(status_mode, "open" | "closed" | "all") {
-        return Err(AppError::BadRequest(
-            "status 参数仅支持 open、closed 或 all".into(),
-        ));
+        return Err(AppError::BadRequest("房间状态筛选参数无效".into()));
     }
 
     let search_pattern = query

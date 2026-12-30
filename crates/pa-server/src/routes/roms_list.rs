@@ -15,7 +15,7 @@ use sqlx::types::Json as SqlxJson;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use crate::auth;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::query::{escape_ilike_pattern, parse_pagination_lenient};
 use crate::routes::roms_builds::{OwnerView, STATUS_DELETED, STATUS_NORMAL, parse_positive_id};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
@@ -1212,33 +1212,87 @@ async fn list_rom_versions(
 // Route 6: GET /api/admin/roms
 // ============================================================================
 
+#[derive(Debug, Default, Deserialize)]
+struct AdminRomsQuery {
+    q: Option<String>,
+    platform: Option<String>,
+    status: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminRomStatus {
+    Active,
+    Trash,
+    Removed,
+}
+
+fn parse_admin_rom_status(raw: Option<&str>) -> AppResult<AdminRomStatus> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("active") => Ok(AdminRomStatus::Active),
+        Some("trash") => Ok(AdminRomStatus::Trash),
+        Some("removed") => Ok(AdminRomStatus::Removed),
+        Some(_) => Err(AppError::BadRequest("游戏状态筛选参数无效".into())),
+    }
+}
+
+fn push_admin_rom_status_predicate(qb: &mut QueryBuilder<'_, Postgres>, status: AdminRomStatus) {
+    match status {
+        AdminRomStatus::Active => {
+            qb.push("r.status = ");
+            qb.push_bind(STATUS_NORMAL);
+        }
+        AdminRomStatus::Trash => {
+            qb.push("r.status = ");
+            qb.push_bind(STATUS_DELETED);
+            qb.push(" AND r.removed_by_admin_at IS NULL");
+        }
+        AdminRomStatus::Removed => {
+            qb.push("r.status = ");
+            qb.push_bind(STATUS_DELETED);
+            qb.push(" AND r.removed_by_admin_at IS NOT NULL");
+        }
+    }
+}
+
 async fn list_admin_roms(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<BaseListQuery>,
+    Query(query): Query<AdminRomsQuery>,
 ) -> AppResult<Json<Value>> {
     let admin = auth::require_admin(&state, &headers).await?;
+    let status_filter = parse_admin_rom_status(query.status.as_deref())?;
     let experimental_enabled = state.config().experimental_unverified_enabled;
     let pool = state.pool();
     let (page, limit, offset) = parse_pagination(query.page, query.limit);
     let tokens = split_search_tokens(query.q.as_deref());
     let platform = normalize_filter(query.platform.as_deref(), true);
 
-    let mut ids_qb = QueryBuilder::<Postgres>::new("SELECT r.id FROM roms r WHERE r.status = ");
-    ids_qb.push_bind(STATUS_NORMAL);
+    let mut ids_qb = QueryBuilder::<Postgres>::new("SELECT r.id FROM roms r WHERE ");
+    push_admin_rom_status_predicate(&mut ids_qb, status_filter);
     if let Some(ref plat) = platform {
         ids_qb.push(" AND r.platform = ");
         ids_qb.push_bind(plat);
     }
     push_search_predicates(&mut ids_qb, &tokens);
-    ids_qb.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
+    match status_filter {
+        AdminRomStatus::Active => ids_qb.push(" ORDER BY r.created_at DESC, r.id DESC"),
+        AdminRomStatus::Trash => ids_qb.push(" ORDER BY r.updated_at DESC, r.id DESC"),
+        AdminRomStatus::Removed => ids_qb.push(" ORDER BY r.removed_by_admin_at DESC, r.id DESC"),
+    };
+    ids_qb.push(" LIMIT ");
     ids_qb.push_bind(limit);
     ids_qb.push(" OFFSET ");
     ids_qb.push_bind(offset);
 
-    let mut count_qb =
-        QueryBuilder::<Postgres>::new("SELECT COUNT(*)::BIGINT FROM roms r WHERE r.status = ");
-    count_qb.push_bind(STATUS_NORMAL);
+    let mut count_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*)::BIGINT FROM roms r WHERE ");
+    push_admin_rom_status_predicate(&mut count_qb, status_filter);
     if let Some(ref plat) = platform {
         count_qb.push(" AND r.platform = ");
         count_qb.push_bind(plat);
@@ -1262,13 +1316,14 @@ async fn list_admin_roms(
         }
     )?;
 
+    let load_version_counts = status_filter == AdminRomStatus::Active;
     let cards = hydrate_cards_by_ids(
         pool,
         &page_ids,
         Some(&admin),
         experimental_enabled,
         true,
-        true,
+        load_version_counts,
     )
     .await?;
     let has_more = offset.saturating_add(cards.len() as i64) < total;

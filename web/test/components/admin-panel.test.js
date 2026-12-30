@@ -179,7 +179,7 @@ describe('Admin view refactored panels', () => {
     ctx.cleanup()
   })
 
-  test('unsaved site quota draft does not pollute users tab and sub-MiB user quota is preserved', async () => {
+  test('unsaved site quota draft does not pollute users tab and sub-MB user quota is preserved with KB/MB/GB units', async () => {
     h.api.adminUsers.mockResolvedValue({
       users: [
         { id: 1, username: 'admin', role: 'admin', status: 1, disabled: false, usedBytes: 0, quotaBytes: null, createdAt: '2026-01-01T00:00:00Z' },
@@ -204,11 +204,14 @@ describe('Admin view refactored panels', () => {
     await flushPromises()
     expect(ctx.adminWrapper.get('[data-testid="admin-user-row-3"]').text()).toContain('默认 (500.0 MB)')
 
-    // Edit alice's 419430 B quota and save immediately -> must NOT call API with 0
+    // Edit alice's 419430 B quota and save immediately -> must NOT call API with 0, unit is KB (not KiB)
     const aliceRow = ctx.adminWrapper.get('[data-testid="admin-user-row-2"]')
     await aliceRow.get('[data-testid="admin-user-quota-edit"]').trigger('click')
     const draftVal = aliceRow.get('[data-testid="admin-user-quota-input"]').element.value
+    const draftUnit = aliceRow.get('[data-testid="admin-user-quota-unit"]').element.value
     expect(draftVal).not.toBe('0')
+    expect(draftUnit).toBe('KB')
+    expect(aliceRow.get('[data-testid="admin-user-quota-unit"]').text()).not.toContain('KiB')
     await aliceRow.get('[data-testid="admin-user-quota-save"]').trigger('click')
     await flushPromises()
     expect(h.api.adminUpdateUser).not.toHaveBeenCalled()
@@ -284,49 +287,73 @@ describe('Admin view refactored panels', () => {
     ctx.cleanup()
   })
 
-  test('games tab supports takedown, purge, and trash restore with rom_exists message', async () => {
-    h.api.adminRoms.mockResolvedValue({
-      roms: [
-        {
-          id: 10,
-          userId: 2,
-          owner: { id: 2, username: 'alice' },
-          title: 'Contra',
-          localizedTitle: { zh: '魂斗罗', en: 'Contra' },
-          platform: 'nes',
-          fileName: 'contra.nes',
-          fileSize: 262144,
-          isPublic: true,
-          compatStatus: 'ready',
-          publicationMode: 'curated',
-          createdAt: '2026-01-01T00:00:00Z',
-        },
-      ],
-      total: 1,
-      page: 1,
-      limit: 20,
-      hasMore: false,
+  test('games tab supports active, global trash, and removed sub-tabs with restore and purge', async () => {
+    h.api.adminRoms.mockImplementation((params = {}) => {
+      if (params.status === 'trash') {
+        return Promise.resolve({
+          roms: [
+            {
+              id: 12,
+              userId: 2,
+              owner: { id: 2, username: 'alice' },
+              title: 'Alice Trashed',
+              platform: 'nes',
+              fileName: 'alice_trash.nes',
+              fileSize: 8192,
+              updatedAt: '2026-01-03T00:00:00Z',
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 20,
+          hasMore: false,
+        })
+      }
+      if (params.status === 'removed') {
+        return Promise.resolve({
+          roms: [
+            {
+              id: 11,
+              userId: 3,
+              owner: { id: 3, username: 'bob' },
+              title: 'Removed Game',
+              platform: 'nes',
+              fileName: 'old.nes',
+              fileSize: 12345,
+              removedByAdminAt: '2026-01-02T00:00:00Z',
+              updatedAt: '2026-01-02T00:00:00Z',
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 20,
+          hasMore: false,
+        })
+      }
+      return Promise.resolve({
+        roms: [
+          {
+            id: 10,
+            userId: 2,
+            owner: { id: 2, username: 'alice' },
+            title: 'Contra',
+            localizedTitle: { zh: '魂斗罗', en: 'Contra' },
+            platform: 'nes',
+            fileName: 'contra.nes',
+            fileSize: 262144,
+            isPublic: true,
+            compatStatus: 'ready',
+            publicationMode: 'curated',
+            createdAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        total: 1,
+        page: 1,
+        limit: 20,
+        hasMore: false,
+      })
     })
     h.api.romDelete.mockResolvedValue({ ok: true, mode: 'soft', takenDown: true })
-    h.api.romsTrash.mockResolvedValue({
-      roms: [
-        {
-          id: 11,
-          userId: 1,
-          owner: { id: 1, username: 'admin' },
-          title: 'Old Game',
-          platform: 'nes',
-          fileName: 'old.nes',
-          fileSize: 12345,
-          removedByAdminAt: '2026-01-02T00:00:00Z',
-          updatedAt: '2026-01-02T00:00:00Z',
-        },
-      ],
-      total: 1,
-      page: 1,
-      limit: 20,
-      hasMore: false,
-    })
     h.api.romRestore.mockRejectedValue(makeApiError(409, 'rom_exists', '已存在同名在架游戏，无法恢复'))
 
     const ctx = mountAdminWithHosts()
@@ -335,6 +362,7 @@ describe('Admin view refactored panels', () => {
     await ctx.adminWrapper.get('#tab-roms').trigger('click')
     await flushPromises()
 
+    expect(h.api.adminRoms).toHaveBeenCalledWith(expect.objectContaining({ status: 'active' }), expect.any(Object))
     expect(ctx.adminWrapper.text()).toContain('魂斗罗')
     expect(ctx.adminWrapper.get('[data-testid="admin-rom-takedown"]').text()).toBe('下架')
 
@@ -344,9 +372,23 @@ describe('Admin view refactored panels', () => {
     await flushPromises()
     expect(h.api.romDelete).toHaveBeenCalledWith(10)
 
+    // Switch to global trash tab
     await ctx.adminWrapper.get('[data-testid="admin-roms-tab-trash"]').trigger('click')
     await flushPromises()
+    expect(h.api.adminRoms).toHaveBeenCalledWith(expect.objectContaining({ status: 'trash' }), expect.any(Object))
+    expect(h.api.romsTrash).not.toHaveBeenCalled()
+    expect(ctx.adminWrapper.text()).toContain('Alice Trashed')
+    expect(ctx.adminWrapper.text()).toContain('@alice')
+    expect(ctx.adminWrapper.text()).toContain('回收站')
+
+    // Switch to removed tab
+    await ctx.adminWrapper.get('[data-testid="admin-roms-tab-removed"]').trigger('click')
+    await flushPromises()
+    expect(h.api.adminRoms).toHaveBeenCalledWith(expect.objectContaining({ status: 'removed' }), expect.any(Object))
+    expect(ctx.adminWrapper.text()).toContain('Removed Game')
+    expect(ctx.adminWrapper.text()).toContain('@bob')
     expect(ctx.adminWrapper.text()).toContain('已被管理员下架')
+    expect(ctx.adminWrapper.text()).toContain('下架时间')
 
     await ctx.adminWrapper.get('[data-testid="admin-rom-restore"]').trigger('click')
     await flushPromises()
@@ -354,6 +396,42 @@ describe('Admin view refactored panels', () => {
     expect(document.body.textContent).toContain('已存在同名在架游戏，无法恢复')
 
     ctx.cleanup()
+  })
+
+  test('shows distinct banners and contextual actions for 401, 403, and network errors with retry', async () => {
+    // 401 unauthorized
+    h.api.adminStats.mockRejectedValueOnce(makeApiError(401, 'unauthorized', '请先登录'))
+    h.api.adminSettings.mockRejectedValueOnce(makeApiError(401, 'unauthorized', '请先登录'))
+    const ctx401 = mountAdminWithHosts()
+    await flushPromises()
+    expect(ctx401.adminWrapper.get('[data-testid="admin-auth-banner"]').text()).toContain('登录状态已失效')
+    expect(ctx401.adminWrapper.find('[data-testid="admin-stats-error"]').exists()).toBe(false)
+    await ctx401.adminWrapper.get('[data-testid="admin-relogin-btn"]').trigger('click')
+    expect(h.routerPush).toHaveBeenCalledWith({ path: '/auth', query: { redirect: '/admin' } })
+    ctx401.cleanup()
+
+    // 403 forbidden
+    h.routerPush.mockClear()
+    h.api.adminStats.mockRejectedValueOnce(makeApiError(403, 'forbidden', '无权访问'))
+    h.api.adminSettings.mockRejectedValueOnce(makeApiError(403, 'forbidden', '无权访问'))
+    const ctx403 = mountAdminWithHosts()
+    await flushPromises()
+    expect(ctx403.adminWrapper.get('[data-testid="admin-forbidden-banner"]').text()).toContain('没有管理员权限')
+    await ctx403.adminWrapper.get('[data-testid="admin-go-home-btn"]').trigger('click')
+    expect(h.routerPush).toHaveBeenCalledWith('/')
+    ctx403.cleanup()
+
+    // Network offline + retry all
+    h.api.adminStats.mockRejectedValueOnce(makeApiError(0, 'network_error', '网络连接失败，请检查网络后重试'))
+    h.api.adminSettings.mockRejectedValueOnce(makeApiError(0, 'network_error', '网络连接失败，请检查网络后重试'))
+    const ctxOff = mountAdminWithHosts()
+    await flushPromises()
+    expect(ctxOff.adminWrapper.get('[data-testid="admin-network-banner"]').text()).toContain('网络连接已中断')
+    await ctxOff.adminWrapper.get('[data-testid="admin-banner-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(ctxOff.adminWrapper.find('[data-testid="admin-network-banner"]').exists()).toBe(false)
+    expect(ctxOff.adminWrapper.get('[data-testid="admin-stat-users"]').text()).toContain('12')
+    ctxOff.cleanup()
   })
 
   test('rooms tab lists rooms and force closes with confirmation', async () => {
