@@ -1629,6 +1629,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     // 1. Empty lobby -> 404 no_vacant_room (both empty body and {})
     let empty_qm = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("X-Forwarded-For", "203.0.113.1")
         .body("")
         .send()
         .await
@@ -1702,6 +1703,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
 
     let still_none = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("X-Forwarded-For", "203.0.113.1")
         .json(&json!({}))
         .send()
         .await
@@ -1751,6 +1753,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
 
     let qm_tier3 = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("X-Forwarded-For", "203.0.113.1")
         .json(&json!({}))
         .send()
         .await
@@ -1888,6 +1891,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     // Per CONTRACT.md §6, full 2P room is excluded from quick-match -> 404 no_vacant_room
     let qm_full = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("X-Forwarded-For", "203.0.113.1")
         .json(&json!({}))
         .send()
         .await
@@ -1919,6 +1923,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let qm_offline_t1 = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &bob_cookie)
+        .header("X-Forwarded-For", "203.0.113.2")
         .json(&json!({}))
         .send()
         .await
@@ -1959,6 +1964,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let qm_tier0_first: Value = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &bob_cookie)
+        .header("X-Forwarded-For", "203.0.113.2")
         .json(&json!({}))
         .send()
         .await
@@ -1984,6 +1990,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let qm_while_reserved = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &carol_cookie)
+        .header("X-Forwarded-For", "203.0.113.3")
         .json(&json!({}))
         .send()
         .await
@@ -2030,6 +2037,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let qm_tier0_newer: Value = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &bob_cookie)
+        .header("X-Forwarded-For", "203.0.113.2")
         .json(&json!({}))
         .send()
         .await
@@ -2053,6 +2061,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let qm_alice_nes = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &alice_cookie)
+        .header("X-Forwarded-For", "203.0.113.4")
         .json(&json!({ "platform": "nes" }))
         .send()
         .await
@@ -2066,6 +2075,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let qm_nes_filter: Value = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &bob_cookie)
+        .header("X-Forwarded-For", "203.0.113.2")
         .json(&json!({ "platform": "nes", "romId": nes_rom_id }))
         .send()
         .await
@@ -2092,6 +2102,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
 
     let disabled_qm = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("X-Forwarded-For", "203.0.113.1")
         .json(&json!({}))
         .send()
         .await
@@ -2102,7 +2113,9 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
         json!({ "error": "管理员已关闭对战功能", "code": "netplay_disabled" })
     );
 
-    // Note: tier0_older_code is owned by admin, so admin bypass matches Alice's NES room (or full_code? no, admin owns full_code).
+    // Note: tier0_older_code and full_code are owned by admin; Bob's later NES quick-match
+    // automatically released his earlier reservation on tier0_newer_code (Carol's newer room),
+    // so admin bypass now matches tier0_newer_code (newest created_at DESC).
     let admin_nes_res = qm_nes_filter["reserveToken"].as_str().unwrap();
     harness
         .state
@@ -2111,6 +2124,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     let admin_qm = client
         .post(format!("{}/api/rooms/quick-match", harness.base_url))
         .header("Cookie", &admin_cookie)
+        .header("X-Forwarded-For", "203.0.113.5")
         .json(&json!({}))
         .send()
         .await
@@ -2118,7 +2132,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     assert_eq!(admin_qm.status(), StatusCode::OK);
     assert_eq!(
         admin_qm.json::<Value>().await.unwrap()["room"]["code"],
-        tier1_code
+        tier0_newer_code
     );
 
     let _ = full_host_ws.close(None).await;

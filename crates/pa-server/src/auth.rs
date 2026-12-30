@@ -192,13 +192,13 @@ async fn resolve_session_user(
 pub async fn require_user(state: &AppState, headers: &HeaderMap) -> AppResult<AuthenticatedUser> {
     optional_user(state, headers)
         .await?
-        .ok_or_else(|| AppError::Unauthorized("unauthorized".into()))
+        .ok_or_else(|| AppError::Unauthorized("请先登录".into()))
 }
 
 pub async fn require_admin(state: &AppState, headers: &HeaderMap) -> AppResult<AuthenticatedUser> {
     let user = require_user(state, headers).await?;
     if user.role != "admin" {
-        return Err(AppError::Forbidden("forbidden".into()));
+        return Err(AppError::Forbidden("无权访问".into()));
     }
     Ok(user)
 }

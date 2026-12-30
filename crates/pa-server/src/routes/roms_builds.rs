@@ -930,7 +930,7 @@ async fn restore_rom(
         return Err(AppError::NotFound("不存在".into()));
     };
     if rom.user_id != me.id && me.role != "admin" {
-        return Err(AppError::Forbidden("forbidden".into()));
+        return Err(AppError::Forbidden("无权访问".into()));
     }
 
     if rom.status != STATUS_NORMAL {
@@ -1023,7 +1023,7 @@ async fn add_favorite(
     };
 
     if me.role != "admin" && rom_view.user_id != me.id && !is_public_rom_view(&rom_view) {
-        return Err(AppError::Forbidden("forbidden".into()));
+        return Err(AppError::Forbidden("无权访问".into()));
     }
 
     sqlx::query(
@@ -2002,7 +2002,7 @@ async fn get_rom_detail(
         .is_some_and(|u| u.role == "admin" || u.id == view.user_id);
     if !is_owner_or_admin && !is_public_rom_view(&view) {
         return if me.is_some() {
-            Err(AppError::Forbidden("forbidden".into()))
+            Err(AppError::Forbidden("无权访问".into()))
         } else {
             Err(AppError::Unauthorized("请先登录".into()))
         };
@@ -2032,7 +2032,7 @@ async fn update_rom(
         return Err(AppError::NotFound("不存在".into()));
     };
     if rom.user_id != me.id && me.role != "admin" {
-        return Err(AppError::Forbidden("forbidden".into()));
+        return Err(AppError::Forbidden("无权访问".into()));
     }
 
     let payload: Value = serde_json::from_slice(&body_bytes)
@@ -2093,6 +2093,7 @@ async fn update_rom(
         } else {
             None
         };
+        let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
         sqlx::query(
             "UPDATE roms
              SET title = COALESCE($1, title),
@@ -2105,9 +2106,35 @@ async fn update_rom(
         .bind(next_is_public)
         .bind(&next_search_text)
         .bind(id)
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+
+        let mut closed_codes: Vec<(String,)> = Vec::new();
+        if next_is_public == Some(false) {
+            // When a game turns private, close all public rooms and all non-owner rooms;
+            // the game owner's own private rooms stay open.
+            closed_codes = sqlx::query_as(
+                "UPDATE rooms
+                 SET status = 0, closed_at = NOW(), updated_at = NOW()
+                 WHERE rom_id = $1
+                   AND status = 1
+                   AND closed_at IS NULL
+                   AND (is_public = TRUE OR host_user_id <> $2)
+                 RETURNING code",
+            )
+            .bind(id)
+            .bind(rom.user_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        for (code,) in closed_codes {
+            state.notify_room_closed(&code);
+        }
     }
 
     let updated = serialize_rom_by_id(&state, id)
@@ -2601,7 +2628,7 @@ async fn delete_rom(
             return Err(AppError::NotFound("不存在".into()));
         };
         if rom.user_id != me.id && !is_admin {
-            return Err(AppError::Forbidden("forbidden".into()));
+            return Err(AppError::Forbidden("无权访问".into()));
         }
 
         // Admin deleting another user's game is a takedown: unpublish and prevent self-restore
@@ -2661,7 +2688,7 @@ async fn delete_rom(
         return Err(AppError::NotFound("不存在".into()));
     };
     if rom.user_id != me.id && !is_admin {
-        return Err(AppError::Forbidden("forbidden".into()));
+        return Err(AppError::Forbidden("无权访问".into()));
     }
 
     let builds: Vec<RomBuildRow> =
@@ -2818,10 +2845,10 @@ async fn serve_rom_thumbnail_version(
     raw_id: &str,
     raw_version: &str,
 ) -> AppResult<Response> {
-    let id = parse_positive_id(raw_id).ok_or_else(|| AppError::NotFound("not found".into()))?;
+    let id = parse_positive_id(raw_id).ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
     let version = raw_version.trim().to_ascii_lowercase();
     if !pa_core::is_valid_sha256_hex(&version) {
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("资源不存在".into()));
     }
 
     let resource: Option<ThumbnailResourceRow> = sqlx::query_as(
@@ -2855,11 +2882,11 @@ async fn serve_rom_thumbnail_version(
     .map_err(map_sqlx_error)?;
 
     let Some(res) = resource else {
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("资源不存在".into()));
     };
     let asset_sha = res.asset_sha256.trim();
     if res.asset_kind != "thumbnail" || asset_sha != version {
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("资源不存在".into()));
     }
 
     let compat_status = match res.build_static_status.as_deref() {
@@ -2902,9 +2929,9 @@ async fn serve_rom_thumbnail_version(
     if !publicly_readable {
         let user = auth::optional_principal(state, headers).await?;
         match user {
-            None => return Err(AppError::Unauthorized("unauthorized".into())),
+            None => return Err(AppError::Unauthorized("请先登录".into())),
             Some(ref u) if u.role != "admin" && u.id != res.owner_id => {
-                return Err(AppError::Forbidden("forbidden".into()));
+                return Err(AppError::Forbidden("无权访问".into()));
             }
             Some(_) => {}
         }
@@ -2934,7 +2961,7 @@ async fn serve_rom_thumbnail_version(
     )
     .await
     .map_err(|err| match err {
-        AppError::NotFound(_) | AppError::BadRequest(_) => AppError::NotFound("not found".into()),
+        AppError::NotFound(_) | AppError::BadRequest(_) => AppError::NotFound("资源不存在".into()),
         other => other,
     })
 }
@@ -2982,7 +3009,7 @@ async fn authorize_build(
 
     // Step 2: ROM must be live (status == 1) — deleted/taken-down games revoke even room-host reads
     if build.rom.status != STATUS_NORMAL {
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("资源不存在".into()));
     }
 
     let is_owner = user.as_ref().is_some_and(|u| u.id == build.rom.user_id);
@@ -2997,7 +3024,7 @@ async fn authorize_build(
 
     // Step 4: Must be the ROM's active build
     if build.rom.active_build_id != Some(build.view.id) {
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("资源不存在".into()));
     }
 
     // Step 5: ROM owner allowed
@@ -3008,7 +3035,7 @@ async fn authorize_build(
     // Step 6: Must be a publicly playable build
     if !is_public_hydrated_build(build) {
         return if user.is_some() {
-            Err(AppError::Forbidden("forbidden".into()))
+            Err(AppError::Forbidden("无权访问".into()))
         } else {
             Err(AppError::Unauthorized("请先登录".into()))
         };
@@ -3033,10 +3060,10 @@ async fn get_rom_build(
     Path(raw_build_id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let build_id =
-        parse_positive_id(&raw_build_id).ok_or_else(|| AppError::NotFound("not found".into()))?;
+        parse_positive_id(&raw_build_id).ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
     let mut build = exact_build(&state, build_id)
         .await?
-        .ok_or_else(|| AppError::NotFound("not found".into()))?;
+        .ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
 
     authorize_build(&state, &headers, &build).await?;
 
@@ -3072,17 +3099,17 @@ async fn get_rom_build_file(
     Query(query): Query<BuildFileQuery>,
 ) -> AppResult<Response> {
     let requested_build_id =
-        parse_positive_id(&raw_build_id).ok_or_else(|| AppError::NotFound("not found".into()))?;
+        parse_positive_id(&raw_build_id).ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
     let root_build_id = match query.for_build.as_deref().map(str::trim) {
         None | Some("") => requested_build_id,
         Some(raw_root) => {
-            parse_positive_id(raw_root).ok_or_else(|| AppError::NotFound("not found".into()))?
+            parse_positive_id(raw_root).ok_or_else(|| AppError::NotFound("资源不存在".into()))?
         }
     };
 
     let root = exact_build(&state, root_build_id)
         .await?
-        .ok_or_else(|| AppError::NotFound("not found".into()))?;
+        .ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
 
     authorize_build(&state, &headers, &root).await?;
 
@@ -3090,7 +3117,7 @@ async fn get_rom_build_file(
     if requested_build_id != root_build_id {
         let parent = exact_build(&state, requested_build_id)
             .await?
-            .ok_or_else(|| AppError::NotFound("not found".into()))?;
+            .ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
         authorize_build(&state, &headers, &parent).await?;
     }
 
@@ -3100,12 +3127,12 @@ async fn get_rom_build_file(
         .iter()
         .find(|candidate| candidate.build_id == requested_build_id)
         .filter(|a| a.file_name == name)
-        .ok_or_else(|| AppError::NotFound("not found".into()))?;
+        .ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
 
     let asset = root
         .archive_assets
         .get(&requested_build_id)
-        .ok_or_else(|| AppError::NotFound("not found".into()))?;
+        .ok_or_else(|| AppError::NotFound("资源不存在".into()))?;
 
     blob_http::serve_blob_asset(
         state.blob_store().as_ref(),
@@ -3125,7 +3152,7 @@ async fn get_rom_build_file(
     )
     .await
     .map_err(|err| match err {
-        AppError::NotFound(_) | AppError::BadRequest(_) => AppError::NotFound("not found".into()),
+        AppError::NotFound(_) | AppError::BadRequest(_) => AppError::NotFound("资源不存在".into()),
         other => other,
     })
 }

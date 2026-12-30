@@ -59,12 +59,15 @@ pub async fn serve_blob_asset(
     } else {
         None
     };
+    let cc_lower = opts.cache_control.to_ascii_lowercase();
+    let allow_public_cdn =
+        opts.allow_public_cdn && !cc_lower.contains("private") && !cc_lower.contains("no-store");
     if let Some(redirect_url) = blob_store
         .redirect_download_url(
             opts.key,
             opts.inline_filename,
             opts.attachment,
-            opts.allow_public_cdn,
+            allow_public_cdn,
             response_content_type,
         )
         .map_err(AppError::from)?

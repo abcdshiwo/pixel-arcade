@@ -14,9 +14,9 @@ pub mod ticket;
 pub use hub::{
     AddPeerError, AddPeerOptions, CHANNEL_CAPACITY, ChatEntry, CloseNotice,
     HOST_OFFLINE_CLOSE_TIMEOUT, HandleMessageOutcome, IpConnGuard, MAX_CONNECTIONS_PER_IP,
-    MAX_PEERS_PER_ROOM, MAX_WS_MESSAGE_BYTES, OutboundWs, P2_RESERVATION_TTL, PeerChannel,
-    PeerSummary, PeerUser, RemovePeerOutcome, RoomHub, RoomLiveSnapshot, WS_PING_INTERVAL,
-    WS_PONG_TIMEOUT, WS_SEND_TIMEOUT, close_code,
+    MAX_PEERS_PER_ROOM, MAX_WS_HARD_MESSAGE_BYTES, MAX_WS_MESSAGE_BYTES, OutboundWs,
+    P2_RESERVATION_TTL, PeerChannel, PeerSummary, PeerUser, RemovePeerOutcome, RoomHub,
+    RoomLiveSnapshot, WS_PING_INTERVAL, WS_PONG_TIMEOUT, WS_SEND_TIMEOUT, close_code,
 };
 pub use rate_limit::{KeyedLimiter, TokenBucket};
 pub use ticket::{

@@ -321,7 +321,14 @@ impl IntoResponse for AppError {
 impl From<pa_core::CoreError> for AppError {
     fn from(err: pa_core::CoreError) -> Self {
         match err {
-            pa_core::CoreError::Validation(msg) => Self::BadRequest(msg),
+            pa_core::CoreError::Validation(msg) => {
+                if msg.is_ascii() {
+                    tracing::warn!(error = %msg, "core validation error");
+                    Self::BadRequest("请求参数不合法".to_string())
+                } else {
+                    Self::BadRequest(msg)
+                }
+            }
             pa_core::CoreError::InvalidUtf8 => {
                 Self::BadRequest("请求内容不是有效的 UTF-8 编码".to_string())
             }
