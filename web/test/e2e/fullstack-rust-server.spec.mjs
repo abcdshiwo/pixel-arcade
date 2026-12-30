@@ -533,9 +533,30 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   }
   await waitForRgb(hostPage, sampleCanvasCenterRgb, isBlueDominant, 'host canvas returns to BLUE after guest release', 10000)
 
-  // 13. Host leaves via real Back button click -> guest sees clear host-left notice!
+  // 13. Host leaves via real Back button click -> new 3-option dialog
+  // 13a. Verify affected friend count, 10-min auto-close, default focus on 取消, and Escape cancels cleanly
   await hostPage.locator('[data-testid="back-button"], .player-bar button[aria-label="返回"]').first().click()
+  const leaveDialog = hostPage.locator('[data-testid="global-dialog"]')
+  await leaveDialog.waitFor({ timeout: 5000 })
+  const leaveDialogText = (await leaveDialog.textContent()) || ''
+  assert.match(leaveDialogText, /1 位朋友/, 'Leave dialog shows affected friend count')
+  assert.match(leaveDialogText, /10 分钟/, 'Leave dialog mentions 10-minute auto-close')
+  assert.match(leaveDialogText, /我的房间/, 'Leave dialog tells host where to resume')
+  assert.equal(
+    await hostPage.locator('[data-testid="global-dialog-cancel"]').evaluate((el) => document.activeElement === el),
+    true,
+    'Default focus must be on 取消',
+  )
+  await hostPage.keyboard.press('Escape')
+  await leaveDialog.waitFor({ state: 'hidden', timeout: 5000 })
+  assert.equal(new URL(hostPage.url()).searchParams.get('room'), roomCode, 'Escape keeps host in room')
+
+  // 13b. Host chooses "暂时离开" -> room kept, guest sees host-left notice
+  await hostPage.locator('[data-testid="back-button"], .player-bar button[aria-label="返回"]').first().click()
+  await leaveDialog.waitFor({ timeout: 5000 })
+  await hostPage.locator('[data-testid="global-dialog-confirm"]').click()
   await hostPage.waitForURL((url) => url.pathname === '/rooms', { timeout: 10000 })
+  await hostPage.waitForFunction((code) => document.body.textContent?.includes(code), roomCode, { timeout: 10000 })
   await guestPage.waitForFunction(() => (
     document.body.textContent?.includes('房主已离开')
   ), null, { timeout: 10000 })
@@ -565,4 +586,24 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   assert.equal(qmJson.room.code, qmCode)
   assert.equal(qmJson.room.hasVacantP2, true)
   assert.ok(qmJson.ticket && qmJson.reserveToken)
+
+  // 15. Guest joins the new room and host chooses "关闭房间" -> guest immediately sees room-closed notice
+  await guestPage.goto(`${baseUrl}/join/${qmCode}`, { waitUntil: 'domcontentloaded' })
+  await guestPage.waitForURL(
+    (url) => url.pathname === `/play/${romId}` && url.searchParams.get('room') === qmCode,
+    { timeout: 15000 },
+  )
+  await hostPage.waitForFunction(() => (
+    document.querySelector('.room-chip .chip-count')?.textContent?.trim() === '2'
+  ), null, { timeout: 15000 })
+  await hostPage.locator('[data-testid="back-button"], .player-bar button[aria-label="返回"]').first().click()
+  const closeDialog = hostPage.locator('[data-testid="global-dialog"]')
+  await closeDialog.waitFor({ timeout: 5000 })
+  assert.match((await closeDialog.textContent()) || '', /1 位朋友/, 'Close dialog shows affected friend count')
+  await hostPage.locator('[data-testid="global-dialog-secondary"]').click()
+  await hostPage.waitForURL((url) => url.pathname === '/rooms', { timeout: 10000 })
+  await guestPage.waitForFunction(() => (
+    document.body.textContent?.includes('这个房间已经结束啦')
+    || document.body.textContent?.includes('房间已关闭')
+  ), null, { timeout: 10000 })
 })

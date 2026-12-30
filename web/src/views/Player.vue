@@ -461,7 +461,7 @@ import { setNativeGamepadMask } from '../utils/physicalGamepads.js'
 import { useAuth } from '../composables/useAuth.js'
 import { useSettings } from '../composables/useSettings.js'
 import { useRecentPlays } from '../composables/useRecentPlays.js'
-import { useDialog } from '../composables/useDialog.js'
+import { useDialog, useToast } from '../composables/useDialog.js'
 import { usePlayerLoading, formatPlayerError } from '../composables/usePlayerLoading.js'
 import { safeGetItem, safeSetItem } from '../utils/safeStorage.js'
 import { usePlayerRoom, formatRoomApiError } from '../composables/usePlayerRoom.js'
@@ -486,6 +486,7 @@ const { user: authUser, isAuthed, loading: authLoading } = useAuth()
 const { settings } = useSettings()
 const { recordRecentPlay } = useRecentPlays()
 const dialog = useDialog()
+const toast = useToast()
 const loadingProgress = usePlayerLoading()
 const player1KeyMap = shallowRef({ ...(mapping.value?.players?.[1]?.keyboard || mapping.value?.keyboard || {}) })
 const player2KeyMap = shallowRef(buildPlayer2KeyMap(player1KeyMap.value))
@@ -607,6 +608,7 @@ const {
   isGuestMode,
   canGuestPlay,
   hasHostInRoom,
+  guestCount,
   primaryRoomPingMs,
   hasTurnRelay,
   remoteStreamActive,
@@ -623,6 +625,7 @@ const {
   promptRoomPassword,
   setupRoom,
   leaveRoom,
+  setHostClosingRoom,
   disposeRoom,
   resetForRomChange,
   handleJoinRoomMeta,
@@ -1430,19 +1433,98 @@ async function onHotApplyInput() {
 }
 
 // -- Navigation / misc --
-async function goBack() {
-  if (exiting) return
+function notifyError(msg) {
+  toast.error(msg)
+  const inFullscreen = typeof document !== 'undefined'
+    && Boolean(document.fullscreenElement || document.webkitFullscreenElement)
+  if (inFullscreen) showToast(msg)
+}
+
+function shouldPromptHostRoomExit() {
+  return Boolean(
+    isRoomMode.value
+    && isHostMode.value
+    && !roomClosed.value
+    && !fatalError.value
+    && !roomPasswordRequired.value
+  )
+}
+
+async function leaveAndExit({ navigate = true, sendLeave = true } = {}) {
+  if (exiting) return false
   exiting = true
   try {
     await flushProgressBeforeExit()
   } finally {
     if (isRoomMode.value) {
-      leaveRoom()
-      router.push('/rooms')
-    } else {
+      leaveRoom({ sendLeave })
+      if (navigate) router.push('/rooms')
+    } else if (navigate) {
       router.push('/')
     }
   }
+  return true
+}
+
+async function promptHostRoomExit({ navigate = true } = {}) {
+  if (exitConfirmOpen || exiting) return false
+  exitConfirmOpen = true
+  try {
+    const others = guestCount.value
+    const message = others > 0
+      ? `房间里还有 ${others} 位朋友，离开会影响他们的游玩。\n暂时离开：保留房间，超过 10 分钟会自动关闭，回来可从联机大厅「我的房间」继续。\n关闭房间：立即结束房间，所有朋友都会被请出。`
+      : '暂时离开：保留房间，超过 10 分钟会自动关闭，回来可从联机大厅「我的房间」继续。\n关闭房间：立即结束房间。'
+    const action = await dialog.confirm({
+      title: '离开房间',
+      message,
+      confirmText: '暂时离开',
+      confirmValue: 'leave',
+      secondaryText: '关闭房间',
+      secondaryValue: 'close',
+      secondaryDanger: true,
+      cancelText: '取消',
+      cancelValue: 'cancel',
+      defaultFocus: 'cancel',
+    })
+    if (instanceUnmounted) return false
+    if (action === 'leave') {
+      return await leaveAndExit({ navigate, sendLeave: true })
+    }
+    if (action === 'close') {
+      if (roomClosed.value) {
+        return await leaveAndExit({ navigate, sendLeave: false })
+      }
+      const code = roomCode.value
+      await flushProgressBeforeExit()
+      if (instanceUnmounted) return false
+      setHostClosingRoom(true)
+      try {
+        await api.roomClose(code)
+      } catch (err) {
+        setHostClosingRoom(false)
+        notifyError(formatRoomApiError(err, '关闭房间失败，请稍后重试'))
+        refocusEmulatorCanvas()
+        return false
+      }
+      exiting = true
+      leaveRoom({ sendLeave: false })
+      if (navigate) router.push('/rooms')
+      return true
+    }
+    refocusEmulatorCanvas()
+    return false
+  } finally {
+    exitConfirmOpen = false
+  }
+}
+
+async function goBack() {
+  if (exiting || exitConfirmOpen) return
+  if (shouldPromptHostRoomExit()) {
+    await promptHostRoomExit({ navigate: true })
+    return
+  }
+  await leaveAndExit({ navigate: true, sendLeave: true })
 }
 async function onFullscreen() {
   const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement
@@ -1473,6 +1555,10 @@ function isEmulatorCanvasFocused() {
 
 async function confirmExitGame() {
   if (exitConfirmOpen || exiting) return
+  if (shouldPromptHostRoomExit()) {
+    await promptHostRoomExit({ navigate: true })
+    return
+  }
   exitConfirmOpen = true
   try {
     const ok = await dialog.confirm({
@@ -1483,7 +1569,7 @@ async function confirmExitGame() {
       confirmText: isRoomMode.value ? '离开房间' : '退出游戏',
       cancelText: '继续游玩',
     })
-    if (ok) goBack()
+    if (ok) await leaveAndExit({ navigate: true, sendLeave: true })
     else refocusEmulatorCanvas()
   } finally {
     exitConfirmOpen = false
@@ -1491,6 +1577,7 @@ async function confirmExitGame() {
 }
 
 function onKeyDown(e) {
+  if (exitConfirmOpen) return
   if (isEditableEventTarget(e.target)) {
     if (e.key === 'Escape') e.target.blur?.()
     return
@@ -1730,9 +1817,20 @@ onMounted(() => {
   }
   if (typeof router?.beforeEach === 'function') {
     unregisterRouterGuard = router.beforeEach(async (to, from) => {
-      if (!exiting && from?.path?.startsWith('/play/') && to?.path !== from?.path) {
-        await flushProgressBeforeExit()
+      if (exiting) return true
+      const leavingPlay = Boolean(
+        from?.path?.startsWith('/play/')
+        && (
+          to?.path !== from?.path
+          || (Boolean(from?.query?.room) && to?.query?.room !== from?.query?.room)
+        )
+      )
+      if (!leavingPlay) return true
+      if (shouldPromptHostRoomExit()) {
+        return await promptHostRoomExit({ navigate: false })
       }
+      await flushProgressBeforeExit()
+      return true
     })
   }
   document.addEventListener('keydown', onKeyDown, true)

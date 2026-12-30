@@ -48,11 +48,28 @@
               <p v-if="promptError" class="pa-dialog-err" role="alert">{{ promptError }}</p>
             </div>
 
-            <footer class="pa-dialog-foot">
+            <footer
+              class="pa-dialog-foot"
+              :class="{ 'has-secondary': hasSecondaryButton }"
+            >
+              <button
+                v-if="hasSecondaryButton"
+                ref="secondaryBtnRef"
+                type="button"
+                class="btn pa-dialog-secondary"
+                :class="current.secondaryDanger ? 'btn-danger-solid' : ''"
+                :data-autofocus="defaultFocusTarget === 'secondary' ? '' : null"
+                data-testid="global-dialog-secondary"
+                @click="onSecondary"
+              >
+                {{ current.secondaryText }}
+              </button>
               <button
                 v-if="current.type !== 'alert'"
+                ref="cancelBtnRef"
                 type="button"
                 class="btn"
+                :data-autofocus="defaultFocusTarget === 'cancel' ? '' : null"
                 data-testid="global-dialog-cancel"
                 @click="onCancel"
               >
@@ -63,7 +80,7 @@
                 type="submit"
                 class="btn"
                 :class="current.danger ? 'btn-danger-solid' : 'btn-primary'"
-                :data-autofocus="current.type !== 'prompt' ? '' : null"
+                :data-autofocus="defaultFocusTarget === 'confirm' ? '' : null"
                 data-testid="global-dialog-confirm"
               >
                 {{ current.confirmText }}
@@ -84,9 +101,22 @@ import { useFocusTrap } from '../composables/useFocusTrap.js'
 const current = activeDialog
 const panelRef = ref(null)
 const inputRef = ref(null)
+const cancelBtnRef = ref(null)
+const secondaryBtnRef = ref(null)
 const confirmBtnRef = ref(null)
 const promptValue = ref('')
 const promptError = ref('')
+
+const hasSecondaryButton = computed(() => (
+  current.value?.type === 'confirm' && Boolean(current.value?.secondaryText)
+))
+const defaultFocusTarget = computed(() => {
+  if (!current.value) return 'confirm'
+  if (current.value.type === 'prompt') return 'input'
+  if (current.value.defaultFocus === 'cancel' && current.value.type !== 'alert') return 'cancel'
+  if (current.value.defaultFocus === 'secondary' && hasSecondaryButton.value) return 'secondary'
+  return 'confirm'
+})
 
 const titleId = computed(() => `pa-dialog-title-${current.value?.id ?? 0}`)
 const descId = computed(() => `pa-dialog-desc-${current.value?.id ?? 0}`)
@@ -103,9 +133,15 @@ watch(
 
 function onCancel() {
   if (!current.value) return
-  if (current.value.type === 'confirm') resolveActiveDialog(false)
+  if (current.value.cancelValue !== undefined) resolveActiveDialog(current.value.cancelValue)
+  else if (current.value.type === 'confirm') resolveActiveDialog(false)
   else if (current.value.type === 'prompt') resolveActiveDialog(null)
   else resolveActiveDialog(undefined)
+}
+
+function onSecondary() {
+  if (!current.value) return
+  resolveActiveDialog(current.value.secondaryValue)
 }
 
 function onBackdrop() {
@@ -126,14 +162,20 @@ function onConfirm() {
     resolveActiveDialog(promptValue.value)
     return
   }
-  if (current.value.type === 'confirm') resolveActiveDialog(true)
+  if (current.value.confirmValue !== undefined) resolveActiveDialog(current.value.confirmValue)
+  else if (current.value.type === 'confirm') resolveActiveDialog(true)
   else resolveActiveDialog(undefined)
 }
 
 useFocusTrap(panelRef, {
   enabled: computed(() => Boolean(current.value)),
   onEscape: onCancel,
-  initialFocus: () => (current.value?.type === 'prompt' ? inputRef.value : confirmBtnRef.value),
+  initialFocus: () => {
+    if (defaultFocusTarget.value === 'input') return inputRef.value
+    if (defaultFocusTarget.value === 'cancel') return cancelBtnRef.value
+    if (defaultFocusTarget.value === 'secondary') return secondaryBtnRef.value
+    return confirmBtnRef.value
+  },
 })
 </script>
 
@@ -244,6 +286,24 @@ useFocusTrap(panelRef, {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
+}
+
+.pa-dialog-foot.has-secondary .pa-dialog-secondary {
+  margin-right: auto;
+}
+
+@media (max-width: 480px) {
+  .pa-dialog-foot.has-secondary {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .pa-dialog-foot.has-secondary .btn {
+    width: 100%;
+    min-height: 44px;
+  }
+  .pa-dialog-foot.has-secondary .pa-dialog-secondary {
+    margin-right: 0;
+  }
 }
 
 .btn-danger-solid {
