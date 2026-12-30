@@ -83,7 +83,7 @@
             class="filter-input"
             aria-label="搜索我的游戏"
             data-testid="my-roms-search"
-            placeholder="搜索标题或文件名…"
+            placeholder="搜索游戏名、拼音或文件名…"
           />
           <button
             v-if="searchQuery"
@@ -270,7 +270,7 @@
             class="filter-input"
             aria-label="搜索回收站"
             data-testid="trash-search"
-            placeholder="搜索回收站里的游戏…"
+            placeholder="搜索回收站游戏名或拼音…"
           />
           <button
             v-if="trashSearchQuery"
@@ -405,7 +405,7 @@
             class="filter-input"
             aria-label="搜索我的存档"
             data-testid="saves-search"
-            placeholder="按游戏标题搜索存档…"
+            placeholder="搜索存档对应的游戏名或拼音…"
           />
           <button
             v-if="savesSearchQuery"

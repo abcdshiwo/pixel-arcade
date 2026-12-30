@@ -22,7 +22,9 @@ use pa_core::policy::{
     PublicationInputs, can_publish_manual_rom, effective_user_quota_bytes, is_manual_build_details,
     publication_mode,
 };
-use pa_core::titles::{LocalizedTitle, build_search_text, lookup_localized_title};
+use pa_core::titles::{
+    LocalizedTitle, SEARCH_TEXT_VERSION, build_search_corpus, lookup_localized_title,
+};
 use pa_storage::{
     AssetRow, ByteStream, StorageError, StoredCasBlob, ensure_asset_record, lock_asset_xact,
     recompute_user_used_bytes,
@@ -1925,7 +1927,7 @@ async fn finalize_rom_upload(
         rom.version_label.clone()
     };
 
-    let search_text = build_search_text(next_title, &set_name, Some(&core.core_name));
+    let corpus = build_search_corpus(next_title, &set_name, Some(&core.core_name));
 
     sqlx::query(
         "UPDATE roms
@@ -1938,8 +1940,11 @@ async fn finalize_rom_upload(
              active_build_id = $7,
              status = $8,
              search_text = $9,
+             search_base_text = $10,
+             search_initials = $11,
+             search_text_version = $12,
              updated_at = NOW()
-         WHERE id = $10",
+         WHERE id = $13",
     )
     .bind(next_title)
     .bind(&up.file_name)
@@ -1949,7 +1954,10 @@ async fn finalize_rom_upload(
     .bind(effective_is_public)
     .bind(build.id)
     .bind(STATUS_NORMAL)
-    .bind(&search_text)
+    .bind(&corpus.search_text)
+    .bind(&corpus.base_text)
+    .bind(&corpus.initials)
+    .bind(SEARCH_TEXT_VERSION)
     .bind(rom.id)
     .execute(&mut *tx)
     .await
@@ -2113,7 +2121,7 @@ async fn update_rom(
     }
 
     if next_title.is_some() || next_is_public.is_some() {
-        let next_search_text = if let Some(ref nt) = next_title {
+        let next_corpus = if let Some(ref nt) = next_title {
             let core_name: Option<String> = match rom.active_build_id {
                 Some(bid) => sqlx::query_scalar(
                     "SELECT ca.core_name
@@ -2128,7 +2136,7 @@ async fn update_rom(
                 .map_err(map_sqlx_error)?,
                 None => None,
             };
-            Some(build_search_text(
+            Some(build_search_corpus(
                 nt,
                 &rom.set_name_normalized,
                 core_name.as_deref(),
@@ -2136,18 +2144,28 @@ async fn update_rom(
         } else {
             None
         };
+        let next_search_text = next_corpus.as_ref().map(|c| c.search_text.as_str());
+        let next_base_text = next_corpus.as_ref().map(|c| c.base_text.as_str());
+        let next_initials = next_corpus.as_ref().map(|c| c.initials.as_str());
+        let next_version = next_corpus.as_ref().map(|_| SEARCH_TEXT_VERSION);
         let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
         sqlx::query(
             "UPDATE roms
              SET title = COALESCE($1, title),
                  is_public = COALESCE($2, is_public),
                  search_text = COALESCE($3, search_text),
+                 search_base_text = COALESCE($4, search_base_text),
+                 search_initials = COALESCE($5, search_initials),
+                 search_text_version = COALESCE($6, search_text_version),
                  updated_at = NOW()
-             WHERE id = $4",
+             WHERE id = $7",
         )
         .bind(&next_title)
         .bind(next_is_public)
-        .bind(&next_search_text)
+        .bind(next_search_text)
+        .bind(next_base_text)
+        .bind(next_initials)
+        .bind(next_version)
         .bind(id)
         .execute(&mut *tx)
         .await

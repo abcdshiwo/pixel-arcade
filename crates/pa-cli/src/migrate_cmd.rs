@@ -1100,16 +1100,24 @@ async fn execute_migration_inserts(
         let core_name = rom
             .active_build_id
             .and_then(|bid| core_name_by_build_id.get(&bid).copied());
-        let search_text = pa_core::titles::build_search_text(&rom.title, &set_name_norm, core_name);
+        let corpus = pa_core::titles::build_search_corpus(&rom.title, &set_name_norm, core_name);
 
         sqlx::query(
             "UPDATE roms
-             SET active_build_id = $1, active_thumbnail_ref_id = $2, search_text = $3
-             WHERE id = $4",
+             SET active_build_id = $1,
+                 active_thumbnail_ref_id = $2,
+                 search_text = $3,
+                 search_base_text = $4,
+                 search_initials = $5,
+                 search_text_version = $6
+             WHERE id = $7",
         )
         .bind(rom.active_build_id)
         .bind(rom.active_thumbnail_ref_id)
-        .bind(&search_text)
+        .bind(&corpus.search_text)
+        .bind(&corpus.base_text)
+        .bind(&corpus.initials)
+        .bind(pa_core::titles::SEARCH_TEXT_VERSION)
         .bind(rom.id)
         .execute(&mut **tx)
         .await

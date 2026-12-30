@@ -1575,6 +1575,7 @@ async fn admin_list_rooms_handler(
             qb.push(" AND rom.platform = ").push_bind(platform.clone());
         }
         if let Some(ref pat) = search_pattern {
+            let search_spec = crate::routes::roms_list::build_search_spec(query.q.as_deref());
             qb.push(" AND (r.code ILIKE ")
                 .push_bind(pat.clone())
                 .push(" ESCAPE '\\' OR r.name ILIKE ")
@@ -1583,7 +1584,13 @@ async fn admin_list_rooms_handler(
                 .push_bind(pat.clone())
                 .push(" ESCAPE '\\' OR rom.title ILIKE ")
                 .push_bind(pat.clone())
-                .push(" ESCAPE '\\')");
+                .push(" ESCAPE '\\'");
+            if !search_spec.is_empty() {
+                qb.push(" OR (TRUE");
+                crate::routes::roms_list::push_search_predicates_for_alias(qb, "rom", &search_spec);
+                qb.push(")");
+            }
+            qb.push(")");
         }
     };
 

@@ -8,11 +8,14 @@ use http::HeaderMap;
 use pa_core::fingerprint::compute_compatibility_status;
 use pa_core::platforms::sanitize_hardware_family;
 use pa_core::policy::{PublicationInputs, is_manual_build_details, publication_mode};
-use pa_core::titles::{LocalizedTitle, build_search_text, lookup_localized_title};
+use pa_core::titles::{
+    LocalizedTitle, SEARCH_TEXT_VERSION, build_search_corpus, lookup_localized_title,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::types::Json as SqlxJson;
 use sqlx::{PgPool, Postgres, QueryBuilder};
+use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 use crate::error::{AppError, AppResult};
@@ -22,7 +25,7 @@ use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
 const MAX_IDS_PARAM: usize = 50;
 const MAX_SEARCH_TOKENS: usize = 8;
-const BACKFILL_BATCH_SIZE: i64 = 500;
+pub const BACKFILL_BATCH_SIZE: i64 = 500;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -333,21 +336,57 @@ fn parse_ids_param(raw: Option<&str>) -> Option<Vec<i64>> {
     Some(out)
 }
 
-fn split_search_tokens(raw: Option<&str>) -> Vec<String> {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SearchSpec {
+    pub raw_lower: String,
+    pub tokens: Vec<String>,
+    pub joined_ascii: Option<String>,
+}
+
+impl SearchSpec {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    pub fn phrase_key(&self) -> &str {
+        self.joined_ascii.as_deref().unwrap_or(&self.raw_lower)
+    }
+}
+
+pub(crate) fn build_search_spec(raw: Option<&str>) -> SearchSpec {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
+        return SearchSpec::default();
     };
+    let raw_lower = text.to_lowercase();
     let mut tokens = Vec::new();
-    for tok in text.split_whitespace() {
-        let lower = tok.to_lowercase();
-        if !lower.is_empty() && !tokens.contains(&lower) {
-            tokens.push(lower);
+    for tok in raw_lower.split_whitespace() {
+        if !tok.is_empty() && !tokens.iter().any(|existing| existing == tok) {
+            tokens.push(tok.to_string());
             if tokens.len() >= MAX_SEARCH_TOKENS {
                 break;
             }
         }
     }
-    tokens
+    let all_ascii_alnum = tokens.len() >= 2
+        && tokens
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let joined_ascii = if all_ascii_alnum {
+        let joined: String = raw_lower.split_whitespace().collect::<Vec<_>>().join("");
+        (joined.len() >= 2).then_some(joined)
+    } else {
+        None
+    };
+
+    SearchSpec {
+        raw_lower,
+        tokens,
+        joined_ascii,
+    }
+}
+
+fn is_single_ascii_char(tok: &str) -> bool {
+    tok.len() == 1 && tok.is_ascii()
 }
 
 fn push_card_select(qb: &mut QueryBuilder<'_, Postgres>, viewer_user_id: Option<i64>) {
@@ -427,19 +466,107 @@ fn push_public_mode_predicate(qb: &mut QueryBuilder<'_, Postgres>, experimental_
     }
 }
 
-fn push_search_predicates(qb: &mut QueryBuilder<'_, Postgres>, tokens: &[String]) {
-    for tok in tokens {
-        let pattern = format!("%{}%", escape_ilike_pattern(tok));
-        qb.push(" AND r.search_text ILIKE ");
-        qb.push_bind(pattern);
-        qb.push(" ESCAPE '\\'");
+fn push_token_ilike(qb: &mut QueryBuilder<'_, Postgres>, alias: &str, tok: &str) {
+    let pattern = format!("%{}%", escape_ilike_pattern(tok));
+    if is_single_ascii_char(tok) {
+        qb.push("COALESCE(")
+            .push(alias)
+            .push(".search_base_text, ")
+            .push(alias)
+            .push(".search_text) ILIKE ");
+    } else {
+        qb.push(alias).push(".search_text ILIKE ");
     }
+    qb.push_bind(pattern);
+    qb.push(" ESCAPE '\\'");
+}
+
+pub(crate) fn push_search_predicates_for_alias(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    alias: &str,
+    spec: &SearchSpec,
+) {
+    if spec.is_empty() {
+        return;
+    }
+
+    if let Some(ref joined) = spec.joined_ascii {
+        qb.push(" AND ((");
+        for (idx, tok) in spec.tokens.iter().enumerate() {
+            if idx > 0 {
+                qb.push(" AND ");
+            }
+            push_token_ilike(qb, alias, tok);
+        }
+        qb.push(") OR ").push(alias).push(".search_text ILIKE ");
+        qb.push_bind(format!("%{}%", escape_ilike_pattern(joined)));
+        qb.push(" ESCAPE '\\')");
+        return;
+    }
+
+    for tok in &spec.tokens {
+        qb.push(" AND ");
+        push_token_ilike(qb, alias, tok);
+    }
+}
+
+fn push_search_predicates(qb: &mut QueryBuilder<'_, Postgres>, spec: &SearchSpec) {
+    push_search_predicates_for_alias(qb, "r", spec);
+}
+
+/// Pushes a relevance tier expression (lower = better) so direct title / English / Chinese
+/// hits always rank ahead of pinyin and initials hits.
+fn push_search_rank_order(qb: &mut QueryBuilder<'_, Postgres>, spec: &SearchSpec) {
+    if spec.is_empty() {
+        return;
+    }
+    let raw_pat = format!("%{}%", escape_ilike_pattern(&spec.raw_lower));
+    let phrase = spec.phrase_key();
+    let phrase_escaped = escape_ilike_pattern(phrase);
+    let exact_word_pat = format!("% {phrase_escaped} %");
+    let prefix_word_pat = format!("% {phrase_escaped}%");
+    let joined_sub_pat = format!("%{phrase_escaped}%");
+
+    qb.push("CASE WHEN lower(r.title) = ");
+    qb.push_bind(spec.raw_lower.clone());
+    qb.push(" OR lower(r.set_name_normalized) = ");
+    qb.push_bind(spec.raw_lower.clone());
+    qb.push(" THEN 0 WHEN r.title ILIKE ");
+    qb.push_bind(raw_pat.clone());
+    qb.push(" ESCAPE '\\' OR r.set_name_normalized ILIKE ");
+    qb.push_bind(raw_pat.clone());
+    qb.push(" ESCAPE '\\' THEN 1 WHEN COALESCE(r.search_base_text, r.search_text, '') ILIKE ");
+    qb.push_bind(raw_pat);
+    qb.push(" ESCAPE '\\' THEN 2 ");
+
+    if spec.tokens.len() >= 2 {
+        qb.push("WHEN ");
+        for (idx, tok) in spec.tokens.iter().enumerate() {
+            if idx > 0 {
+                qb.push(" AND ");
+            }
+            qb.push("COALESCE(r.search_base_text, r.search_text, '') ILIKE ");
+            qb.push_bind(format!("%{}%", escape_ilike_pattern(tok)));
+            qb.push(" ESCAPE '\\'");
+        }
+        qb.push(" THEN 3 ");
+    }
+
+    qb.push("WHEN (' ' || COALESCE(r.search_initials, '') || ' ') ILIKE ");
+    qb.push_bind(exact_word_pat.clone());
+    qb.push(" ESCAPE '\\' OR (' ' || COALESCE(r.search_text, '') || ' ') ILIKE ");
+    qb.push_bind(exact_word_pat);
+    qb.push(" ESCAPE '\\' THEN 4 WHEN (' ' || COALESCE(r.search_initials, '') || ' ') ILIKE ");
+    qb.push_bind(prefix_word_pat);
+    qb.push(" ESCAPE '\\' OR r.search_text ILIKE ");
+    qb.push_bind(joined_sub_pat);
+    qb.push(" ESCAPE '\\' THEN 5 ELSE 6 END ASC, ");
 }
 
 fn push_public_single_table_filters(
     qb: &mut QueryBuilder<'_, Postgres>,
     experimental_enabled: bool,
-    tokens: &[String],
+    spec: &SearchSpec,
     platform: Option<&str>,
     core: Option<&str>,
     root_only: bool,
@@ -460,7 +587,7 @@ fn push_public_single_table_filters(
         qb.push(" AND lower(r.public_core_name) = ");
         qb.push_bind(c.to_string());
     }
-    push_search_predicates(qb, tokens);
+    push_search_predicates(qb, spec);
 }
 
 /// Counts only child ROMs visible to `viewer` (admin sees all live children;
@@ -595,12 +722,12 @@ async fn hydrate_card_views(
 async fn compute_public_facets(
     pool: &PgPool,
     experimental_enabled: bool,
-    tokens: &[String],
+    spec: &SearchSpec,
 ) -> AppResult<ListingFacets> {
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT r.platform, r.public_core_name, COUNT(*)::BIGINT FROM roms r ",
     );
-    push_public_single_table_filters(&mut qb, experimental_enabled, tokens, None, None, true);
+    push_public_single_table_filters(&mut qb, experimental_enabled, spec, None, None, true);
     qb.push(" GROUP BY r.platform, r.public_core_name");
 
     let rows: Vec<(String, Option<String>, i64)> = qb
@@ -634,52 +761,100 @@ async fn compute_public_facets(
 }
 
 // ============================================================================
-// Startup Backfill for roms.search_text
+// Versioned Backfill for roms.search_text (with pinyin + initials)
 // ============================================================================
 
-/// Computes and persists `roms.search_text` for any rows where it is currently `NULL`.
-/// Processes rows in bounded batches so startup memory remains constant even on large libraries.
+/// Recomputes one bounded batch of rows whose `search_text` is `NULL` or older than
+/// `SEARCH_TEXT_VERSION`. Returns the number of rows updated.
+pub async fn backfill_search_text_batch(pool: &PgPool, batch_size: i64) -> AppResult<u64> {
+    let limit = batch_size.clamp(1, 2000);
+    let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT r.id, r.title, r.set_name_normalized, ca.core_name
+         FROM roms r
+         LEFT JOIN rom_builds rb ON rb.id = r.active_build_id AND rb.rom_id = r.id
+         LEFT JOIN core_artifacts ca ON ca.id = rb.core_artifact_id
+         WHERE r.search_text IS NULL OR r.search_text_version < $1
+         ORDER BY r.id ASC
+         LIMIT $2",
+    )
+    .bind(SEARCH_TEXT_VERSION)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut texts = Vec::with_capacity(rows.len());
+    let mut base_texts = Vec::with_capacity(rows.len());
+    let mut initials_list = Vec::with_capacity(rows.len());
+    for (id, title, set_name, core_name) in rows {
+        let corpus = build_search_corpus(&title, &set_name, core_name.as_deref());
+        ids.push(id);
+        texts.push(corpus.search_text);
+        base_texts.push(corpus.base_text);
+        initials_list.push(corpus.initials);
+    }
+
+    let res = sqlx::query(
+        "UPDATE roms r
+         SET search_text = v.search_text,
+             search_base_text = v.search_base_text,
+             search_initials = v.search_initials,
+             search_text_version = $5
+         FROM UNNEST($1::BIGINT[], $2::TEXT[], $3::TEXT[], $4::TEXT[])
+              AS v(id, search_text, search_base_text, search_initials)
+         WHERE r.id = v.id
+           AND (r.search_text IS NULL OR r.search_text_version < $5)",
+    )
+    .bind(&ids)
+    .bind(&texts)
+    .bind(&base_texts)
+    .bind(&initials_list)
+    .bind(SEARCH_TEXT_VERSION)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    Ok(res.rows_affected())
+}
+
+/// Computes and persists `roms.search_text` for all stale rows until none remain.
 pub async fn backfill_search_text(pool: &PgPool) -> AppResult<u64> {
     let mut total_updated: u64 = 0;
     loop {
-        let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT r.id, r.title, r.set_name_normalized, ca.core_name
-             FROM roms r
-             LEFT JOIN rom_builds rb ON rb.id = r.active_build_id AND rb.rom_id = r.id
-             LEFT JOIN core_artifacts ca ON ca.id = rb.core_artifact_id
-             WHERE r.search_text IS NULL
-             ORDER BY r.id ASC
-             LIMIT $1",
-        )
-        .bind(BACKFILL_BATCH_SIZE)
-        .fetch_all(pool)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        if rows.is_empty() {
+        let updated = backfill_search_text_batch(pool, BACKFILL_BATCH_SIZE).await?;
+        if updated == 0 {
             break;
         }
+        total_updated = total_updated.saturating_add(updated);
+    }
+    Ok(total_updated)
+}
 
-        let mut ids = Vec::with_capacity(rows.len());
-        let mut texts = Vec::with_capacity(rows.len());
-        for (id, title, set_name, core_name) in rows {
-            ids.push(id);
-            texts.push(build_search_text(&title, &set_name, core_name.as_deref()));
+/// Background-friendly versioned backfill that yields between batches and stops promptly
+/// when `cancel` is triggered.
+pub async fn backfill_search_text_cancellable(
+    pool: &PgPool,
+    cancel: CancellationToken,
+) -> AppResult<u64> {
+    let mut total_updated: u64 = 0;
+    loop {
+        if cancel.is_cancelled() {
+            break;
         }
-
-        let res = sqlx::query(
-            "UPDATE roms r
-             SET search_text = v.search_text
-             FROM UNNEST($1::BIGINT[], $2::TEXT[]) AS v(id, search_text)
-             WHERE r.id = v.id AND r.search_text IS NULL",
-        )
-        .bind(&ids)
-        .bind(&texts)
-        .execute(pool)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        total_updated = total_updated.saturating_add(res.rows_affected());
+        let updated = backfill_search_text_batch(pool, BACKFILL_BATCH_SIZE).await?;
+        if updated == 0 {
+            break;
+        }
+        total_updated = total_updated.saturating_add(updated);
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
     }
     Ok(total_updated)
 }
@@ -698,7 +873,7 @@ async fn list_public_roms(
     let pool = state.pool();
 
     let (page, limit, offset) = parse_pagination(query.page, query.limit);
-    let tokens = split_search_tokens(query.q.as_deref());
+    let search = build_search_spec(query.q.as_deref());
     let platform = normalize_filter(query.platform.as_deref(), true);
     let core = normalize_filter(query.core.as_deref(), true);
     let sort = parse_sort(query.sort.as_deref());
@@ -716,7 +891,7 @@ async fn list_public_roms(
                 "hasMore": false,
             });
             if want_facets {
-                let facets = compute_public_facets(pool, experimental_enabled, &tokens).await?;
+                let facets = compute_public_facets(pool, experimental_enabled, &search).await?;
                 body["facets"] = serde_json::to_value(facets).unwrap_or(json!({}));
             }
             return Ok(Json(body));
@@ -759,7 +934,7 @@ async fn list_public_roms(
             "hasMore": false,
         });
         if want_facets {
-            let facets = compute_public_facets(pool, experimental_enabled, &tokens).await?;
+            let facets = compute_public_facets(pool, experimental_enabled, &search).await?;
             body["facets"] = serde_json::to_value(facets).unwrap_or(json!({}));
         }
         return Ok(Json(body));
@@ -771,14 +946,16 @@ async fn list_public_roms(
     push_public_single_table_filters(
         &mut ids_qb,
         experimental_enabled,
-        &tokens,
+        &search,
         platform.as_deref(),
         core.as_deref(),
         true,
     );
+    ids_qb.push(" ORDER BY ");
+    push_search_rank_order(&mut ids_qb, &search);
     match sort {
-        PublicSort::New => ids_qb.push(" ORDER BY r.created_at DESC, r.id DESC"),
-        PublicSort::Name => ids_qb.push(" ORDER BY lower(r.title) ASC, r.id ASC"),
+        PublicSort::New => ids_qb.push("r.created_at DESC, r.id DESC"),
+        PublicSort::Name => ids_qb.push("lower(r.title) ASC, r.id ASC"),
     };
     ids_qb.push(" LIMIT ");
     ids_qb.push_bind(limit);
@@ -789,7 +966,7 @@ async fn list_public_roms(
     push_public_single_table_filters(
         &mut count_qb,
         experimental_enabled,
-        &tokens,
+        &search,
         platform.as_deref(),
         core.as_deref(),
         true,
@@ -832,7 +1009,7 @@ async fn list_public_roms(
         "hasMore": has_more,
     });
     if want_facets {
-        let facets = compute_public_facets(pool, experimental_enabled, &tokens).await?;
+        let facets = compute_public_facets(pool, experimental_enabled, &search).await?;
         body["facets"] = serde_json::to_value(facets).unwrap_or(json!({}));
     }
 
@@ -852,7 +1029,7 @@ async fn list_my_roms(
     let experimental_enabled = state.config().experimental_unverified_enabled;
     let pool = state.pool();
     let (page, limit, offset) = parse_pagination(query.page, query.limit);
-    let tokens = split_search_tokens(query.q.as_deref());
+    let search = build_search_spec(query.q.as_deref());
     let platform = normalize_filter(query.platform.as_deref(), true);
 
     let user_quota_row: Option<(i64, Option<i64>, String)> =
@@ -876,8 +1053,10 @@ async fn list_my_roms(
         ids_qb.push(" AND r.platform = ");
         ids_qb.push_bind(plat);
     }
-    push_search_predicates(&mut ids_qb, &tokens);
-    ids_qb.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
+    push_search_predicates(&mut ids_qb, &search);
+    ids_qb.push(" ORDER BY ");
+    push_search_rank_order(&mut ids_qb, &search);
+    ids_qb.push("r.created_at DESC, r.id DESC LIMIT ");
     ids_qb.push_bind(limit);
     ids_qb.push(" OFFSET ");
     ids_qb.push_bind(offset);
@@ -891,7 +1070,7 @@ async fn list_my_roms(
         count_qb.push(" AND r.platform = ");
         count_qb.push_bind(plat);
     }
-    push_search_predicates(&mut count_qb, &tokens);
+    push_search_predicates(&mut count_qb, &search);
 
     let (page_ids, total, trash_count): (Vec<i64>, i64, i64) = tokio::try_join!(
         async {
@@ -956,7 +1135,7 @@ async fn list_trashed_roms(
     let experimental_enabled = state.config().experimental_unverified_enabled;
     let pool = state.pool();
     let (page, limit, offset) = parse_pagination(query.page, query.limit);
-    let tokens = split_search_tokens(query.q.as_deref());
+    let search = build_search_spec(query.q.as_deref());
     let platform = normalize_filter(query.platform.as_deref(), true);
 
     let mut ids_qb = QueryBuilder::<Postgres>::new("SELECT r.id FROM roms r WHERE r.status = ");
@@ -967,8 +1146,10 @@ async fn list_trashed_roms(
         ids_qb.push(" AND r.platform = ");
         ids_qb.push_bind(plat);
     }
-    push_search_predicates(&mut ids_qb, &tokens);
-    ids_qb.push(" ORDER BY r.updated_at DESC, r.id DESC LIMIT ");
+    push_search_predicates(&mut ids_qb, &search);
+    ids_qb.push(" ORDER BY ");
+    push_search_rank_order(&mut ids_qb, &search);
+    ids_qb.push("r.updated_at DESC, r.id DESC LIMIT ");
     ids_qb.push_bind(limit);
     ids_qb.push(" OFFSET ");
     ids_qb.push_bind(offset);
@@ -982,7 +1163,7 @@ async fn list_trashed_roms(
         count_qb.push(" AND r.platform = ");
         count_qb.push_bind(plat);
     }
-    push_search_predicates(&mut count_qb, &tokens);
+    push_search_predicates(&mut count_qb, &search);
 
     let (page_ids, total): (Vec<i64>, i64) = tokio::try_join!(
         async {
@@ -1049,7 +1230,7 @@ async fn list_favorite_roms(
     let experimental_enabled = state.config().experimental_unverified_enabled;
     let pool = state.pool();
     let (page, limit, offset) = parse_pagination(query.page, query.limit);
-    let tokens = split_search_tokens(query.q.as_deref());
+    let search = build_search_spec(query.q.as_deref());
     let platform = normalize_filter(query.platform.as_deref(), true);
 
     let mut ids_qb = QueryBuilder::<Postgres>::new(
@@ -1066,8 +1247,10 @@ async fn list_favorite_roms(
         ids_qb.push(" AND r.platform = ");
         ids_qb.push_bind(plat);
     }
-    push_search_predicates(&mut ids_qb, &tokens);
-    ids_qb.push(" ORDER BY f.created_at DESC, r.id DESC LIMIT ");
+    push_search_predicates(&mut ids_qb, &search);
+    ids_qb.push(" ORDER BY ");
+    push_search_rank_order(&mut ids_qb, &search);
+    ids_qb.push("f.created_at DESC, r.id DESC LIMIT ");
     ids_qb.push_bind(limit);
     ids_qb.push(" OFFSET ");
     ids_qb.push_bind(offset);
@@ -1086,7 +1269,7 @@ async fn list_favorite_roms(
         count_qb.push(" AND r.platform = ");
         count_qb.push_bind(plat);
     }
-    push_search_predicates(&mut count_qb, &tokens);
+    push_search_predicates(&mut count_qb, &search);
 
     let (page_ids, total): (Vec<i64>, i64) = tokio::try_join!(
         async {
@@ -1271,7 +1454,7 @@ async fn list_admin_roms(
     let experimental_enabled = state.config().experimental_unverified_enabled;
     let pool = state.pool();
     let (page, limit, offset) = parse_pagination(query.page, query.limit);
-    let tokens = split_search_tokens(query.q.as_deref());
+    let search = build_search_spec(query.q.as_deref());
     let platform = normalize_filter(query.platform.as_deref(), true);
 
     let mut ids_qb = QueryBuilder::<Postgres>::new("SELECT r.id FROM roms r WHERE ");
@@ -1280,11 +1463,13 @@ async fn list_admin_roms(
         ids_qb.push(" AND r.platform = ");
         ids_qb.push_bind(plat);
     }
-    push_search_predicates(&mut ids_qb, &tokens);
+    push_search_predicates(&mut ids_qb, &search);
+    ids_qb.push(" ORDER BY ");
+    push_search_rank_order(&mut ids_qb, &search);
     match status_filter {
-        AdminRomStatus::Active => ids_qb.push(" ORDER BY r.created_at DESC, r.id DESC"),
-        AdminRomStatus::Trash => ids_qb.push(" ORDER BY r.updated_at DESC, r.id DESC"),
-        AdminRomStatus::Removed => ids_qb.push(" ORDER BY r.removed_by_admin_at DESC, r.id DESC"),
+        AdminRomStatus::Active => ids_qb.push("r.created_at DESC, r.id DESC"),
+        AdminRomStatus::Trash => ids_qb.push("r.updated_at DESC, r.id DESC"),
+        AdminRomStatus::Removed => ids_qb.push("r.removed_by_admin_at DESC, r.id DESC"),
     };
     ids_qb.push(" LIMIT ");
     ids_qb.push_bind(limit);
@@ -1297,7 +1482,7 @@ async fn list_admin_roms(
         count_qb.push(" AND r.platform = ");
         count_qb.push_bind(plat);
     }
-    push_search_predicates(&mut count_qb, &tokens);
+    push_search_predicates(&mut count_qb, &search);
 
     let (page_ids, total): (Vec<i64>, i64) = tokio::try_join!(
         async {
