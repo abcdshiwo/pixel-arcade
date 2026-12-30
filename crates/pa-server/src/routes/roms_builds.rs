@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -14,15 +14,17 @@ use pa_core::fingerprint::{
     BuildIdentity, compute_build_fingerprint, compute_compatibility_status,
 };
 use pa_core::platforms::{
-    canonical_set_name, detect_thumbnail_mime, is_allowed_platform, platform_archive_extension,
+    append_set_name_suffix, canonical_set_name, detect_thumbnail_mime,
+    is_allowed_extension_for_platform, is_allowed_platform, platform_archive_extension,
     platform_default_core, sanitize_hardware_family, sanitize_runtime_archive_file_name,
 };
 use pa_core::policy::{
-    PublicationInputs, can_publish_manual_rom, check_quota_allowance, effective_user_quota_bytes,
-    is_manual_build_details, publication_mode,
+    PublicationInputs, can_publish_manual_rom, effective_user_quota_bytes, is_manual_build_details,
+    publication_mode,
 };
 use pa_storage::{
-    AssetRow, ByteStream, StorageError, StoredCasBlob, count_asset_references, ensure_asset_record,
+    AssetRow, ByteStream, StorageError, StoredCasBlob, ensure_asset_record, lock_asset_xact,
+    recompute_user_used_bytes,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -38,6 +40,14 @@ use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 const STATUS_DELETED: i16 = 0;
 const STATUS_NORMAL: i16 = 1;
 const MAX_THUMBNAIL_BYTES: usize = 5 * 1024 * 1024; // 5 MiB = 5,242,880 B
+const MAX_THUMBNAIL_INPUT_DIM: u32 = 4096;
+const MAX_THUMBNAIL_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_THUMBNAIL_OUTPUT_WIDTH: u32 = 640;
+const MAX_THUMBNAIL_OUTPUT_HEIGHT: u32 = 640;
+const MAX_ZIP_ENTRIES: usize = 2000;
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ZIP_BOMB_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_BOMB_RATIO: u64 = 100;
 const MAX_TEXT_FIELD_BYTES: usize = 16 * 1024;
 
 /// Exact ECMAScript `encodeURIComponent` escape set (leaves `A-Za-z0-9 - _ . ! ~ * ' ( )` unescaped).
@@ -115,6 +125,7 @@ struct RomRow {
     active_build_id: Option<i64>,
     active_thumbnail_ref_id: Option<i64>,
     status: i16,
+    removed_by_admin_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -191,7 +202,6 @@ struct ThumbnailResourceRow {
     rom_status: i16,
     is_public: bool,
     build_id: Option<i64>,
-    thumbnail_import_batch_id: Option<String>,
     asset_kind: String,
     asset_file_path: String,
     asset_mime_type: Option<String>,
@@ -199,14 +209,6 @@ struct ThumbnailResourceRow {
     build_static_status: Option<String>,
     build_static_failure_details_json: Option<SqlxJson<Value>>,
     accepted_result: Option<String>,
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct ImportOperationRow {
-    entity_type: String,
-    entity_key: String,
-    before_json: Option<SqlxJson<Value>>,
-    after_json: Option<SqlxJson<Value>>,
 }
 
 // ============================================================================
@@ -355,6 +357,8 @@ pub struct RomView {
     pub created_at: DateTime<Utc>,
     #[serde(rename = "updatedAt")]
     pub updated_at: DateTime<Utc>,
+    #[serde(rename = "removedByAdminAt", skip_serializing_if = "Option::is_none")]
+    pub removed_by_admin_at: Option<DateTime<Utc>>,
 }
 
 fn is_public_rom_view(rom: &RomView) -> bool {
@@ -624,13 +628,12 @@ async fn hydrate_builds(
         });
 
         let mut chain: Vec<(&RomBuildRow, &'static str)> = Vec::with_capacity(2);
-        if root.archive_layout == "split" {
-            if let Some(parent) = root
+        if root.archive_layout == "split"
+            && let Some(parent) = root
                 .runtime_parent_build_id
                 .and_then(|pid| build_by_id.get(&pid))
-            {
-                chain.push((parent, "parent"));
-            }
+        {
+            chain.push((parent, "parent"));
         }
         chain.push((&root, "primary"));
 
@@ -831,6 +834,7 @@ async fn serialize_rom_rows(
             file_size: primary_archive.map(|a| a.file_size),
             created_at: rom.created_at,
             updated_at: rom.updated_at,
+            removed_by_admin_at: rom.removed_by_admin_at,
         });
     }
 
@@ -1112,13 +1116,15 @@ async fn restore_rom(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(raw_id): Path<String>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Response> {
     let me = auth::require_user(&state, &headers).await?;
     let id = parse_positive_id(&raw_id).ok_or_else(|| AppError::NotFound("不存在".into()))?;
 
-    let rom: Option<RomRow> = sqlx::query_as("SELECT * FROM roms WHERE id = $1 LIMIT 1")
+    let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
+
+    let rom: Option<RomRow> = sqlx::query_as("SELECT * FROM roms WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .fetch_optional(state.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -1130,15 +1136,64 @@ async fn restore_rom(
     }
 
     if rom.status != STATUS_NORMAL {
-        sqlx::query("UPDATE roms SET status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(STATUS_NORMAL)
-            .bind(id)
-            .execute(state.pool())
-            .await
-            .map_err(map_sqlx_error)?;
+        if rom.removed_by_admin_at.is_some() && me.role != "admin" {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "该游戏已被管理员下架，无法自行恢复",
+                    "code": "removed_by_admin",
+                })),
+            )
+                .into_response());
+        }
+
+        let existing_active: Option<(i64, String, String, bool)> = sqlx::query_as(
+            "SELECT id, title, file_name, is_public
+             FROM roms
+             WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3
+               AND status = $4 AND id <> $5
+             LIMIT 1",
+        )
+        .bind(rom.user_id)
+        .bind(&rom.platform)
+        .bind(&rom.set_name_normalized)
+        .bind(STATUS_NORMAL)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        if let Some((eid, etitle, efile_name, eis_public)) = existing_active {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "已存在同名在架游戏，无法恢复",
+                    "code": "rom_exists",
+                    "existing": {
+                        "id": eid,
+                        "title": etitle,
+                        "fileName": efile_name,
+                        "isPublic": eis_public,
+                    }
+                })),
+            )
+                .into_response());
+        }
+
+        sqlx::query(
+            "UPDATE roms
+             SET status = $1, removed_by_admin_at = NULL, updated_at = NOW()
+             WHERE id = $2",
+        )
+        .bind(STATUS_NORMAL)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
     }
 
-    Ok(Json(json!({ "ok": true })))
+    tx.commit().await.map_err(map_sqlx_error)?;
+    Ok((StatusCode::OK, Json(json!({ "ok": true }))).into_response())
 }
 
 // ============================================================================
@@ -1336,10 +1391,37 @@ async fn remove_favorite(
 // Route 9: POST /api/roms/upload (True 64 KiB Streaming Multipart + Quota)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictPolicy {
+    Ask,
+    Overwrite,
+    Rename,
+}
+
+impl ConflictPolicy {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "ask" => Some(Self::Ask),
+            "overwrite" => Some(Self::Overwrite),
+            "rename" => Some(Self::Rename),
+            _ => None,
+        }
+    }
+}
+
+enum UploadOutcome {
+    Created(Box<RomView>),
+    ConflictExists {
+        id: i64,
+        title: String,
+        file_name: String,
+        is_public: bool,
+    },
+}
+
 struct UploadedCasFile {
     stored: StoredCasBlob,
     file_name: String,
-    mime_type: String,
 }
 
 fn format_max_upload_limit_msg(max_upload_bytes: u64) -> String {
@@ -1349,16 +1431,95 @@ fn format_max_upload_limit_msg(max_upload_bytes: u64) -> String {
     format!("文件超过 {mb}MB")
 }
 
-async fn cleanup_unreferenced_cas_blob(state: &AppState, stored: &StoredCasBlob) {
-    let referenced_in_db: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
-            .bind(&stored.sha256)
-            .fetch_one(state.pool())
-            .await
-            .unwrap_or(true);
-    if !referenced_in_db {
-        let _ = state.blob_store().delete_key(&stored.key).await;
+fn has_zip_extension(file_name: &str) -> bool {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    base.rfind('.')
+        .is_some_and(|idx| idx > 0 && base[idx..].eq_ignore_ascii_case(".zip"))
+}
+
+fn validate_zip_archive_path(path: std::path::PathBuf) -> AppResult<()> {
+    let file = std::fs::File::open(&path)
+        .map_err(|_| AppError::BadRequest("压缩包无法读取或已损坏".into()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|_| AppError::BadRequest("无效或已损坏的 ZIP 压缩包".into()))?;
+    let count = archive.len();
+    if count == 0 {
+        return Err(AppError::BadRequest("ZIP 压缩包内没有文件".into()));
     }
+    if count > MAX_ZIP_ENTRIES {
+        return Err(AppError::BadRequest("ZIP 压缩包内文件数量过多".into()));
+    }
+
+    let mut total_uncompressed: u64 = 0;
+    let mut total_compressed: u64 = 0;
+    for i in 0..count {
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|_| AppError::BadRequest("ZIP 压缩包结构损坏".into()))?;
+        let name = entry.name();
+        if name.starts_with('/')
+            || name.starts_with('\\')
+            || name.contains(':')
+            || name.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(AppError::BadRequest("ZIP 压缩包包含不安全路径".into()));
+        }
+        let uncomp = entry.size();
+        let comp = entry.compressed_size();
+        total_uncompressed = total_uncompressed
+            .checked_add(uncomp)
+            .ok_or_else(|| AppError::BadRequest("ZIP 压缩包解压体积超限".into()))?;
+        total_compressed = total_compressed.saturating_add(comp);
+        if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES {
+            return Err(AppError::BadRequest("ZIP 压缩包解压后超过 2GB 上限".into()));
+        }
+    }
+
+    if total_uncompressed > MAX_ZIP_BOMB_THRESHOLD_BYTES
+        && total_compressed > 0
+        && total_uncompressed / total_compressed > MAX_ZIP_BOMB_RATIO
+    {
+        return Err(AppError::BadRequest(
+            "ZIP 压缩包解压比例异常，已拒绝上传".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn validate_uploaded_zip(state: &AppState, stored: &StoredCasBlob) -> AppResult<()> {
+    if stored.size < 4 {
+        return Err(AppError::BadRequest("无效或已损坏的 ZIP 压缩包".into()));
+    }
+    if let Some(local_path) = state.blob_store().local_path(&stored.key) {
+        return tokio::task::spawn_blocking(move || validate_zip_archive_path(local_path))
+            .await
+            .map_err(|e| AppError::Internal(format!("zip validation task join error: {e}")))?;
+    }
+
+    // Object-store fallback (S3): verify ZIP local file header magic bytes via Range read
+    let slice = state
+        .blob_store()
+        .open_range(&stored.key, Some("bytes=0-3"))
+        .await
+        .map_err(AppError::from)?;
+    use futures_util::StreamExt as _;
+    let mut header_bytes = Vec::with_capacity(4);
+    let mut s = slice.stream;
+    while let Some(chunk) = s.next().await {
+        let b = chunk.map_err(|e| AppError::Internal(format!("failed to read zip header: {e}")))?;
+        header_bytes.extend_from_slice(&b);
+        if header_bytes.len() >= 4 {
+            break;
+        }
+    }
+    let valid_magic = header_bytes.starts_with(b"PK\x03\x04")
+        || header_bytes.starts_with(b"PK\x05\x06")
+        || header_bytes.starts_with(b"PK\x07\x08");
+    if !valid_magic {
+        return Err(AppError::BadRequest("无效或已损坏的 ZIP 压缩包".into()));
+    }
+    Ok(())
 }
 
 async fn read_bounded_text_field(
@@ -1394,25 +1555,20 @@ async fn stream_multipart_file_to_cas(
         return Err(AppError::BadRequest("未收到文件".into()));
     };
 
-    let mime_type = field
-        .content_type()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    if sanitize_runtime_archive_file_name(&raw_file_name).is_none() {
+        return Err(AppError::BadRequest("文件名过长或包含非法字符".into()));
+    }
+
+    // Never trust client-supplied Content-Type for ROM archives
+    let mime_type = "application/octet-stream";
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     let byte_stream: ByteStream =
         Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
     let blob_store = Arc::clone(state.blob_store());
-    let mime_for_put = mime_type.clone();
 
     let mut multipart_err: Option<axum::extract::multipart::MultipartError> = None;
-    let put_fut = blob_store.put_cas_stream(
-        byte_stream,
-        max_allowed_stream_bytes,
-        Some(mime_for_put.as_str()),
-    );
+    let put_fut = blob_store.put_cas_stream(byte_stream, max_allowed_stream_bytes, Some(mime_type));
     tokio::pin!(put_fut);
 
     let stored_res = {
@@ -1454,7 +1610,6 @@ async fn stream_multipart_file_to_cas(
         Ok(stored) => Ok(UploadedCasFile {
             stored,
             file_name: raw_file_name,
-            mime_type,
         }),
         Err(StorageError::PayloadTooLarge { .. }) => {
             if quota_capped {
@@ -1502,7 +1657,7 @@ async fn default_enabled_core_for(
     Ok(core)
 }
 
-async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Json<RomView>> {
+async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Response> {
     let me = auth::require_user(&state, req.headers()).await?;
     if let Err(retry_after_secs) = state.inner.upload_limiter.check(&format!("user:{}", me.id)) {
         return Err(AppError::RateLimited { retry_after_secs });
@@ -1530,6 +1685,7 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
     let mut parent_rom_id_raw: Option<String> = None;
     let mut version_label_raw: Option<String> = None;
     let mut is_public_raw: Option<String> = None;
+    let mut on_conflict = ConflictPolicy::Ask;
     let mut uploaded_file: Option<UploadedCasFile> = None;
 
     loop {
@@ -1537,9 +1693,6 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(m_err) => {
-                if let Some(ref up) = uploaded_file {
-                    cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                }
                 if m_err.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     if let Some(limit) = effective_quota {
                         let remaining = limit - fresh_used;
@@ -1564,7 +1717,7 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
         match field_name.as_str() {
             "file" => {
                 if uploaded_file.is_some() {
-                    continue;
+                    return Err(AppError::BadRequest("每次只能上传一个文件".into()));
                 }
                 let (max_allowed_stream_bytes, quota_capped) = if let Some(limit) = effective_quota
                 {
@@ -1592,55 +1745,35 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
                 .await?;
                 uploaded_file = Some(up);
             }
-            "platform" => match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
-                Ok(v) => platform_raw = Some(v),
-                Err(e) => {
-                    if let Some(ref up) = uploaded_file {
-                        cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                    }
-                    return Err(e);
+            "onConflict" => {
+                if uploaded_file.is_some() {
+                    return Err(AppError::BadRequest(
+                        "onConflict 字段必须排在 file 字段之前".into(),
+                    ));
                 }
-            },
-            "title" => match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
-                Ok(v) => title_raw = Some(v),
-                Err(e) => {
-                    if let Some(ref up) = uploaded_file {
-                        cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                    }
-                    return Err(e);
-                }
-            },
+                let v = read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?;
+                on_conflict = ConflictPolicy::parse(&v)
+                    .ok_or_else(|| AppError::BadRequest("无效的冲突处理方式".into()))?;
+            }
+            "platform" => {
+                platform_raw =
+                    Some(read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?);
+            }
+            "title" => {
+                title_raw = Some(read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?);
+            }
             "parentRomId" => {
-                match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
-                    Ok(v) => parent_rom_id_raw = Some(v),
-                    Err(e) => {
-                        if let Some(ref up) = uploaded_file {
-                            cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                        }
-                        return Err(e);
-                    }
-                }
+                parent_rom_id_raw =
+                    Some(read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?);
             }
             "versionLabel" => {
-                match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
-                    Ok(v) => version_label_raw = Some(v),
-                    Err(e) => {
-                        if let Some(ref up) = uploaded_file {
-                            cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                        }
-                        return Err(e);
-                    }
-                }
+                version_label_raw =
+                    Some(read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?);
             }
-            "isPublic" => match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
-                Ok(v) => is_public_raw = Some(v),
-                Err(e) => {
-                    if let Some(ref up) = uploaded_file {
-                        cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                    }
-                    return Err(e);
-                }
-            },
+            "isPublic" => {
+                is_public_raw =
+                    Some(read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?);
+            }
             _ => {}
         }
     }
@@ -1649,7 +1782,7 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
         return Err(AppError::BadRequest("未收到文件".into()));
     };
 
-    let result = finalize_rom_upload(
+    let outcome = finalize_rom_upload(
         &state,
         &me,
         &up,
@@ -1658,16 +1791,33 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
         parent_rom_id_raw.as_deref(),
         version_label_raw.as_deref(),
         is_public_raw.as_deref(),
+        on_conflict,
         default_quota,
     )
-    .await;
+    .await?;
 
-    if result.is_err() {
-        cleanup_unreferenced_cas_blob(&state, &up.stored).await;
+    match outcome {
+        UploadOutcome::Created(rom_view) => Ok((StatusCode::OK, Json(rom_view)).into_response()),
+        UploadOutcome::ConflictExists {
+            id,
+            title,
+            file_name,
+            is_public,
+        } => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "已存在同名游戏",
+                "code": "rom_exists",
+                "existing": {
+                    "id": id,
+                    "title": title,
+                    "fileName": file_name,
+                    "isPublic": is_public,
+                }
+            })),
+        )
+            .into_response()),
     }
-
-    let rom_view = result?;
-    Ok(Json(rom_view))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1680,25 +1830,35 @@ async fn finalize_rom_upload(
     parent_rom_id_raw: Option<&str>,
     version_label_raw: Option<&str>,
     is_public_raw: Option<&str>,
+    on_conflict: ConflictPolicy,
     default_quota: i64,
-) -> AppResult<RomView> {
+) -> AppResult<UploadOutcome> {
     let platform = platform_raw.trim();
     if !is_allowed_platform(platform) {
         return Err(AppError::BadRequest("不支持的平台".into()));
+    }
+
+    if up.stored.size == 0 {
+        return Err(AppError::BadRequest("不能上传空文件".into()));
+    }
+
+    if !is_allowed_extension_for_platform(platform, &up.file_name) {
+        return Err(AppError::BadRequest("文件扩展名与所选平台不匹配".into()));
+    }
+
+    if has_zip_extension(&up.file_name) {
+        validate_uploaded_zip(state, &up.stored).await?;
     }
 
     let mut core = default_enabled_core_for(state.pool(), platform)
         .await?
         .ok_or_else(|| AppError::Conflict("该平台尚未配置可用核心".into()))?;
 
-    let title_candidate = {
+    let explicit_title = {
         let t = title_raw.trim();
-        if t.is_empty() {
-            up.file_name.as_str()
-        } else {
-            t
-        }
+        if t.is_empty() { None } else { Some(t) }
     };
+    let title_candidate = explicit_title.unwrap_or(up.file_name.as_str());
     let title_char_len = title_candidate.chars().count();
     if !(1..=128).contains(&title_char_len) {
         return Err(AppError::BadRequest("标题格式不正确".into()));
@@ -1735,8 +1895,9 @@ async fn finalize_rom_upload(
         if parent.platform != platform {
             return Err(AppError::BadRequest("父 ROM 平台不匹配".into()));
         }
-        if !parent.is_public && parent.user_id != me.id && me.role != "admin" {
-            return Err(AppError::Forbidden("无权引用该父 ROM".into()));
+        // Only the owner or an admin may attach variants to a game
+        if parent.user_id != me.id && me.role != "admin" {
+            return Err(AppError::Forbidden("不能将变体挂到他人的游戏下".into()));
         }
         if parent.parent_rom_id.is_some() {
             return Err(AppError::BadRequest("不支持嵌套版本".into()));
@@ -1782,14 +1943,15 @@ async fn finalize_rom_upload(
         });
     }
 
-    let requested_public = is_public_raw
+    let explicit_is_public = is_public_raw
         .map(str::trim)
-        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+        .filter(|s| !s.is_empty())
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"));
     let allow_setting = state.get_setting("allowUserPublicUpload").await?;
     let allow_public = allow_setting == "1" || allow_setting.eq_ignore_ascii_case("true");
-    let initial_is_public = requested_public && can_publish_manual_rom(&me.role, allow_public);
+    let can_publish = can_publish_manual_rom(&me.role, allow_public);
 
-    let set_name = canonical_set_name(&up.file_name);
+    let base_set_name = canonical_set_name(&up.file_name);
     let runtime_parent_fp = runtime_parent_build
         .as_ref()
         .map(|b| b.build_fingerprint.trim().to_string());
@@ -1802,12 +1964,6 @@ async fn finalize_rom_upload(
         "archiveSha256": up.stored.sha256,
         "runtimeParentBuildFingerprint": runtime_parent_fp,
     }));
-
-    let _guard = state
-        .inner
-        .mutation_lock
-        .try_lock()
-        .map_err(|_| AppError::ServiceUnavailable("内容库正在维护，请稍后重试".into()))?;
 
     let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
 
@@ -1825,52 +1981,138 @@ async fn finalize_rom_upload(
             .await
             .map_err(map_sqlx_error)?;
 
-    let existing_rom: Option<RomRow> = sqlx::query_as(
+    // Acquire per-asset advisory lock and confirm the blob still exists before registering references
+    lock_asset_xact(&mut *tx, &up.stored.sha256)
+        .await
+        .map_err(AppError::from)?;
+    if !state
+        .blob_store()
+        .key_exists(&up.stored.key)
+        .await
+        .map_err(AppError::from)?
+    {
+        return Err(AppError::Conflict("上传的文件已失效，请重新上传".into()));
+    }
+
+    let existing_active: Option<RomRow> = sqlx::query_as(
         "SELECT * FROM roms
-         WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3
+         WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3 AND status = $4
          FOR UPDATE",
     )
     .bind(me.id)
     .bind(platform)
-    .bind(&set_name)
+    .bind(&base_set_name)
+    .bind(STATUS_NORMAL)
     .fetch_optional(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
 
-    let rom = if let Some(existing) = existing_rom {
-        if existing.parent_rom_id != parent_rom_id {
-            return Err(AppError::Conflict("同名 ROM 已存在且版本归属不同".into()));
+    let mut set_name = base_set_name.clone();
+    let (rom, is_overwrite) = match (existing_active, on_conflict) {
+        (Some(existing), ConflictPolicy::Ask) => {
+            return Ok(UploadOutcome::ConflictExists {
+                id: existing.id,
+                title: existing.title,
+                file_name: existing.file_name,
+                is_public: existing.is_public,
+            });
         }
-        existing
-    } else {
-        let root_set = family_root_set_name
-            .clone()
-            .unwrap_or_else(|| set_name.clone());
-        sqlx::query_as::<_, RomRow>(
-            "INSERT INTO roms (
-                user_id, title, platform, file_name, file_path, file_size,
-                is_public, parent_rom_id, set_name_normalized,
-                dat_parent_set_name, family_root_set_name, version_label, status
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-             RETURNING *",
-        )
-        .bind(me.id)
-        .bind(&title)
-        .bind(platform)
-        .bind(&up.file_name)
-        .bind(&up.stored.key)
-        .bind(up.stored.size as i64)
-        .bind(initial_is_public)
-        .bind(parent_rom_id)
-        .bind(&set_name)
-        .bind(&dat_parent_set_name)
-        .bind(&root_set)
-        .bind(&version_label)
-        .bind(STATUS_NORMAL)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?
+        (Some(existing), ConflictPolicy::Overwrite) => {
+            if existing.parent_rom_id != parent_rom_id {
+                return Err(AppError::Conflict("同名 ROM 已存在且版本归属不同".into()));
+            }
+            (existing, true)
+        }
+        (Some(_), ConflictPolicy::Rename) => {
+            let mut chosen = None;
+            for n in 2..=999 {
+                let candidate = append_set_name_suffix(&base_set_name, &format!("_{n}"));
+                let taken: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM roms
+                        WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3 AND status = $4
+                    )",
+                )
+                .bind(me.id)
+                .bind(platform)
+                .bind(&candidate)
+                .bind(STATUS_NORMAL)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+                if !taken {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let unique_set_name = chosen.unwrap_or_else(|| {
+                let suffix = format!("_{}", hex::encode(rand::random::<[u8; 4]>()));
+                append_set_name_suffix(&base_set_name, &suffix)
+            });
+            set_name = unique_set_name;
+            let root_set = family_root_set_name
+                .clone()
+                .unwrap_or_else(|| set_name.clone());
+            let initial_is_public = explicit_is_public.unwrap_or(false) && can_publish;
+            let inserted = sqlx::query_as::<_, RomRow>(
+                "INSERT INTO roms (
+                    user_id, title, platform, file_name, file_path, file_size,
+                    is_public, parent_rom_id, set_name_normalized,
+                    dat_parent_set_name, family_root_set_name, version_label, status
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 RETURNING *",
+            )
+            .bind(me.id)
+            .bind(&title)
+            .bind(platform)
+            .bind(&up.file_name)
+            .bind(&up.stored.key)
+            .bind(up.stored.size as i64)
+            .bind(initial_is_public)
+            .bind(parent_rom_id)
+            .bind(&set_name)
+            .bind(&dat_parent_set_name)
+            .bind(&root_set)
+            .bind(&version_label)
+            .bind(STATUS_NORMAL)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            (inserted, false)
+        }
+        (None, _) => {
+            let root_set = family_root_set_name
+                .clone()
+                .unwrap_or_else(|| set_name.clone());
+            let initial_is_public = explicit_is_public.unwrap_or(false) && can_publish;
+            let inserted = sqlx::query_as::<_, RomRow>(
+                "INSERT INTO roms (
+                    user_id, title, platform, file_name, file_path, file_size,
+                    is_public, parent_rom_id, set_name_normalized,
+                    dat_parent_set_name, family_root_set_name, version_label, status
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 RETURNING *",
+            )
+            .bind(me.id)
+            .bind(&title)
+            .bind(platform)
+            .bind(&up.file_name)
+            .bind(&up.stored.key)
+            .bind(up.stored.size as i64)
+            .bind(initial_is_public)
+            .bind(parent_rom_id)
+            .bind(&set_name)
+            .bind(&dat_parent_set_name)
+            .bind(&root_set)
+            .bind(&version_label)
+            .bind(STATUS_NORMAL)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            (inserted, false)
+        }
     };
 
     if let Some(ref p_build) = runtime_parent_build {
@@ -1890,7 +2132,7 @@ async fn finalize_rom_upload(
         "rom",
         up.stored.storage_backend,
         &up.stored.key,
-        Some(&up.mime_type),
+        Some("application/octet-stream"),
         up.stored.size as i64,
         &up.stored.sha256,
     )
@@ -1949,8 +2191,21 @@ async fn finalize_rom_upload(
         .map_err(map_sqlx_error)?
     };
 
-    let effective_is_public = initial_is_public
-        && is_manual_build_details(build.static_failure_details_json.as_ref().map(|j| &j.0));
+    let build_is_manual =
+        is_manual_build_details(build.static_failure_details_json.as_ref().map(|j| &j.0));
+    let effective_is_public = if is_overwrite {
+        match explicit_is_public {
+            Some(want_pub) => want_pub && can_publish && build_is_manual,
+            None => rom.is_public && build_is_manual,
+        }
+    } else {
+        explicit_is_public.unwrap_or(false) && can_publish && build_is_manual
+    };
+    let next_title = if is_overwrite && explicit_title.is_none() {
+        &rom.title
+    } else {
+        &title
+    };
     let next_version_label = if parent_rom_id.is_some() {
         version_label
     } else {
@@ -1970,7 +2225,7 @@ async fn finalize_rom_upload(
              updated_at = NOW()
          WHERE id = $9",
     )
-    .bind(&title)
+    .bind(next_title)
     .bind(&up.file_name)
     .bind(&up.stored.key)
     .bind(up.stored.size as i64)
@@ -1983,13 +2238,9 @@ async fn finalize_rom_upload(
     .await
     .map_err(map_sqlx_error)?;
 
-    let recomputed_used_bytes: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(file_size), 0)::BIGINT FROM roms WHERE user_id = $1",
-    )
-    .bind(me.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_sqlx_error)?;
+    let recomputed_used_bytes = recompute_user_used_bytes(&mut tx, me.id)
+        .await
+        .map_err(AppError::from)?;
 
     if let Some(limit) = effective_user_quota_bytes(&locked_role, locked_quota, default_quota)
         && recomputed_used_bytes > limit
@@ -2000,19 +2251,13 @@ async fn finalize_rom_upload(
         return Err(AppError::PayloadTooLarge("超出剩余存储配额".into()));
     }
 
-    sqlx::query("UPDATE users SET used_bytes = $1, updated_at = NOW() WHERE id = $2")
-        .bind(recomputed_used_bytes)
-        .bind(me.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-
     tx.commit().await.map_err(map_sqlx_error)?;
     auth::invalidate_cached_user_state(state, me.id).await;
 
-    serialize_rom_by_id(state, rom.id)
+    let view = serialize_rom_by_id(state, rom.id)
         .await?
-        .ok_or_else(|| AppError::NotFound("不存在".into()))
+        .ok_or_else(|| AppError::NotFound("不存在".into()))?;
+    Ok(UploadOutcome::Created(Box::new(view)))
 }
 
 // ============================================================================
@@ -2110,7 +2355,8 @@ async fn update_rom(
         return Err(AppError::Forbidden("forbidden".into()));
     }
 
-    let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let payload: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|_| AppError::BadRequest("请求体不是有效的 JSON".into()))?;
 
     let mut next_title: Option<String> = None;
     if let Some(raw_title) = payload.get("title").and_then(Value::as_str) {
@@ -2232,6 +2478,61 @@ async fn read_thumbnail_body(state: &AppState, req: Request) -> AppResult<Bytes>
     }
 }
 
+fn transcode_thumbnail_to_webp(raw: Bytes) -> AppResult<Bytes> {
+    use std::io::Cursor;
+
+    let mut reader = image::ImageReader::new(Cursor::new(raw.as_ref()))
+        .with_guessed_format()
+        .map_err(|_| AppError::BadRequest("仅支持 PNG、JPG 或 WebP 格式图片".into()))?;
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMBNAIL_INPUT_DIM);
+    limits.max_image_height = Some(MAX_THUMBNAIL_INPUT_DIM);
+    limits.max_alloc = Some(MAX_THUMBNAIL_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| AppError::BadRequest("图片尺寸超过限制或格式无效".into()))?;
+    if w == 0 || h == 0 || w > MAX_THUMBNAIL_INPUT_DIM || h > MAX_THUMBNAIL_INPUT_DIM {
+        return Err(AppError::BadRequest(format!(
+            "图片尺寸不能超过 {MAX_THUMBNAIL_INPUT_DIM}×{MAX_THUMBNAIL_INPUT_DIM}"
+        )));
+    }
+
+    let mut decode_reader = image::ImageReader::new(Cursor::new(raw.as_ref()))
+        .with_guessed_format()
+        .map_err(|_| AppError::BadRequest("仅支持 PNG、JPG 或 WebP 格式图片".into()))?;
+    let mut decode_limits = image::Limits::default();
+    decode_limits.max_image_width = Some(MAX_THUMBNAIL_INPUT_DIM);
+    decode_limits.max_image_height = Some(MAX_THUMBNAIL_INPUT_DIM);
+    decode_limits.max_alloc = Some(MAX_THUMBNAIL_ALLOC_BYTES);
+    decode_reader.limits(decode_limits);
+
+    let img = decode_reader
+        .decode()
+        .map_err(|_| AppError::BadRequest("无法解码图片，请检查文件是否损坏".into()))?;
+
+    let resized =
+        if img.width() > MAX_THUMBNAIL_OUTPUT_WIDTH || img.height() > MAX_THUMBNAIL_OUTPUT_HEIGHT {
+            img.resize(
+                MAX_THUMBNAIL_OUTPUT_WIDTH,
+                MAX_THUMBNAIL_OUTPUT_HEIGHT,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            img
+        };
+
+    let mut out = Vec::new();
+    let mut cursor = Cursor::new(&mut out);
+    resized
+        .write_to(&mut cursor, image::ImageFormat::WebP)
+        .map_err(|e| AppError::Internal(format!("webp encode failed: {e}")))?;
+
+    Ok(Bytes::from(out))
+}
+
 async fn upload_rom_thumbnail(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
@@ -2258,202 +2559,182 @@ async fn upload_rom_thumbnail(
         return Err(AppError::Forbidden("forbidden".into()));
     }
 
-    let bytes = read_thumbnail_body(&state, req).await?;
-    let Some(mime_type) = detect_thumbnail_mime(&bytes) else {
+    let raw_bytes = read_thumbnail_body(&state, req).await?;
+    if detect_thumbnail_mime(&raw_bytes).is_none() {
         return Err(AppError::BadRequest(
             "仅支持 PNG、JPG 或 WebP 格式图片".into(),
         ));
-    };
+    }
 
-    let user_row: Option<(i64, Option<i64>, String)> =
-        sqlx::query_as("SELECT used_bytes, quota_bytes, role FROM users WHERE id = $1 LIMIT 1")
-            .bind(me.id)
-            .fetch_optional(state.pool())
+    let webp_bytes = tokio::task::spawn_blocking(move || transcode_thumbnail_to_webp(raw_bytes))
+        .await
+        .map_err(|e| AppError::Internal(format!("thumbnail transcode join error: {e}")))??;
+
+    let mime_type = "image/webp";
+    let stored = state
+        .blob_store()
+        .put_cas_bytes(webp_bytes, None, Some(mime_type))
+        .await?;
+
+    let default_quota = state.effective_default_user_quota_bytes().await?;
+    let owner_user_id = rom.user_id;
+    let actor_is_admin = me.role == "admin";
+
+    let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
+
+    sqlx::query(
+        "SET CONSTRAINTS roms_active_build_ownership_fk, roms_active_thumbnail_ownership_fk DEFERRED",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let (locked_used, locked_quota, locked_role): (i64, Option<i64>, String) =
+        sqlx::query_as("SELECT used_bytes, quota_bytes, role FROM users WHERE id = $1 FOR UPDATE")
+            .bind(owner_user_id)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-    let (fresh_used, fresh_quota, fresh_role) =
-        user_row.unwrap_or((me.used_bytes, me.quota_bytes, me.role.clone()));
-    let default_quota = state.effective_default_user_quota_bytes().await?;
-    if let Err(exceeded) = check_quota_allowance(
-        &fresh_role,
-        fresh_used,
-        fresh_quota,
-        default_quota,
-        bytes.len() as i64,
-    ) {
-        if exceeded.used_bytes >= exceeded.limit_bytes {
+
+    lock_asset_xact(&mut *tx, &stored.sha256)
+        .await
+        .map_err(AppError::from)?;
+    if !state
+        .blob_store()
+        .key_exists(&stored.key)
+        .await
+        .map_err(AppError::from)?
+    {
+        return Err(AppError::Conflict(
+            "上传的封面文件已失效，请重新上传".into(),
+        ));
+    }
+
+    let current_rom: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT set_name_normalized, active_thumbnail_ref_id
+         FROM roms
+         WHERE id = $1 AND status = $2
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(STATUS_NORMAL)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let Some((set_name_normalized, active_thumb_ref_id)) = current_rom else {
+        return Err(AppError::NotFound("不存在".into()));
+    };
+
+    let existing_asset_kind: Option<(i64, String)> =
+        sqlx::query_as("SELECT id, kind FROM assets WHERE sha256 = $1 LIMIT 1")
+            .bind(&stored.sha256)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+    if let Some((_, ref kind)) = existing_asset_kind
+        && kind != "thumbnail"
+    {
+        return Err(AppError::Conflict(
+            "该图片内容与已有游戏文件重复，请换一张图片".into(),
+        ));
+    }
+
+    let asset = ensure_asset_record(
+        &mut *tx,
+        "thumbnail",
+        stored.storage_backend,
+        &stored.key,
+        Some(mime_type),
+        stored.size as i64,
+        &stored.sha256,
+    )
+    .await
+    .map_err(|e| match e {
+        StorageError::Conflict(_) => {
+            AppError::Conflict("该图片内容与已有游戏文件重复，请换一张图片".into())
+        }
+        other => AppError::from(other),
+    })?;
+
+    let old_manual_refs: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, asset_id
+         FROM rom_asset_refs
+         WHERE rom_id = $1 AND import_batch_id IS NULL",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let existing_same_ref_id = old_manual_refs
+        .iter()
+        .find(|&&(ref_id, ref_asset_id)| {
+            Some(ref_id) == active_thumb_ref_id && ref_asset_id == asset.id
+        })
+        .map(|&(ref_id, _)| ref_id);
+
+    let active_ref_id = if let Some(same_id) = existing_same_ref_id {
+        same_id
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO rom_asset_refs (
+                rom_id, asset_id, match_kind, source_set_name, source_file_sha256, import_batch_id
+             )
+             VALUES ($1, $2, 'exact', $3, $4, NULL)
+             RETURNING id",
+        )
+        .bind(id)
+        .bind(asset.id)
+        .bind(&set_name_normalized)
+        .bind(&stored.sha256)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+    };
+
+    sqlx::query(
+        "UPDATE roms
+         SET active_thumbnail_ref_id = $1, updated_at = NOW()
+         WHERE id = $2",
+    )
+    .bind(active_ref_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let superseded_ref_ids: Vec<i64> = old_manual_refs
+        .into_iter()
+        .filter_map(|(old_ref_id, _)| (old_ref_id != active_ref_id).then_some(old_ref_id))
+        .collect();
+
+    if !superseded_ref_ids.is_empty() {
+        sqlx::query("DELETE FROM rom_asset_refs WHERE id = ANY($1)")
+            .bind(&superseded_ref_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+    }
+
+    let recomputed_used_bytes = recompute_user_used_bytes(&mut tx, owner_user_id)
+        .await
+        .map_err(AppError::from)?;
+
+    if !actor_is_admin
+        && let Some(limit) = effective_user_quota_bytes(&locked_role, locked_quota, default_quota)
+        && recomputed_used_bytes > limit
+        && recomputed_used_bytes > locked_used
+    {
+        if locked_used >= limit {
             return Err(AppError::PayloadTooLarge("存储配额已满".into()));
         }
         return Err(AppError::PayloadTooLarge("超出剩余存储配额".into()));
     }
 
-    let _guard = state
-        .inner
-        .mutation_lock
-        .try_lock()
-        .map_err(|_| AppError::ServiceUnavailable("内容库正在维护，请稍后重试".into()))?;
-
-    let stored = state
-        .blob_store()
-        .put_cas_bytes(bytes, None, Some(mime_type))
-        .await?;
-
-    let tx_outcome: AppResult<(i64, Vec<i64>)> = async {
-        let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
-
-        sqlx::query(
-            "SET CONSTRAINTS roms_active_build_ownership_fk, roms_active_thumbnail_ownership_fk DEFERRED",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        let current_rom: Option<(String, Option<i64>)> = sqlx::query_as(
-            "SELECT set_name_normalized, active_thumbnail_ref_id
-             FROM roms
-             WHERE id = $1 AND status = $2
-             FOR UPDATE",
-        )
-        .bind(id)
-        .bind(STATUS_NORMAL)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        let Some((set_name_normalized, active_thumb_ref_id)) = current_rom else {
-            return Err(AppError::NotFound("不存在".into()));
-        };
-
-        let existing_asset_kind: Option<(i64, String)> =
-            sqlx::query_as("SELECT id, kind FROM assets WHERE sha256 = $1 LIMIT 1")
-                .bind(&stored.sha256)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-
-        if let Some((_, ref kind)) = existing_asset_kind
-            && kind != "thumbnail"
-        {
-            return Err(AppError::Conflict("图片哈希与既有非封面资产冲突".into()));
-        }
-
-        let asset = ensure_asset_record(
-            &mut *tx,
-            "thumbnail",
-            stored.storage_backend,
-            &stored.key,
-            Some(mime_type),
-            stored.size as i64,
-            &stored.sha256,
-        )
-        .await
-        .map_err(|e| match e {
-            StorageError::Conflict(_) => {
-                AppError::Conflict("图片哈希与既有非封面资产冲突".into())
-            }
-            other => AppError::from(other),
-        })?;
-
-        let old_manual_refs: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT id, asset_id
-             FROM rom_asset_refs
-             WHERE rom_id = $1 AND import_batch_id IS NULL",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        let existing_same_ref_id = old_manual_refs
-            .iter()
-            .find(|&&(ref_id, ref_asset_id)| {
-                Some(ref_id) == active_thumb_ref_id && ref_asset_id == asset.id
-            })
-            .map(|&(ref_id, _)| ref_id);
-
-        let active_ref_id = if let Some(same_id) = existing_same_ref_id {
-            same_id
-        } else {
-            sqlx::query_scalar::<_, i64>(
-                "INSERT INTO rom_asset_refs (
-                    rom_id, asset_id, match_kind, source_set_name, source_file_sha256, import_batch_id
-                 )
-                 VALUES ($1, $2, 'exact', $3, $4, NULL)
-                 RETURNING id",
-            )
-            .bind(id)
-            .bind(asset.id)
-            .bind(&set_name_normalized)
-            .bind(&stored.sha256)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?
-        };
-
-        sqlx::query(
-            "UPDATE roms
-             SET active_thumbnail_ref_id = $1, updated_at = NOW()
-             WHERE id = $2",
-        )
-        .bind(active_ref_id)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        let mut superseded_ref_ids = Vec::new();
-        let mut pruned_asset_ids = Vec::new();
-        for (old_ref_id, old_asset_id) in old_manual_refs {
-            if old_ref_id != active_ref_id {
-                superseded_ref_ids.push(old_ref_id);
-                if old_asset_id != asset.id && !pruned_asset_ids.contains(&old_asset_id) {
-                    pruned_asset_ids.push(old_asset_id);
-                }
-            }
-        }
-
-        if !superseded_ref_ids.is_empty() {
-            sqlx::query("DELETE FROM rom_asset_refs WHERE id = ANY($1)")
-                .bind(&superseded_ref_ids)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-        }
-
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok((asset.id, pruned_asset_ids))
-    }
-    .await;
-
-    let (kept_asset_id, pruned_asset_ids) = match tx_outcome {
-        Ok(res) => res,
-        Err(err) => {
-            cleanup_unreferenced_cas_blob(&state, &stored).await;
-            return Err(err);
-        }
-    };
-
-    for old_asset_id in pruned_asset_ids {
-        if old_asset_id == kept_asset_id {
-            continue;
-        }
-        if count_asset_references(state.pool(), old_asset_id).await? > 0 {
-            continue;
-        }
-        let old_path: Option<(String,)> =
-            sqlx::query_as("SELECT file_path FROM assets WHERE id = $1 LIMIT 1")
-                .bind(old_asset_id)
-                .fetch_optional(state.pool())
-                .await
-                .map_err(map_sqlx_error)?;
-        if let Some((file_path,)) = old_path {
-            let _ = sqlx::query("DELETE FROM assets WHERE id = $1")
-                .bind(old_asset_id)
-                .execute(state.pool())
-                .await;
-            let _ = state.blob_store().delete_key(&file_path).await;
-        }
-    }
+    tx.commit().await.map_err(map_sqlx_error)?;
+    auth::invalidate_cached_user_state(&state, owner_user_id).await;
 
     let updated = serialize_rom_by_id(&state, id)
         .await?
@@ -2470,137 +2751,46 @@ struct DeleteRomQuery {
     permanent: Option<String>,
 }
 
-const BUILD_ID_JSON_FIELDS: &[&str] = &[
-    "activeBuildId",
-    "active_build_id",
-    "buildId",
-    "build_id",
-    "romBuildId",
-    "rom_build_id",
-    "runtimeParentBuildId",
-    "runtime_parent_build_id",
-];
-
-const BUILD_FP_JSON_FIELDS: &[&str] = &[
-    "buildFingerprint",
-    "build_fingerprint",
-    "runtimeParentBuildFingerprint",
-    "runtime_parent_build_fingerprint",
-];
-
-fn value_as_i64(val: &Value) -> Option<i64> {
-    val.as_i64()
-        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-}
-
-fn is_build_entity_type(entity_type: &str) -> bool {
-    let lower = entity_type.to_ascii_lowercase();
-    lower.contains("rombuild") || lower.split(['_', '-']).any(|seg| seg == "build")
-}
-
-fn operation_payload_references_build(
-    value: &Value,
-    build_ids: &HashSet<i64>,
-    build_fingerprints: &HashSet<String>,
-    entity_is_build: bool,
-) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(|item| {
-            operation_payload_references_build(item, build_ids, build_fingerprints, entity_is_build)
-        }),
-        Value::Object(map) => map.iter().any(|(key, child)| {
-            if BUILD_ID_JSON_FIELDS.contains(&key.as_str())
-                && value_as_i64(child).is_some_and(|n| build_ids.contains(&n))
-            {
-                return true;
-            }
-            if BUILD_FP_JSON_FIELDS.contains(&key.as_str())
-                && child
-                    .as_str()
-                    .is_some_and(|s| build_fingerprints.contains(s.trim()))
-            {
-                return true;
-            }
-            if entity_is_build
-                && key == "id"
-                && value_as_i64(child).is_some_and(|n| build_ids.contains(&n))
-            {
-                return true;
-            }
-            if entity_is_build
-                && key == "fingerprint"
-                && child
-                    .as_str()
-                    .is_some_and(|s| build_fingerprints.contains(s.trim()))
-            {
-                return true;
-            }
-            operation_payload_references_build(
-                child,
-                build_ids,
-                build_fingerprints,
-                entity_is_build,
-            )
-        }),
-        _ => false,
-    }
-}
-
-async fn import_history_references_builds(
-    pool: &PgPool,
+async fn import_history_references_builds<'e, E>(
+    executor: E,
     builds: &[RomBuildRow],
-) -> AppResult<bool> {
-    let build_ids: HashSet<i64> = builds.iter().map(|b| b.id).collect();
-    let build_fingerprints: HashSet<String> = builds
+) -> AppResult<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let build_id_strs: Vec<String> = builds.iter().map(|b| b.id.to_string()).collect();
+    let build_fingerprints: Vec<String> = builds
         .iter()
         .map(|b| b.build_fingerprint.trim().to_string())
         .collect();
 
-    let operations: Vec<ImportOperationRow> = sqlx::query_as(
-        "SELECT entity_type, entity_key, before_json, after_json FROM import_operations",
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM import_operation_build_refs
+            WHERE (ref_kind = 'id' AND ref_value = ANY($1))
+               OR (ref_kind = 'fingerprint' AND ref_value = ANY($2))
+        )",
     )
-    .fetch_all(pool)
+    .bind(&build_id_strs)
+    .bind(&build_fingerprints)
+    .fetch_one(executor)
     .await
     .map_err(map_sqlx_error)?;
 
-    for op in operations {
-        let entity_is_build = is_build_entity_type(&op.entity_type);
-        let key = op.entity_key.trim();
-        if entity_is_build
-            && (build_fingerprints.contains(key)
-                || build_ids.iter().any(|&id| {
-                    let s = id.to_string();
-                    key == s || key.ends_with(&format!(":{s}"))
-                }))
-        {
-            return Ok(true);
-        }
-
-        for payload in [&op.before_json, &op.after_json].into_iter().flatten() {
-            if operation_payload_references_build(
-                &payload.0,
-                &build_ids,
-                &build_fingerprints,
-                entity_is_build,
-            ) {
-                return Ok(true);
-            }
-        }
-    }
-
-    Ok(false)
+    Ok(exists)
 }
 
 async fn hard_delete_blocker(
-    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     rom_id: i64,
     builds: &[RomBuildRow],
+    skip_rooms_and_saves: bool,
 ) -> AppResult<Option<&'static str>> {
     // 1. Child version ROMs
     let has_child_rom: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roms WHERE parent_rom_id = $1)")
             .bind(rom_id)
-            .fetch_one(pool)
+            .fetch_one(&mut **tx)
             .await
             .map_err(map_sqlx_error)?;
     if has_child_rom {
@@ -2611,45 +2801,54 @@ async fn hard_delete_blocker(
         return Ok(None);
     }
 
-    // 2. Import or rollback operation history
-    if import_history_references_builds(pool, builds).await? {
+    // 2. Import or rollback operation history (indexed lookup via import_operation_build_refs)
+    if import_history_references_builds(&mut **tx, builds).await? {
         return Ok(Some("存在引用该构建的导入或回滚历史"));
     }
 
     let build_ids: Vec<i64> = builds.iter().map(|b| b.id).collect();
 
-    // 3..=8. Remaining 6 build reference checks in exact contract order
-    let table_checks: &[(&str, &str)] = &[
+    // 3..=8. Remaining build reference checks in exact contract order
+    let table_checks: &[(&str, &str, bool)] = &[
         (
             "SELECT EXISTS(SELECT 1 FROM rooms WHERE rom_build_id = ANY($1))",
             "存在引用该构建的房间",
+            true,
         ),
         (
             "SELECT EXISTS(SELECT 1 FROM save_states WHERE rom_build_id = ANY($1))",
             "存在引用该构建的存档",
+            true,
         ),
         (
             "SELECT EXISTS(SELECT 1 FROM rom_builds WHERE runtime_parent_build_id = ANY($1))",
             "存在引用该构建的运行时子构建",
+            false,
         ),
         (
             "SELECT EXISTS(SELECT 1 FROM batch_build_refs WHERE rom_build_id = ANY($1))",
             "存在引用该构建的导入批次",
+            false,
         ),
         (
             "SELECT EXISTS(SELECT 1 FROM build_source_members WHERE rom_build_id = ANY($1))",
             "存在引用该构建的来源历史",
+            false,
         ),
         (
             "SELECT EXISTS(SELECT 1 FROM build_validation_runs WHERE rom_build_id = ANY($1))",
             "存在引用该构建的验证历史",
+            false,
         ),
     ];
 
-    for &(sql, msg) in table_checks {
+    for &(sql, msg, skippable) in table_checks {
+        if skip_rooms_and_saves && skippable {
+            continue;
+        }
         let exists: bool = sqlx::query_scalar(sql)
             .bind(&build_ids)
-            .fetch_one(pool)
+            .fetch_one(&mut **tx)
             .await
             .map_err(map_sqlx_error)?;
         if exists {
@@ -2658,6 +2857,15 @@ async fn hard_delete_blocker(
     }
 
     Ok(None)
+}
+
+fn map_delete_fk_error(err: sqlx::Error) -> AppError {
+    if let sqlx::Error::Database(ref db_err) = err
+        && db_err.code().as_deref() == Some("23503")
+    {
+        return AppError::Conflict("该游戏仍被其他记录引用，请稍后重试".into());
+    }
+    map_sqlx_error(err)
 }
 
 async fn delete_rom(
@@ -2673,74 +2881,130 @@ async fn delete_rom(
         .as_deref()
         .map(str::trim)
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-
-    let rom: Option<RomRow> = if permanent {
-        sqlx::query_as("SELECT * FROM roms WHERE id = $1 LIMIT 1")
-            .bind(id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(map_sqlx_error)?
-    } else {
-        sqlx::query_as("SELECT * FROM roms WHERE id = $1 AND status = $2 LIMIT 1")
-            .bind(id)
-            .bind(STATUS_NORMAL)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(map_sqlx_error)?
-    };
-
-    let Some(rom) = rom else {
-        return Err(AppError::NotFound("不存在".into()));
-    };
-    if rom.user_id != me.id && me.role != "admin" {
-        return Err(AppError::Forbidden("forbidden".into()));
-    }
+    let is_admin = me.role == "admin";
 
     if !permanent {
-        sqlx::query("UPDATE roms SET status = $1, updated_at = NOW() WHERE id = $2")
+        let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
+        let rom: Option<RomRow> =
+            sqlx::query_as("SELECT * FROM roms WHERE id = $1 AND status = $2 FOR UPDATE")
+                .bind(id)
+                .bind(STATUS_NORMAL)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        let Some(rom) = rom else {
+            return Err(AppError::NotFound("不存在".into()));
+        };
+        if rom.user_id != me.id && !is_admin {
+            return Err(AppError::Forbidden("forbidden".into()));
+        }
+
+        // Admin deleting another user's game is a takedown: unpublish and prevent self-restore
+        let is_takedown = is_admin && rom.user_id != me.id;
+        if is_takedown {
+            sqlx::query(
+                "UPDATE roms
+                 SET status = $1, is_public = FALSE, removed_by_admin_at = NOW(), updated_at = NOW()
+                 WHERE id = $2",
+            )
             .bind(STATUS_DELETED)
             .bind(id)
-            .execute(state.pool())
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-        return Ok(Json(json!({ "ok": true, "mode": "soft" })));
-    }
+        } else {
+            sqlx::query("UPDATE roms SET status = $1, updated_at = NOW() WHERE id = $2")
+                .bind(STATUS_DELETED)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
 
-    let _guard = state
-        .inner
-        .mutation_lock
-        .try_lock()
-        .map_err(|_| AppError::ServiceUnavailable("内容库正在维护，请稍后重试".into()))?;
-
-    let builds: Vec<RomBuildRow> = sqlx::query_as("SELECT * FROM rom_builds WHERE rom_id = $1")
+        let closed_codes: Vec<(String,)> = sqlx::query_as(
+            "UPDATE rooms
+             SET status = 0, closed_at = NOW(), updated_at = NOW()
+             WHERE rom_id = $1 AND status = 1 AND closed_at IS NULL
+             RETURNING code",
+        )
         .bind(id)
-        .fetch_all(state.pool())
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
 
-    if let Some(blocker_msg) = hard_delete_blocker(state.pool(), rom.id, &builds).await? {
-        return Err(AppError::Conflict(blocker_msg.into()));
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        for (code,) in closed_codes {
+            state.notify_room_closed(&code);
+        }
+
+        return Ok(Json(json!({
+            "ok": true,
+            "mode": "soft",
+            "takenDown": is_takedown,
+        })));
     }
 
-    let ref_asset_ids: Vec<(i64,)> =
-        sqlx::query_as("SELECT asset_id FROM rom_asset_refs WHERE rom_id = $1")
+    let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
+
+    let rom: Option<RomRow> = sqlx::query_as("SELECT * FROM roms WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    let Some(rom) = rom else {
+        return Err(AppError::NotFound("不存在".into()));
+    };
+    if rom.user_id != me.id && !is_admin {
+        return Err(AppError::Forbidden("forbidden".into()));
+    }
+
+    let builds: Vec<RomBuildRow> =
+        sqlx::query_as("SELECT * FROM rom_builds WHERE rom_id = $1 FOR UPDATE")
             .bind(id)
-            .fetch_all(state.pool())
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
-    let mut candidate_asset_ids: Vec<i64> = builds
-        .iter()
-        .filter_map(|b| b.archive_asset_id)
-        .chain(ref_asset_ids.into_iter().map(|(aid,)| aid))
-        .collect();
-    candidate_asset_ids.sort_unstable();
-    candidate_asset_ids.dedup();
+    if let Some(blocker_msg) = hard_delete_blocker(&mut tx, rom.id, &builds, is_admin).await? {
+        return Err(AppError::Conflict(blocker_msg.into()));
+    }
+
+    let mut closed_room_codes: Vec<String> = Vec::new();
+    let mut save_blob_keys: Vec<String> = Vec::new();
+
+    if is_admin {
+        let deleted_rooms: Vec<(String,)> =
+            sqlx::query_as("DELETE FROM rooms WHERE rom_id = $1 RETURNING code")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        closed_room_codes = deleted_rooms.into_iter().map(|(c,)| c).collect();
+
+        let deleted_saves: Vec<(String, Option<String>)> = sqlx::query_as(
+            "DELETE FROM save_states WHERE rom_id = $1 RETURNING file_path, thumbnail_path",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        for (fp, tp) in deleted_saves {
+            save_blob_keys.push(fp);
+            if let Some(t) = tp {
+                save_blob_keys.push(t);
+            }
+        }
+    }
 
     let purged_count = builds.len();
     let owner_user_id = rom.user_id;
 
-    let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(owner_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
 
     sqlx::query(
         "UPDATE roms
@@ -2750,56 +3014,42 @@ async fn delete_rom(
     .bind(id)
     .execute(&mut *tx)
     .await
-    .map_err(map_sqlx_error)?;
+    .map_err(map_delete_fk_error)?;
 
     sqlx::query("DELETE FROM rom_asset_refs WHERE rom_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_delete_fk_error)?;
 
     sqlx::query("DELETE FROM rom_builds WHERE rom_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_delete_fk_error)?;
 
     sqlx::query("DELETE FROM roms WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_delete_fk_error)?;
 
-    sqlx::query(
-        "UPDATE users
-         SET used_bytes = COALESCE((SELECT SUM(file_size)::BIGINT FROM roms WHERE user_id = $1), 0),
-             updated_at = NOW()
-         WHERE id = $1",
-    )
-    .bind(owner_user_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_sqlx_error)?;
+    recompute_user_used_bytes(&mut tx, owner_user_id)
+        .await
+        .map_err(AppError::from)?;
 
-    tx.commit().await.map_err(map_sqlx_error)?;
+    tx.commit().await.map_err(map_delete_fk_error)?;
     auth::invalidate_cached_user_state(&state, owner_user_id).await;
 
-    for asset_id in candidate_asset_ids {
-        if count_asset_references(state.pool(), asset_id).await? > 0 {
-            continue;
-        }
-        let asset_path: Option<(String,)> =
-            sqlx::query_as("SELECT file_path FROM assets WHERE id = $1 LIMIT 1")
-                .bind(asset_id)
-                .fetch_optional(state.pool())
-                .await
-                .map_err(map_sqlx_error)?;
-        if let Some((file_path,)) = asset_path {
-            let _ = state.blob_store().delete_key(&file_path).await;
-            let _ = sqlx::query("DELETE FROM assets WHERE id = $1")
-                .bind(asset_id)
-                .execute(state.pool())
-                .await;
+    for code in closed_room_codes {
+        state.notify_room_closed(&code);
+    }
+
+    // Best-effort cleanup of non-CAS save slot objects after commit; CAS assets are ONLY deleted
+    // by `pa_storage::gc`.
+    for key in save_blob_keys {
+        if key.starts_with("saves/") {
+            let _ = state.blob_store().delete_key(&key).await;
         }
     }
 
@@ -2854,7 +3104,6 @@ async fn serve_rom_thumbnail_version(
             r.status AS rom_status,
             r.is_public,
             rb.id AS build_id,
-            rar.import_batch_id AS thumbnail_import_batch_id,
             a.kind AS asset_kind,
             a.file_path AS asset_file_path,
             a.mime_type AS asset_mime_type,
@@ -2935,11 +3184,8 @@ async fn serve_rom_thumbnail_version(
         }
     }
 
-    let immutable_catalog_asset = publicly_readable && res.thumbnail_import_batch_id.is_some();
-    let cache_control = if immutable_catalog_asset {
+    let cache_control = if publicly_readable {
         "public, max-age=31536000, immutable"
-    } else if publicly_readable {
-        "public, max-age=0, must-revalidate"
     } else {
         "private, no-store"
     };
@@ -2953,6 +3199,8 @@ async fn serve_rom_thumbnail_version(
             etag_sha256: Some(asset_sha),
             cache_control,
             inline_filename: None,
+            attachment: false,
+            allow_public_cdn: publicly_readable,
             nosniff: true,
             extra_headers: Vec::new(),
         },
@@ -3006,23 +3254,28 @@ async fn authorize_build(
         return Ok(());
     }
 
-    // Step 2: Live open room host can read exact locked build (even if retired)
-    if room_host_can_read(state.pool(), user.as_ref(), build.view.id).await? {
-        return Ok(());
-    }
-
-    // Step 3: Must be the ROM's active build
-    if build.rom.active_build_id != Some(build.view.id) {
-        return Err(AppError::NotFound("not found".into()));
-    }
-
-    // Step 4: ROM must be live (status == 1)
+    // Step 2: ROM must be live (status == 1) — deleted/taken-down games revoke even room-host reads
     if build.rom.status != STATUS_NORMAL {
         return Err(AppError::NotFound("not found".into()));
     }
 
+    let is_owner = user.as_ref().is_some_and(|u| u.id == build.rom.user_id);
+
+    // Step 3: Live open room host can read exact locked build (even if retired by a newer build),
+    // provided the game is still live and either owned by the host or still public.
+    if room_host_can_read(state.pool(), user.as_ref(), build.view.id).await?
+        && (is_owner || is_public_hydrated_build(build))
+    {
+        return Ok(());
+    }
+
+    // Step 4: Must be the ROM's active build
+    if build.rom.active_build_id != Some(build.view.id) {
+        return Err(AppError::NotFound("not found".into()));
+    }
+
     // Step 5: ROM owner allowed
-    if user.as_ref().is_some_and(|u| u.id == build.rom.user_id) {
+    if is_owner {
         return Ok(());
     }
 
@@ -3055,11 +3308,28 @@ async fn get_rom_build(
 ) -> AppResult<Json<Value>> {
     let build_id =
         parse_positive_id(&raw_build_id).ok_or_else(|| AppError::NotFound("not found".into()))?;
-    let build = exact_build(&state, build_id)
+    let mut build = exact_build(&state, build_id)
         .await?
         .ok_or_else(|| AppError::NotFound("not found".into()))?;
 
     authorize_build(&state, &headers, &build).await?;
+
+    // Hide parent archive metadata in split builds if caller cannot read the parent ROM
+    if let Some(parent_build_id) = build.view.runtime_parent_build_id {
+        let parent_readable = match exact_build(&state, parent_build_id).await? {
+            Some(parent_build) => authorize_build(&state, &headers, &parent_build)
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if !parent_readable {
+            build
+                .view
+                .archives
+                .retain(|a| a.build_id != parent_build_id);
+        }
+    }
+
     Ok(Json(json!({ "build": build.view })))
 }
 
@@ -3090,6 +3360,14 @@ async fn get_rom_build_file(
 
     authorize_build(&state, &headers, &root).await?;
 
+    // Split archive download must ALSO authorize the parent ROM/build itself
+    if requested_build_id != root_build_id {
+        let parent = exact_build(&state, requested_build_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("not found".into()))?;
+        authorize_build(&state, &headers, &parent).await?;
+    }
+
     let archive = root
         .view
         .archives
@@ -3108,14 +3386,13 @@ async fn get_rom_build_file(
         &headers,
         ServeBlobOptions {
             key: &asset.file_path,
-            content_type: asset
-                .mime_type
-                .as_deref()
-                .unwrap_or("application/octet-stream"),
+            content_type: "application/octet-stream",
             etag_sha256: Some(asset.sha256.trim()),
             cache_control: "private, max-age=31536000, immutable",
             inline_filename: Some(&archive.file_name),
-            nosniff: false,
+            attachment: true,
+            allow_public_cdn: false,
+            nosniff: true,
             extra_headers: Vec::new(),
         },
         false,

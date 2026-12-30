@@ -276,7 +276,13 @@ async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
     assert!(store.key_exists(&stored.key).await.unwrap());
     assert_eq!(
         store
-            .redirect_download_url(&stored.key, Some("rom.zip"))
+            .redirect_download_url(
+                &stored.key,
+                Some("rom.zip"),
+                true,
+                false,
+                Some("application/octet-stream")
+            )
             .unwrap(),
         None
     );
@@ -940,7 +946,7 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
 
     // 4. Presigned GET URL generation & live HTTP verification against mock S3 server
     let presigned_url = s3_store
-        .redirect_download_url(&cas1.key, Some("mslug.zip"))
+        .redirect_download_url(&cas1.key, Some("mslug.zip"), false, false, None)
         .expect("presign URL")
         .expect("Some(presigned_url)");
     assert!(presigned_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
@@ -958,23 +964,38 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "inline; filename=\"mslug.zip\""
+        "inline; filename=\"mslug.zip\"; filename*=UTF-8''mslug.zip"
     );
     assert_eq!(presigned_resp.bytes().await.unwrap().as_ref(), &payload[..]);
     assert_eq!(state.presigned_get_calls.load(Ordering::SeqCst), 1);
 
-    // 5. CDN public_base_url redirect mode
+    // 5. CDN public_base_url redirect mode (only when allow_public_cdn = true!)
     let mut cdn_cfg = base_config.clone();
     cdn_cfg.public_base_url = Some("https://cdn.pixel-arcade.example/assets/".to_string());
     let cdn_store = S3BlobStore::with_temp_dir(cdn_cfg, staging_dir.path()).unwrap();
     let cdn_url = cdn_store
-        .redirect_download_url(&cas1.key, Some("mslug.zip"))
+        .redirect_download_url(&cas1.key, Some("mslug.zip"), false, true, None)
         .unwrap()
         .unwrap();
     assert_eq!(
         cdn_url,
         format!("https://cdn.pixel-arcade.example/assets/{}", cas1.key)
     );
+    let private_cdn_url = cdn_store
+        .redirect_download_url(
+            &cas1.key,
+            Some("mslug.zip"),
+            true,
+            false,
+            Some("application/octet-stream"),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        private_cdn_url.contains("X-Amz-Signature="),
+        "private download must use presigned URL even when S3_PUBLIC_BASE_URL is configured"
+    );
+    assert!(!private_cdn_url.starts_with("https://cdn.pixel-arcade.example/assets/"));
 
     // 6. Keyed bytes CRUD over S3
     let save_key = "saves/7/fp123/slot_1.state";
@@ -1015,8 +1036,8 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    // 16 schema tables + _pa_migrations = 17
-    assert_eq!(table_count, 17);
+    // 16 original schema tables + import_operation_build_refs (0003_upload.sql) + _pa_migrations = 18
+    assert_eq!(table_count, 18);
 
     // Initial admin bootstrap when users table is empty
     ensure_initial_admin(&db.pool, "admin", "SuperSecret!123")
@@ -1677,4 +1698,198 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
     );
 
     db.cleanup().await;
+}
+
+#[tokio::test]
+async fn gc_respects_grace_period_dedup_mtime_and_cleans_orphans_and_temp_files() {
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    let root = TempDir::new().unwrap();
+    let store = LocalFsBlobStore::new(root.path());
+
+    // 1. Store an orphan CAS file (not registered in DB) and age it by 2 hours
+    let orphan_bytes = Bytes::from_static(b"ORPHAN_CAS_DATA_123");
+    let orphan_blob = store
+        .put_cas_bytes(orphan_bytes.clone(), None, None)
+        .await
+        .unwrap();
+    let orphan_path = root.path().join(&orphan_blob.key);
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan_path)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+
+    // 2. Store a second orphan CAS file, age it, then dedup-hit it -> mtime must refresh so GC skips it!
+    let refreshed_bytes = Bytes::from_static(b"REFRESHED_CAS_DATA_456");
+    let refreshed_blob = store
+        .put_cas_bytes(refreshed_bytes.clone(), None, None)
+        .await
+        .unwrap();
+    let refreshed_path = root.path().join(&refreshed_blob.key);
+    std::fs::File::options()
+        .write(true)
+        .open(&refreshed_path)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let _ = store
+        .put_cas_bytes(refreshed_bytes, None, None)
+        .await
+        .unwrap();
+
+    // 3. Create a stale .tmp file (2h old) and a recent .tmp file
+    let tmp_dir = root.path().join(".tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let stale_tmp = tmp_dir.join(".cas-upload-stale.part");
+    std::fs::write(&stale_tmp, b"STALE_TEMP").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_tmp)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let fresh_tmp = tmp_dir.join(".cas-upload-fresh.part");
+    std::fs::write(&fresh_tmp, b"FRESH_TEMP").unwrap();
+
+    // 4. Create an unreferenced DB asset row backdated 2 hours
+    let stale_db_blob = store
+        .put_cas_bytes(Bytes::from_static(b"STALE_DB_ASSET"), None, None)
+        .await
+        .unwrap();
+    let stale_db_path = root.path().join(&stale_db_blob.key);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_db_path)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let stale_asset = ensure_asset_record(
+        &db.pool,
+        "rom",
+        "local",
+        &stale_db_blob.key,
+        Some("application/octet-stream"),
+        stale_db_blob.size as i64,
+        &stale_db_blob.sha256,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE assets SET created_at = NOW() - INTERVAL '2 hours' WHERE id = $1")
+        .bind(stale_asset.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Dry run must report deletions without removing anything
+    let dry = pa_storage::run_gc(
+        &db.pool,
+        &store,
+        &pa_storage::GcOptions {
+            grace_period: std::time::Duration::from_secs(3600),
+            dry_run: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry.deleted_temp_files, 1);
+    assert_eq!(dry.deleted_db_assets, 1);
+    assert_eq!(dry.deleted_orphan_cas_files, 1);
+    assert!(orphan_path.exists());
+    assert!(stale_tmp.exists());
+    assert!(stale_db_path.exists());
+
+    // Real GC run deletes ONLY stale unreferenced items
+    let report = pa_storage::run_gc(&db.pool, &store, &pa_storage::GcOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.deleted_temp_files, 1);
+    assert_eq!(report.deleted_db_assets, 1);
+    assert_eq!(report.deleted_orphan_cas_files, 1);
+    assert!(report.errors.is_empty());
+
+    assert!(!stale_tmp.exists());
+    assert!(fresh_tmp.exists());
+    assert!(!orphan_path.exists());
+    assert!(
+        refreshed_path.exists(),
+        "dedup hit must refresh mtime and protect from GC"
+    );
+    assert!(!stale_db_path.exists());
+
+    let db_still_has: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE id = $1)")
+            .bind(stale_asset.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!db_still_has);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn s3_head_size_mismatch_and_missing_content_length_are_rejected() {
+    async fn bad_s3_handler(req: axum::extract::Request) -> axum::response::Response {
+        match *req.method() {
+            axum::http::Method::HEAD => axum::response::Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header(axum::http::header::CONTENT_LENGTH, "999999")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            axum::http::Method::GET => axum::response::Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header(axum::http::header::TRANSFER_ENCODING, "chunked")
+                .body(axum::body::Body::from_stream(stream::once(async {
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"chunked-body"))
+                })))
+                .unwrap(),
+            _ => axum::response::Response::builder()
+                .status(axum::http::StatusCode::NOT_FOUND)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        }
+    }
+
+    let app = Router::new().route("/{bucket}/{*key}", any(bad_s3_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let staging = TempDir::new().unwrap();
+    let store = S3BlobStore::with_temp_dir(
+        S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "auto".to_string(),
+            bucket: "b".to_string(),
+            access_key: "ak".to_string(),
+            secret_key: "sk".to_string(),
+            public_base_url: None,
+            presign_ttl_secs: 600,
+            force_path_style: true,
+        },
+        staging.path(),
+    )
+    .unwrap();
+
+    // HEAD size mismatch must fail with Conflict
+    let put_err = store
+        .put_cas_bytes(Bytes::from_static(b"tiny"), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(put_err, StorageError::Conflict(_)),
+        "got {put_err:?}"
+    );
+
+    // GET 200 without Content-Length must fail with Http error instead of returning content_length=0
+    let get_res = store.open_range("sha256/ab/abcd", None).await;
+    assert!(matches!(get_res, Err(StorageError::Http(_))));
+
+    srv.abort();
 }

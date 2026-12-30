@@ -1,8 +1,7 @@
 use axum::body::Body;
 use axum::response::Response;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use pa_storage::{BlobStore, StorageError};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use pa_storage::{BlobStore, StorageError, format_content_disposition};
 
 use crate::error::{AppError, AppResult};
 
@@ -12,6 +11,8 @@ pub struct ServeBlobOptions<'a> {
     pub etag_sha256: Option<&'a str>,
     pub cache_control: &'a str,
     pub inline_filename: Option<&'a str>,
+    pub attachment: bool,
+    pub allow_public_cdn: bool,
     pub nosniff: bool,
     pub extra_headers: Vec<(HeaderName, String)>,
 }
@@ -53,8 +54,19 @@ pub async fn serve_blob_asset(
         return Ok(resp);
     }
 
+    let response_content_type = if opts.attachment {
+        Some(opts.content_type)
+    } else {
+        None
+    };
     if let Some(redirect_url) = blob_store
-        .redirect_download_url(opts.key, opts.inline_filename)
+        .redirect_download_url(
+            opts.key,
+            opts.inline_filename,
+            opts.attachment,
+            opts.allow_public_cdn,
+            response_content_type,
+        )
         .map_err(AppError::from)?
     {
         let mut resp = Response::new(Body::empty());
@@ -65,6 +77,13 @@ pub async fn serve_blob_asset(
             header::CACHE_CONTROL,
             opts.cache_control,
         );
+        if opts.nosniff {
+            insert_header(
+                resp.headers_mut(),
+                header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff",
+            );
+        }
         if let Some(etag) = quoted_etag.as_deref() {
             insert_header(resp.headers_mut(), header::ETAG, etag);
         }
@@ -110,12 +129,13 @@ pub async fn serve_blob_asset(
         insert_header(headers, header::ETAG, etag);
     }
     if let Some(fname) = opts.inline_filename {
-        let encoded = utf8_percent_encode(fname, NON_ALPHANUMERIC).to_string();
-        insert_header(
-            headers,
-            header::CONTENT_DISPOSITION,
-            &format!("inline; filename=\"{encoded}\""),
-        );
+        let disposition_kind = if opts.attachment {
+            "attachment"
+        } else {
+            "inline"
+        };
+        let header_val = format_content_disposition(disposition_kind, fname);
+        insert_header(headers, header::CONTENT_DISPOSITION, &header_val);
     }
     if opts.nosniff {
         insert_header(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");

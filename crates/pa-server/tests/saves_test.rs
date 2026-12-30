@@ -1448,8 +1448,17 @@ impl BlobStore for FaultInjectingBlobStore {
         &self,
         key: &str,
         inline_filename: Option<&str>,
+        attachment: bool,
+        allow_public_cdn: bool,
+        response_content_type: Option<&str>,
     ) -> Result<Option<String>, StorageError> {
-        self.inner.redirect_download_url(key, inline_filename)
+        self.inner.redirect_download_url(
+            key,
+            inline_filename,
+            attachment,
+            allow_public_cdn,
+            response_content_type,
+        )
     }
 }
 

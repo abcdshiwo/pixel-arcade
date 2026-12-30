@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -335,14 +336,74 @@ pub trait BlobStore: Send + Sync + 'static {
     fn redirect_download_url(
         &self,
         key: &str,
-        inline_filename: Option<&str>,
+        filename: Option<&str>,
+        attachment: bool,
+        allow_public_cdn: bool,
+        response_content_type: Option<&str>,
     ) -> Result<Option<String>, StorageError>;
+
+    /// Refreshes the modification timestamp of an existing object (used on CAS dedup hits so GC
+    /// grace windows count from the latest reference attempt).
+    async fn touch_key(&self, _key: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Returns the object's last modification time if supported and the object exists.
+    async fn key_mtime(&self, _key: &str) -> Result<Option<SystemTime>, StorageError> {
+        Ok(None)
+    }
+
+    /// Lists CAS files present on disk as `(sha256, mtime, size)`. Object stores without local
+    /// directory enumeration return an empty list.
+    async fn list_cas_files(&self) -> Result<Vec<(String, SystemTime, u64)>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists staging temp files (`.tmp/` or `S3_STAGING_DIR`) as `(path, mtime, size)`.
+    async fn list_temp_files(&self) -> Result<Vec<(PathBuf, SystemTime, u64)>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns the local filesystem path for `key` when backed by `LocalFsBlobStore`.
+    fn local_path(&self, _key: &str) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalFsBlobStore {
     root: PathBuf,
     saves_root: Option<PathBuf>,
+}
+
+async fn touch_file_mtime(path: &Path) -> Result<(), StorageError> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let file = std::fs::File::options().write(true).open(&owned)?;
+        file.set_modified(SystemTime::now())
+    })
+    .await
+    .map_err(|e| StorageError::Io(std::io::Error::other(format!("touch task join error: {e}"))))?
+    .map_err(StorageError::Io)
+}
+
+async fn scan_temp_dir(dir: &Path, out: &mut Vec<(PathBuf, SystemTime, u64)>) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        out.push((path, mtime, meta.len()));
+    }
 }
 
 impl LocalFsBlobStore {
@@ -378,8 +439,8 @@ impl LocalFsBlobStore {
         (self.root.as_path(), valid_key)
     }
 
-    fn assert_no_symlinks(base_root: &Path, subkey: &str) -> Result<PathBuf, StorageError> {
-        if let Ok(root_meta) = std::fs::symlink_metadata(base_root)
+    async fn assert_no_symlinks(base_root: &Path, subkey: &str) -> Result<PathBuf, StorageError> {
+        if let Ok(root_meta) = tokio::fs::symlink_metadata(base_root).await
             && root_meta.file_type().is_symlink()
         {
             return Err(StorageError::Validation(
@@ -390,7 +451,7 @@ impl LocalFsBlobStore {
         let mut cursor = base_root.to_path_buf();
         for seg in subkey.split('/') {
             cursor.push(seg);
-            match std::fs::symlink_metadata(&cursor) {
+            match tokio::fs::symlink_metadata(&cursor).await {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
                         return Err(StorageError::Validation(format!(
@@ -406,10 +467,10 @@ impl LocalFsBlobStore {
         Ok(cursor)
     }
 
-    fn resolve_key_path(&self, key: &str) -> Result<(PathBuf, PathBuf), StorageError> {
+    async fn resolve_key_path(&self, key: &str) -> Result<(PathBuf, PathBuf), StorageError> {
         let valid_key = validate_blob_key(key)?;
         let (base_root, subkey) = self.base_and_subkey(&valid_key);
-        let full_path = Self::assert_no_symlinks(base_root, subkey)?;
+        let full_path = Self::assert_no_symlinks(base_root, subkey).await?;
         Ok((base_root.to_path_buf(), full_path))
     }
 
@@ -420,7 +481,7 @@ impl LocalFsBlobStore {
         total_bytes: u64,
     ) -> Result<StoredCasBlob, StorageError> {
         let key = cas_key_for_sha256(&sha256)?;
-        let (_, target_path) = self.resolve_key_path(&key)?;
+        let (_, target_path) = self.resolve_key_path(&key).await?;
 
         match tokio::fs::symlink_metadata(&target_path).await {
             Ok(meta) => {
@@ -432,7 +493,10 @@ impl LocalFsBlobStore {
                     )));
                 }
                 if meta.len() == total_bytes {
-                    // Fast deduplication: discard temp file
+                    // Fast deduplication: refresh mtime so GC respects this active reference attempt
+                    if let Err(e) = touch_file_mtime(&target_path).await {
+                        tracing::warn!(path = %target_path.display(), error = %e, "failed to refresh CAS mtime on dedup hit");
+                    }
                     guard.cleanup().await;
                     return Ok(StoredCasBlob {
                         key,
@@ -458,7 +522,7 @@ impl LocalFsBlobStore {
             tokio::fs::create_dir_all(parent).await?;
         }
         // Re-verify no symlinks were introduced during directory creation
-        let _ = self.resolve_key_path(&key)?;
+        let _ = self.resolve_key_path(&key).await?;
 
         match tokio::fs::rename(&guard.path, &target_path).await {
             Ok(()) => {
@@ -477,6 +541,7 @@ impl LocalFsBlobStore {
                     && !meta.file_type().is_symlink()
                     && meta.len() == total_bytes
                 {
+                    let _ = touch_file_mtime(&target_path).await;
                     guard.cleanup().await;
                     return Ok(StoredCasBlob {
                         key,
@@ -536,7 +601,7 @@ impl BlobStore for LocalFsBlobStore {
         }
         let size = bytes.len() as u64;
         let key = cas_key_for_sha256(&actual_sha)?;
-        let (_, target_path) = self.resolve_key_path(&key)?;
+        let (_, target_path) = self.resolve_key_path(&key).await?;
 
         if let Ok(meta) = tokio::fs::symlink_metadata(&target_path).await {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -546,6 +611,9 @@ impl BlobStore for LocalFsBlobStore {
                 )));
             }
             if meta.len() == size {
+                if let Err(e) = touch_file_mtime(&target_path).await {
+                    tracing::warn!(path = %target_path.display(), error = %e, "failed to refresh CAS mtime on dedup hit");
+                }
                 return Ok(StoredCasBlob {
                     key,
                     sha256: actual_sha,
@@ -565,11 +633,11 @@ impl BlobStore for LocalFsBlobStore {
         bytes: Bytes,
         _content_type: Option<&str>,
     ) -> Result<u64, StorageError> {
-        let (base_root, target_path) = self.resolve_key_path(key)?;
+        let (base_root, target_path) = self.resolve_key_path(key).await?;
         if let Some(parent) = target_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let _ = self.resolve_key_path(key)?;
+        let _ = self.resolve_key_path(key).await?;
 
         let temp_dir = base_root.join(".tmp");
         tokio::fs::create_dir_all(&temp_dir).await?;
@@ -605,7 +673,7 @@ impl BlobStore for LocalFsBlobStore {
     }
 
     async fn get_keyed_bytes(&self, key: &str) -> Result<Option<Bytes>, StorageError> {
-        let (_, target_path) = self.resolve_key_path(key)?;
+        let (_, target_path) = self.resolve_key_path(key).await?;
         match tokio::fs::symlink_metadata(&target_path).await {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
@@ -627,7 +695,7 @@ impl BlobStore for LocalFsBlobStore {
     }
 
     async fn key_exists(&self, key: &str) -> Result<bool, StorageError> {
-        let (_, target_path) = self.resolve_key_path(key)?;
+        let (_, target_path) = self.resolve_key_path(key).await?;
         match tokio::fs::symlink_metadata(&target_path).await {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -644,7 +712,7 @@ impl BlobStore for LocalFsBlobStore {
     }
 
     async fn delete_key(&self, key: &str) -> Result<(), StorageError> {
-        let (_, target_path) = self.resolve_key_path(key)?;
+        let (_, target_path) = self.resolve_key_path(key).await?;
         let mut last_err = None;
         for attempt in 0..5 {
             match tokio::fs::remove_file(&target_path).await {
@@ -667,7 +735,7 @@ impl BlobStore for LocalFsBlobStore {
         key: &str,
         range_header: Option<&str>,
     ) -> Result<RangeSlice, StorageError> {
-        let (_, target_path) = self.resolve_key_path(key)?;
+        let (_, target_path) = self.resolve_key_path(key).await?;
         let meta = match tokio::fs::symlink_metadata(&target_path).await {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -736,10 +804,96 @@ impl BlobStore for LocalFsBlobStore {
     fn redirect_download_url(
         &self,
         key: &str,
-        _inline_filename: Option<&str>,
+        _filename: Option<&str>,
+        _attachment: bool,
+        _allow_public_cdn: bool,
+        _response_content_type: Option<&str>,
     ) -> Result<Option<String>, StorageError> {
         let _ = validate_blob_key(key)?;
         Ok(None)
+    }
+
+    async fn touch_key(&self, key: &str) -> Result<(), StorageError> {
+        let (_, target_path) = self.resolve_key_path(key).await?;
+        match tokio::fs::symlink_metadata(&target_path).await {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                touch_file_mtime(&target_path).await
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StorageError::Io(e)),
+        }
+    }
+
+    async fn key_mtime(&self, key: &str) -> Result<Option<SystemTime>, StorageError> {
+        let (_, target_path) = self.resolve_key_path(key).await?;
+        match tokio::fs::symlink_metadata(&target_path).await {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                Ok(meta.modified().ok())
+            }
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StorageError::Io(e)),
+        }
+    }
+
+    async fn list_cas_files(&self) -> Result<Vec<(String, SystemTime, u64)>, StorageError> {
+        let mut out = Vec::new();
+        let sha_root = self.root.join("sha256");
+        let Ok(mut prefixes) = tokio::fs::read_dir(&sha_root).await else {
+            return Ok(out);
+        };
+        while let Ok(Some(prefix_entry)) = prefixes.next_entry().await {
+            let prefix_path = prefix_entry.path();
+            let Ok(prefix_meta) = tokio::fs::symlink_metadata(&prefix_path).await else {
+                continue;
+            };
+            if prefix_meta.file_type().is_symlink() || !prefix_meta.is_dir() {
+                continue;
+            }
+            let Ok(mut files) = tokio::fs::read_dir(&prefix_path).await else {
+                continue;
+            };
+            while let Ok(Some(file_entry)) = files.next_entry().await {
+                let file_path = file_entry.path();
+                let Ok(file_meta) = tokio::fs::symlink_metadata(&file_path).await else {
+                    continue;
+                };
+                if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+                    continue;
+                }
+                let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if !pa_core::is_valid_sha256_hex(&lower) {
+                    continue;
+                }
+                if let Ok(mtime) = file_meta.modified() {
+                    out.push((lower, mtime, file_meta.len()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_temp_files(&self) -> Result<Vec<(PathBuf, SystemTime, u64)>, StorageError> {
+        let mut out = Vec::new();
+        scan_temp_dir(&self.root.join(".tmp"), &mut out).await;
+        if let Some(saves_root) = &self.saves_root {
+            scan_temp_dir(&saves_root.join(".tmp"), &mut out).await;
+        }
+        Ok(out)
+    }
+
+    fn local_path(&self, key: &str) -> Option<PathBuf> {
+        let valid_key = validate_blob_key(key).ok()?;
+        let (base_root, subkey) = self.base_and_subkey(&valid_key);
+        let mut cursor = base_root.to_path_buf();
+        for seg in subkey.split('/') {
+            cursor.push(seg);
+        }
+        Some(cursor)
     }
 }
 
@@ -762,6 +916,9 @@ impl S3BlobStore {
     ) -> Result<Self, StorageError> {
         config.validate()?;
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| StorageError::Http(format!("failed to build S3 HTTP client: {e}")))?;
         Ok(Self {
@@ -775,6 +932,10 @@ impl S3BlobStore {
         &self.config
     }
 
+    pub fn temp_dir(&self) -> &Path {
+        &self.temp_dir
+    }
+
     fn apply_signed_headers(
         mut builder: reqwest::RequestBuilder,
         signed: &crate::s3_sigv4::SignedS3Request,
@@ -785,7 +946,7 @@ impl S3BlobStore {
         builder
     }
 
-    async fn head_exists(&self, valid_key: &str) -> Result<bool, StorageError> {
+    async fn head_content_length(&self, valid_key: &str) -> Result<Option<u64>, StorageError> {
         let signed =
             self.config
                 .sign_request("HEAD", valid_key, EMPTY_PAYLOAD_SHA256, &[], Utc::now())?;
@@ -796,8 +957,20 @@ impl S3BlobStore {
             .map_err(|e| StorageError::Http(format!("S3 HEAD {valid_key} failed: {e}")))?;
 
         match resp.status() {
-            StatusCode::OK => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
+            StatusCode::OK => {
+                let len = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        StorageError::Http(format!(
+                            "S3 HEAD {valid_key} returned 200 without valid Content-Length header"
+                        ))
+                    })?;
+                Ok(Some(len))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
             status => Err(StorageError::Http(format!(
                 "S3 HEAD {valid_key} returned unexpected status {status}"
             ))),
@@ -853,17 +1026,22 @@ impl BlobStore for S3BlobStore {
             }
         };
 
-        match self.head_exists(&key).await {
-            Ok(true) => {
+        match self.head_content_length(&key).await {
+            Ok(Some(existing_len)) => {
                 guard.cleanup().await;
-                return Ok(StoredCasBlob {
-                    key,
-                    sha256,
-                    size: total_bytes,
-                    storage_backend: "s3",
-                });
+                if existing_len == total_bytes {
+                    return Ok(StoredCasBlob {
+                        key,
+                        sha256,
+                        size: total_bytes,
+                        storage_backend: "s3",
+                    });
+                }
+                return Err(StorageError::Conflict(format!(
+                    "existing S3 CAS blob {key} has unexpected size {existing_len} (expected {total_bytes})"
+                )));
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => {
                 guard.cleanup().await;
                 return Err(e);
@@ -950,13 +1128,18 @@ impl BlobStore for S3BlobStore {
         let size = bytes.len() as u64;
         let key = cas_key_for_sha256(&actual_sha)?;
 
-        if self.head_exists(&key).await? {
-            return Ok(StoredCasBlob {
-                key,
-                sha256: actual_sha,
-                size,
-                storage_backend: "s3",
-            });
+        if let Some(existing_len) = self.head_content_length(&key).await? {
+            if existing_len == size {
+                return Ok(StoredCasBlob {
+                    key,
+                    sha256: actual_sha,
+                    size,
+                    storage_backend: "s3",
+                });
+            }
+            return Err(StorageError::Conflict(format!(
+                "existing S3 CAS blob {key} has unexpected size {existing_len} (expected {size})"
+            )));
         }
 
         let len_str = size.to_string();
@@ -1055,7 +1238,7 @@ impl BlobStore for S3BlobStore {
 
     async fn key_exists(&self, key: &str) -> Result<bool, StorageError> {
         let valid_key = validate_blob_key(key)?;
-        self.head_exists(&valid_key).await
+        Ok(self.head_content_length(&valid_key).await?.is_some())
     }
 
     async fn delete_key(&self, key: &str) -> Result<(), StorageError> {
@@ -1152,7 +1335,11 @@ impl BlobStore for S3BlobStore {
                     .get(reqwest::header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .ok_or_else(|| {
+                        StorageError::Http(format!(
+                            "S3 GET {valid_key} 200 response missing valid Content-Length header"
+                        ))
+                    })?;
                 let end_inclusive = content_length.saturating_sub(1);
                 let stream: ByteStream =
                     Box::pin(resp.bytes_stream().map_err(std::io::Error::other));
@@ -1177,16 +1364,29 @@ impl BlobStore for S3BlobStore {
     fn redirect_download_url(
         &self,
         key: &str,
-        inline_filename: Option<&str>,
+        filename: Option<&str>,
+        attachment: bool,
+        allow_public_cdn: bool,
+        response_content_type: Option<&str>,
     ) -> Result<Option<String>, StorageError> {
         let valid_key = validate_blob_key(key)?;
-        if let Some(public_url) = self.config.public_object_url(&valid_key) {
+        if allow_public_cdn && let Some(public_url) = self.config.public_object_url(&valid_key) {
             return Ok(Some(public_url));
         }
-        let presigned = self
-            .config
-            .presign_get_url(&valid_key, inline_filename, Utc::now())?;
+        let presigned = self.config.presign_get_url_with_options(
+            &valid_key,
+            filename,
+            attachment,
+            response_content_type,
+            Utc::now(),
+        )?;
         Ok(Some(presigned))
+    }
+
+    async fn list_temp_files(&self) -> Result<Vec<(PathBuf, SystemTime, u64)>, StorageError> {
+        let mut out = Vec::new();
+        scan_temp_dir(&self.temp_dir, &mut out).await;
+        Ok(out)
     }
 }
 
@@ -1228,16 +1428,49 @@ pub fn create_blob_store_from_env() -> Result<Arc<dyn BlobStore>, StorageError> 
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            let presign_ttl_secs = std::env::var("S3_PRESIGN_TTL_SECONDS")
+            let presign_ttl_secs = match std::env::var("S3_PRESIGN_TTL_SECONDS")
                 .or_else(|_| std::env::var("S3_PRESIGN_TTL_SECS"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(3600);
+            {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        3600
+                    } else {
+                        trimmed
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| {
+                                StorageError::Validation(format!(
+                                    "invalid S3_PRESIGN_TTL_SECONDS '{trimmed}' (expected positive integer)"
+                                ))
+                            })?
+                    }
+                }
+                Err(_) => 3600,
+            };
 
-            let force_path_style = std::env::var("S3_FORCE_PATH_STYLE")
+            let force_path_style = match std::env::var("S3_FORCE_PATH_STYLE") {
+                Ok(raw) => {
+                    let trimmed = raw.trim().to_ascii_lowercase();
+                    match trimmed.as_str() {
+                        "" | "true" | "1" | "yes" | "on" => true,
+                        "false" | "0" | "no" | "off" => false,
+                        _ => {
+                            return Err(StorageError::Validation(format!(
+                                "invalid S3_FORCE_PATH_STYLE '{raw}' (expected boolean)"
+                            )));
+                        }
+                    }
+                }
+                Err(_) => true,
+            };
+
+            let staging_dir = std::env::var("S3_STAGING_DIR")
                 .ok()
-                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-                .unwrap_or(true);
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
 
             let config = S3Config {
                 endpoint,
@@ -1249,7 +1482,11 @@ pub fn create_blob_store_from_env() -> Result<Arc<dyn BlobStore>, StorageError> 
                 presign_ttl_secs,
                 force_path_style,
             };
-            Ok(Arc::new(S3BlobStore::new(config)?))
+            let store = match staging_dir {
+                Some(dir) => S3BlobStore::with_temp_dir(config, dir)?,
+                None => S3BlobStore::new(config)?,
+            };
+            Ok(Arc::new(store))
         }
         other => Err(StorageError::Validation(format!(
             "unsupported STORAGE_BACKEND '{other}' (expected 'local' or 's3')"
