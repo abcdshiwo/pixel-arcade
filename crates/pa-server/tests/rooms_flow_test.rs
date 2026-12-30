@@ -810,10 +810,16 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
         .await
         .unwrap();
     assert_eq!(alice_del.status(), StatusCode::OK);
-    assert_eq!(alice_del.json::<Value>().await.unwrap(), json!({ "ok": true }));
+    assert_eq!(
+        alice_del.json::<Value>().await.unwrap(),
+        json!({ "ok": true })
+    );
 
     let join_closed = client
-        .post(format!("{}/api/rooms/{verified_code}/join", harness.base_url))
+        .post(format!(
+            "{}/api/rooms/{verified_code}/join",
+            harness.base_url
+        ))
         .json(&json!({}))
         .send()
         .await
@@ -906,7 +912,11 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
     let host_join_body: Value = host_join.json().await.unwrap();
     assert_eq!(host_join_body["room"]["hasPassword"], true);
     assert_eq!(host_join_body["room"]["hostOnline"], false);
-    assert!(host_join_body["ticket"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        host_join_body["ticket"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
 
     // Admin also bypasses password on POST /join
     let admin_join = client
@@ -918,7 +928,11 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
         .unwrap();
     assert_eq!(admin_join.status(), StatusCode::OK);
     let admin_join_body: Value = admin_join.json().await.unwrap();
-    assert!(admin_join_body["ticket"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        admin_join_body["ticket"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
 
     // 2. Guest POST /join without password -> 401 room_password_required (attempt 1 of 3 for IP 198.51.100.7)
     let guest_no_pw = client
@@ -1004,7 +1018,12 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
             "code": "invalid_ticket",
         })
     );
-    expect_ws_close(&mut bad_ws, close_code::INVALID_TICKET, Some("ticket-required")).await;
+    expect_ws_close(
+        &mut bad_ws,
+        close_code::INVALID_TICKET,
+        Some("ticket-required"),
+    )
+    .await;
 
     // Guest WS with the valid ticket issued in step 4 connects successfully!
     let mut good_guest_ws = connect_ws(
@@ -1116,7 +1135,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
     let code_a = room_a["code"].as_str().unwrap().to_string();
 
     let mut tab_a = connect_ws(
-        &format!("{}/api/rooms/{code_a}/ws?clientId=tabA", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=tabA",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1140,7 +1162,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
 
     // Second tab of SAME account connects with ?clientId=tabB -> admin (2P) auto-claims P2!
     let mut tab_b = connect_ws(
-        &format!("{}/api/rooms/{code_a}/ws?clientId=tabB", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=tabB",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1300,7 +1325,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
 
     // Tab A refreshes with same ?clientId=tabA -> old tabA receives Close(4000, "superseded")
     let mut tab_a_refreshed = connect_ws(
-        &format!("{}/api/rooms/{code_a}/ws?clientId=tabA", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=tabA",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1495,7 +1523,10 @@ async fn public_rooms_alias_and_live_ws_room_closed_broadcast_on_delete() {
 
     // 2. Connect both Host and Guest (with ticket) over WS
     let mut host_ws = connect_ws(
-        &format!("{}/api/rooms/{code}/ws?clientId=host-c1", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=host-c1",
+            harness.ws_base_url
+        ),
         Some(&host_cookie),
     )
     .await;
@@ -1939,7 +1970,11 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     assert_eq!(qm_tier0_first["room"]["hostOnline"], true);
     assert_eq!(qm_tier0_first["room"]["p2Occupied"], false);
     assert_eq!(qm_tier0_first["room"]["hasVacantP2"], true);
-    assert!(qm_tier0_first["ticket"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        qm_tier0_first["ticket"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     let reserve_tok = qm_tier0_first["reserveToken"]
         .as_str()
         .expect("reserveToken")
@@ -2081,7 +2116,10 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
         .await
         .unwrap();
     assert_eq!(admin_qm.status(), StatusCode::OK);
-    assert_eq!(admin_qm.json::<Value>().await.unwrap()["room"]["code"], tier1_code);
+    assert_eq!(
+        admin_qm.json::<Value>().await.unwrap()["room"]["code"],
+        tier1_code
+    );
 
     let _ = full_host_ws.close(None).await;
     let _ = tier0_older_ws.close(None).await;
