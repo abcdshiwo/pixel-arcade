@@ -91,7 +91,7 @@
       type="button"
       data-testid="quick-load-button"
       aria-label="读档"
-      :disabled="controlsDisabled || effectiveStatus === 'loading'"
+      :disabled="controlsDisabled || effectiveStatus === 'loading' || effectiveStatus === 'waiting'"
       title="快速读取最近存档 (F8)"
       @click.stop="$emit('load-state')"
     >
@@ -184,6 +184,7 @@ onBeforeUnmount(() => {
 const effectiveStatus = computed(() => {
   if (
     props.status === 'loading'
+    || props.status === 'waiting'
     || props.status === 'playing'
     || props.status === 'paused'
     || props.status === 'password'
@@ -200,6 +201,7 @@ const controlsDisabled = computed(() => (
 
 const STATUS_MAP = {
   loading: { label: '加载中', title: '正在加载游戏' },
+  waiting: { label: '等待房主', title: '等待房主进入房间' },
   playing: { label: '运行中', title: '游戏运行中' },
   paused: { label: '已暂停', title: '已暂停' },
   password: { label: '需密码', title: '请输入房间密码' },
@@ -324,12 +326,14 @@ const badgeTextColor = computed(() => {
   background: #22D3EE;
   animation: led-pulse 1.1s ease-in-out infinite;
 }
+.playing-led.status-waiting,
 .playing-led.status-paused,
 .playing-led.status-password,
 .playing-led.paused {
   background: rgba(245, 158, 11, 0.22);
   color: #fcd34d;
 }
+.playing-led.status-waiting .led-dot,
 .playing-led.status-paused .led-dot,
 .playing-led.status-password .led-dot,
 .playing-led.paused .led-dot {

@@ -514,6 +514,14 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   assert.ok(guestWsUrls.length > 0, 'Guest opened room WebSocket')
   assert.ok(guestWsUrls.every((u) => u.includes('ticket=') && !u.includes('password=')), `Guest WS URLs must use ticket only: ${guestWsUrls.join(', ')}`)
 
+  // The open room panel must sit beside the game, never on top of it
+  for (const [name, page, stage] of [['host', hostPage, 'canvas.portal-canvas'], ['guest', guestPage, 'video.remote-video']]) {
+    const panel = page.locator('.room-panel')
+    await panel.waitFor({ state: 'visible', timeout: 5000 })
+    const [panelBox, stageBox] = [await panel.boundingBox(), await page.locator(stage).boundingBox()]
+    assert.ok(stageBox.x + stageBox.width <= panelBox.x, `${name} room panel covers the game`)
+  }
+
   // 12. Guest presses 2P A key ('k') -> reaches host emulator and turns host canvas RED!
   await guestPage.locator('video.remote-video').click({ position: { x: 40, y: 40 } })
   await guestPage.keyboard.down('k')
@@ -531,6 +539,7 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   await guestPage.waitForFunction(() => (
     document.body.textContent?.includes('房主已离开')
   ), null, { timeout: 10000 })
+  assert.match(await guestPage.locator('[data-testid="player-status-led"]').textContent() || '', /等待房主/)
 
   // 14. Verify quick-match reserves a vacant 2P seat and returns ticket + reserveToken on a fresh public room
   const qmHostRoomRes = await hostPage.evaluate(async (id) => {

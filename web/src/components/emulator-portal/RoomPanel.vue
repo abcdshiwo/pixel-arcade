@@ -590,7 +590,7 @@ onBeforeUnmount(() => {
   padding: 4px 10px;
   border-radius: 8px;
   border: 1px solid rgba(34, 211, 238, 0.65);
-  background: rgba(67, 56, 202, 0.6);
+  background: rgba(14, 116, 144, 0.6);
   color: #ECFEFF;
   font-size: 12px;
   font-weight: 600;
@@ -598,7 +598,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   cursor: pointer;
 }
-.rp-seat-btn:hover { background: rgba(67, 56, 202, 0.85); color: #fff; }
+.rp-seat-btn:hover { background: rgba(14, 116, 144, 0.85); color: #fff; }
 .rp-seat-btn.warn {
   border-color: rgba(251, 191, 36, 0.6);
   background: rgba(146, 64, 14, 0.65);

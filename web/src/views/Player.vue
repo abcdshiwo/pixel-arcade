@@ -1,5 +1,10 @@
 <template>
-  <main ref="playerRef" class="player-page" @click="onBackgroundClick">
+  <main
+    ref="playerRef"
+    class="player-page"
+    :class="{ 'has-room-panel': isRoomMode && showRoom }"
+    @click="onBackgroundClick"
+  >
     <GameOverlay
       :title="displayName"
       :title-en="displayNameEn"
@@ -793,7 +798,10 @@ const effectiveMuted = computed(() => (isGuestMode.value ? isMuted.value : audio
 const playerStatus = computed(() => {
   if (fatalError.value || roomClosed.value) return 'error'
   if (isRoomMode.value && roomPasswordRequired.value) return 'password'
-  if (isRoomMode.value && !isHostMode.value) return remoteStreamActive.value ? 'playing' : 'loading'
+  if (isRoomMode.value && !isHostMode.value) {
+    if (remoteStreamActive.value) return 'playing'
+    return signalMe.value && !hasHostInRoom.value ? 'waiting' : 'loading'
+  }
   if (!booted.value) return 'loading'
   return emulatorPaused.value ? 'paused' : 'playing'
 })
@@ -2388,6 +2396,11 @@ onBeforeUnmount(() => {
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
     overflow: hidden;
   }
+}
+
+/* The room panel floats at right: 16px / width: 332px. Reserve that space so chat never covers the game. */
+@media (min-width: 1000px) and (pointer: fine) {
+  .has-room-panel .emu-area { padding-right: 364px; }
 }
 
 .resume-banner {
