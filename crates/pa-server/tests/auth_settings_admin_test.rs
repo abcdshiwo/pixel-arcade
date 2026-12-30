@@ -84,8 +84,13 @@ impl TestHarness {
             admin_password: "admin-init-pw".to_string(),
             cookie_secure: CookieSecureMode::Auto,
             trust_proxy_headers: true,
+            trusted_proxy_hops: 1,
+            public_origin: None,
+            allowed_origins: Vec::new(),
             rate_limit_auth_per_min: 60,
             rate_limit_upload_per_min: 60,
+            rate_limit_download_per_min: 120,
+            request_timeout_secs: 30,
             max_upload_bytes: 64 * 1024 * 1024,
             max_state_bytes: 8 * 1024 * 1024,
             default_user_quota_bytes: 0,
@@ -218,7 +223,7 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(bad_reg.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_reg.json::<Value>().await.unwrap(),
-        json!({ "error": "用户名或密码格式不正确" })
+        json!({ "error": "用户名或密码格式不正确", "code": "bad_request" })
     );
 
     // Register valid user -> 200 + Set-Cookie + user payload
@@ -257,7 +262,7 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(dup_res.status(), StatusCode::CONFLICT);
     assert_eq!(
         dup_res.json::<Value>().await.unwrap(),
-        json!({ "error": "用户名已被占用" })
+        json!({ "error": "用户名已被占用", "code": "conflict" })
     );
 
     // /api/auth/me returns authenticated user
@@ -295,7 +300,7 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(wrong_pw.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         wrong_pw.json::<Value>().await.unwrap(),
-        json!({ "error": "当前密码不正确" })
+        json!({ "error": "当前密码不正确", "code": "unauthorized" })
     );
 
     let ok_pw = client
@@ -381,7 +386,7 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(bad_settings.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_settings.json::<Value>().await.unwrap(),
-        json!({ "error": "格式不正确" })
+        json!({ "error": "格式不正确", "code": "bad_request" })
     );
 
     let patch_settings = admin_client
@@ -432,7 +437,7 @@ async fn auth_lifecycle_and_registration_gate_contract() {
     assert_eq!(blocked_reg.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         blocked_reg.json::<Value>().await.unwrap(),
-        json!({ "error": "当前站点已关闭公开注册" })
+        json!({ "error": "当前站点已关闭公开注册", "code": "forbidden" })
     );
 
     h.cleanup().await;
@@ -629,7 +634,7 @@ async fn adaptive_secure_cookie_and_auth_token_bucket_rate_limiting() {
     );
     assert_eq!(
         throttled.json::<Value>().await.unwrap(),
-        json!({ "error": "请求过于频繁，请稍后再试" })
+        json!({ "error": "请求过于频繁，请稍后再试", "code": "rate_limited" })
     );
 
     // Independent IP is unaffected
@@ -939,7 +944,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
     assert_eq!(self_role.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         self_role.json::<Value>().await.unwrap(),
-        json!({ "error": "不能修改自己的角色" })
+        json!({ "error": "不能修改自己的角色", "code": "bad_request" })
     );
 
     let self_del = admin_client
@@ -950,7 +955,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
     assert_eq!(self_del.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         self_del.json::<Value>().await.unwrap(),
-        json!({ "error": "不能删除自己" })
+        json!({ "error": "不能删除自己", "code": "bad_request" })
     );
 
     // Empty PATCH body -> 400 {"error": "没有可修改的字段"}
@@ -963,7 +968,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
     assert_eq!(empty_patch.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         empty_patch.json::<Value>().await.unwrap(),
-        json!({ "error": "没有可修改的字段" })
+        json!({ "error": "没有可修改的字段", "code": "bad_request" })
     );
 
     // Prime Alice's Moka session cache entry before admin updates her quota
@@ -1089,7 +1094,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
     assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         del_again.json::<Value>().await.unwrap(),
-        json!({ "error": "not found" })
+        json!({ "error": "not found", "code": "not_found" })
     );
 
     // Alice's cached session is IMMEDIATELY invalidated!
@@ -1250,7 +1255,7 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
         );
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "not found" })
+            json!({ "error": "接口不存在", "code": "not_found" })
         );
     }
 
@@ -1436,7 +1441,7 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
     assert_eq!(self_disable.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         self_disable.json::<Value>().await.unwrap(),
-        json!({ "error": "不能禁用自己" })
+        json!({ "error": "不能禁用自己", "code": "bad_request" })
     );
 
     let disable_bob: Value = admin_client

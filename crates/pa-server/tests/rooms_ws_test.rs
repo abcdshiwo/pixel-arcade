@@ -458,7 +458,7 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     assert_eq!(unverified_res.status(), StatusCode::CONFLICT);
     assert_eq!(
         unverified_res.json::<Value>().await.unwrap(),
-        json!({ "error": "ROM 当前构建尚未通过验证" })
+        json!({ "error": "ROM 当前构建尚未通过验证", "code": "conflict" })
     );
 
     // 2. Private ROM owned by Alice cannot be used by Bob (403)
@@ -475,7 +475,7 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     assert_eq!(forbidden_rom_res.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         forbidden_rom_res.json::<Value>().await.unwrap(),
-        json!({ "error": "无权使用该 ROM" })
+        json!({ "error": "无权使用该 ROM", "code": "forbidden" })
     );
 
     // 3. Malformed JSON / invalid name returns 400 参数不合法
@@ -490,7 +490,7 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     assert_eq!(bad_body_res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_body_res.json::<Value>().await.unwrap(),
-        json!({ "error": "参数不合法" })
+        json!({ "error": "参数不合法", "code": "bad_request" })
     );
 
     // 4. Alice creates a PRIVATE room with her manual build -> 200 publicationMode = "manual"
@@ -617,7 +617,7 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     assert_eq!(locked_rom_res.status(), StatusCode::CONFLICT);
     assert_eq!(
         locked_rom_res.json::<Value>().await.unwrap(),
-        json!({ "error": "房间游戏和版本已锁定，请关闭后重新建房" })
+        json!({ "error": "房间游戏和版本已锁定，请关闭后重新建房", "code": "conflict" })
     );
 
     // Non-owner Bob cannot PATCH Alice's room -> 403
@@ -678,7 +678,7 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     assert_eq!(killswitch_create.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         killswitch_create.json::<Value>().await.unwrap(),
-        json!({ "error": "管理员已关闭对战功能" })
+        json!({ "error": "管理员已关闭对战功能", "code": "forbidden" })
     );
 
     let mut disabled_ws = connect_ws(
@@ -830,6 +830,7 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
         guest_no_pw.json::<Value>().await.unwrap(),
         json!({
             "error": "此房间需要密码",
+            "code": "unauthorized",
             "needsPassword": true,
         })
     );
@@ -847,6 +848,7 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
         guest_wrong_pw.json::<Value>().await.unwrap(),
         json!({
             "error": "密码不正确",
+            "code": "unauthorized",
             "needsPassword": true,
         })
     );
@@ -1426,7 +1428,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     assert_eq!(empty_qm.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         empty_qm.json::<Value>().await.unwrap(),
-        json!({ "error": "当前暂无可直接加入的公开房间，快去开一间吧" })
+        json!({ "error": "当前暂无可直接加入的公开房间，快去开一间吧", "code": "not_found" })
     );
 
     // 2. Private, password-protected, and closed public rooms are all excluded from quick-match
@@ -1852,7 +1854,7 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
     assert_eq!(disabled_qm.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         disabled_qm.json::<Value>().await.unwrap(),
-        json!({ "error": "管理员已关闭对战功能" })
+        json!({ "error": "管理员已关闭对战功能", "code": "forbidden" })
     );
 
     let admin_qm = client

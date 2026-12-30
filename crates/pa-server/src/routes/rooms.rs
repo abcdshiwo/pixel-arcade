@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::auth;
-use crate::cookie::extract_client_ip;
+use crate::cookie::extract_client_ip_with_hops;
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
@@ -786,8 +786,12 @@ async fn join_room(
 
     if let Some(hash) = &row.password_hash {
         if !is_host_or_admin {
-            let client_ip =
-                extract_client_ip(&headers, peer_ip, state.config().trust_proxy_headers);
+            let client_ip = extract_client_ip_with_hops(
+                &headers,
+                peer_ip,
+                state.config().trust_proxy_headers,
+                state.config().trusted_proxy_hops,
+            );
             if let Err(retry_after_secs) = state.inner.auth_limiter.check(&client_ip) {
                 return Err(AppError::RateLimited { retry_after_secs });
             }

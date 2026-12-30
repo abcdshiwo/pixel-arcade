@@ -587,7 +587,7 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     assert_eq!(stale_thumb_get.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         stale_thumb_get.json::<Value>().await.unwrap(),
-        json!({ "error": "无存档缩略图" })
+        json!({ "error": "无存档缩略图", "code": "not_found" })
     );
 
     // /slots must also report hasThumbnail: false for slot 2
@@ -674,7 +674,7 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     assert_eq!(get_deleted.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         get_deleted.json::<Value>().await.unwrap(),
-        json!({ "error": "无存档" })
+        json!({ "error": "无存档", "code": "not_found" })
     );
 
     // PUT thumbnail on deleted slot 2 returns 404 {"error":"请先保存该槽位状态再上传缩略图"}
@@ -692,7 +692,7 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     assert_eq!(thumb_on_deleted.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         thumb_on_deleted.json::<Value>().await.unwrap(),
-        json!({ "error": "请先保存该槽位状态再上传缩略图" })
+        json!({ "error": "请先保存该槽位状态再上传缩略图", "code": "not_found" })
     );
 
     // 8. Re-save revival: POST slot 2 again revives the soft-deleted row (same unique row id, status = 1)!
@@ -746,7 +746,7 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     assert_eq!(get_missing_blob.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         get_missing_blob.json::<Value>().await.unwrap(),
-        json!({ "error": "存档文件缺失" })
+        json!({ "error": "存档文件缺失", "code": "not_found" })
     );
 
     let slots_missing_filtered: Value = h
@@ -934,7 +934,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "unauthorized" })
+            json!({ "error": "unauthorized", "code": "unauthorized" })
         );
     }
 
@@ -953,7 +953,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "缺少有效的 buildId" })
+            json!({ "error": "缺少有效的 buildId", "code": "bad_request" })
         );
     }
 
@@ -973,7 +973,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "无效的存档槽位" })
+            json!({ "error": "无效的存档槽位", "code": "bad_request" })
         );
     }
 
@@ -995,7 +995,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "无效的存档槽位" })
+            json!({ "error": "无效的存档槽位", "code": "bad_request" })
         );
     }
 
@@ -1014,7 +1014,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
     assert_eq!(empty_save.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         empty_save.json::<Value>().await.unwrap(),
-        json!({ "error": "空存档" })
+        json!({ "error": "空存档", "code": "bad_request" })
     );
 
     // Save valid slot 0 first, then send non-PNG magic to PUT /thumbnail
@@ -1050,7 +1050,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(bad_png_res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             bad_png_res.json::<Value>().await.unwrap(),
-            json!({ "error": "缩略图必须为有效的 PNG 图像" })
+            json!({ "error": "缩略图必须为有效的 PNG 图像", "code": "bad_request" })
         );
     }
 
@@ -1069,7 +1069,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
     assert_eq!(forbidden_res.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         forbidden_res.json::<Value>().await.unwrap(),
-        json!({ "error": "无权为该 ROM 存档" })
+        json!({ "error": "无权为该 ROM 存档", "code": "forbidden" })
     );
 
     let admin_allowed = h
@@ -1099,7 +1099,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
     assert_eq!(missing_rom.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         missing_rom.json::<Value>().await.unwrap(),
-        json!({ "error": "ROM 不存在" })
+        json!({ "error": "ROM 不存在", "code": "not_found" })
     );
 
     // 7. 409 Conflict: buildId belongs to another ROM or does not exist
@@ -1118,7 +1118,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
         assert_eq!(
             conflict_res.json::<Value>().await.unwrap(),
-            json!({ "error": "构建与 ROM 不匹配" })
+            json!({ "error": "构建与 ROM 不匹配", "code": "conflict" })
         );
     }
 
@@ -1138,7 +1138,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
     assert_eq!(state_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         state_413.json::<Value>().await.unwrap(),
-        json!({ "error": "存档超过 1MB" })
+        json!({ "error": "存档超过 1MB", "code": "payload_too_large" })
     );
 
     let mut oversized_png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -1157,7 +1157,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
     assert_eq!(thumb_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         thumb_413.json::<Value>().await.unwrap(),
-        json!({ "error": "缩略图超过 2MB 上限" })
+        json!({ "error": "缩略图超过 2MB 上限", "code": "payload_too_large" })
     );
 
     h.cleanup().await;

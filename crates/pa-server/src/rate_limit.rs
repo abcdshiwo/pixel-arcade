@@ -1,8 +1,11 @@
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
 const TOKEN_EPSILON: f64 = 1e-12;
+pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
+const FULL_PRUNE_COOLDOWN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct TokenBucket {
@@ -15,7 +18,9 @@ pub struct KeyedRateLimiter {
     buckets: DashMap<String, TokenBucket>,
     capacity: f64,
     refill_per_sec: f64,
+    max_entries: usize,
     enabled: bool,
+    last_cap_prune: Arc<Mutex<Option<Instant>>>,
 }
 
 impl KeyedRateLimiter {
@@ -24,12 +29,18 @@ impl KeyedRateLimiter {
     }
 
     pub fn with_burst(per_minute: u32, burst: u32) -> Self {
+        Self::with_burst_and_max_entries(per_minute, burst, DEFAULT_MAX_ENTRIES)
+    }
+
+    pub fn with_burst_and_max_entries(per_minute: u32, burst: u32, max_entries: usize) -> Self {
         if per_minute == 0 {
             return Self {
                 buckets: DashMap::new(),
                 capacity: 0.0,
                 refill_per_sec: 0.0,
+                max_entries,
                 enabled: false,
+                last_cap_prune: Arc::new(Mutex::new(None)),
             };
         }
 
@@ -39,7 +50,9 @@ impl KeyedRateLimiter {
             buckets: DashMap::new(),
             capacity,
             refill_per_sec,
+            max_entries: max_entries.max(1),
             enabled: true,
+            last_cap_prune: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -57,6 +70,10 @@ impl KeyedRateLimiter {
 
     pub fn refill_per_sec(&self) -> f64 {
         self.refill_per_sec
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     pub fn len(&self) -> usize {
@@ -80,6 +97,15 @@ impl KeyedRateLimiter {
             return self.consume(&mut bucket, now);
         }
 
+        // Enforce upper bound before allocating a new bucket entry.
+        if self.buckets.len() >= self.max_entries {
+            self.try_prune_refilled_at(now);
+            if self.buckets.len() >= self.max_entries {
+                // Fail closed so a flood of random keys cannot exhaust memory or evict active penalties.
+                return Err(1);
+            }
+        }
+
         let mut entry = self
             .buckets
             .entry(key.to_string())
@@ -97,6 +123,33 @@ impl KeyedRateLimiter {
     pub fn prune_idle_at(&self, max_idle: Duration, now: Instant) {
         self.buckets
             .retain(|_, bucket| now.saturating_duration_since(bucket.last_updated) < max_idle);
+    }
+
+    fn try_prune_refilled_at(&self, now: Instant) {
+        let should_prune = {
+            let mut guard = self
+                .last_cap_prune
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some(last) if now.saturating_duration_since(last) < FULL_PRUNE_COOLDOWN => false,
+                _ => {
+                    *guard = Some(now);
+                    true
+                }
+            }
+        };
+        if !should_prune {
+            return;
+        }
+        // Only remove buckets that have refilled back to full capacity (no active penalty).
+        self.buckets.retain(|_, bucket| {
+            let elapsed_secs = now
+                .saturating_duration_since(bucket.last_updated)
+                .as_secs_f64();
+            let projected = (bucket.tokens + elapsed_secs * self.refill_per_sec).min(self.capacity);
+            projected + TOKEN_EPSILON < self.capacity
+        });
     }
 
     fn consume(&self, bucket: &mut TokenBucket, now: Instant) -> Result<(), u64> {
@@ -196,5 +249,32 @@ mod tests {
         // prune_idle(Duration::ZERO) evicts everything
         limiter.prune_idle(Duration::ZERO);
         assert!(limiter.is_empty());
+    }
+
+    #[test]
+    fn enforces_max_entries_and_reclaims_refilled_buckets_only() {
+        // 60 req/min = 1 token/sec, burst 2, max 3 entries
+        let limiter = KeyedRateLimiter::with_burst_and_max_entries(60, 2, 3);
+        let t0 = Instant::now();
+        assert_eq!(limiter.check_at("k1", t0), Ok(()));
+        assert_eq!(limiter.check_at("k2", t0), Ok(()));
+        assert_eq!(limiter.check_at("k3", t0), Ok(()));
+        assert_eq!(limiter.len(), 3);
+
+        // New key rejected while all 3 buckets are actively consumed
+        assert_eq!(limiter.check_at("k4", t0), Err(1));
+        assert_eq!(limiter.len(), 3);
+
+        // Existing tracked keys still work normally
+        assert_eq!(limiter.check_at("k1", t0), Ok(()));
+        assert_eq!(limiter.check_at("k1", t0), Err(1));
+
+        // After 1s, k2 and k3 have refilled back to full capacity (2 tokens), while k1 only has 1 token.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(limiter.check_at("k4", t1), Ok(()));
+        // k1 must still be retained with its partial token balance (not evicted)
+        assert_eq!(limiter.len(), 2);
+        assert_eq!(limiter.check_at("k1", t1), Ok(()));
+        assert_eq!(limiter.check_at("k1", t1), Err(1));
     }
 }

@@ -54,16 +54,37 @@ pub async fn connect_pool(
     database_url: &str,
     max_connections: u32,
 ) -> Result<PgPool, StorageError> {
+    connect_pool_with_statement_timeout(database_url, max_connections, None).await
+}
+
+/// Connects to PostgreSQL 17 with hardened pool timeouts and an optional per-session `statement_timeout`.
+pub async fn connect_pool_with_statement_timeout(
+    database_url: &str,
+    max_connections: u32,
+    statement_timeout: Option<Duration>,
+) -> Result<PgPool, StorageError> {
     if database_url.trim().is_empty() {
         return Err(StorageError::Validation(
             "database_url must be non-empty".into(),
         ));
     }
-    let pool = PgPoolOptions::new()
+    let mut opts = PgPoolOptions::new()
         .max_connections(max_connections.max(1))
         .acquire_timeout(Duration::from_secs(15))
-        .connect(database_url)
-        .await?;
+        .idle_timeout(Duration::from_secs(300))
+        .max_lifetime(Duration::from_secs(1800));
+    if let Some(timeout) = statement_timeout {
+        let timeout_ms = timeout.as_millis().max(1);
+        let stmt = format!("SET statement_timeout = {timeout_ms}");
+        opts = opts.after_connect(move |conn, _meta| {
+            let stmt = stmt.clone();
+            Box::pin(async move {
+                sqlx::query(&stmt).execute(conn).await?;
+                Ok(())
+            })
+        });
+    }
+    let pool = opts.connect(database_url).await?;
     Ok(pool)
 }
 
