@@ -1472,8 +1472,8 @@ async function promptHostRoomExit({ navigate = true } = {}) {
   try {
     const others = guestCount.value
     const message = others > 0
-      ? `房间里还有 ${others} 位朋友，离开会影响他们的游玩。\n暂时离开：保留房间，超过 10 分钟会自动关闭，回来可从联机大厅「我的房间」继续。\n关闭房间：立即结束房间，所有朋友都会被请出。`
-      : '暂时离开：保留房间，超过 10 分钟会自动关闭，回来可从联机大厅「我的房间」继续。\n关闭房间：立即结束房间。'
+      ? `房间里还有 ${others} 位朋友，离开会影响他们的游玩。\n暂时离开：保留房间，超过 10 分钟会自动关闭，回来可从联机大厅「我当房主的房间」继续。\n关闭房间：立即结束房间，所有朋友都会被请出。`
+      : '暂时离开：保留房间，超过 10 分钟会自动关闭，回来可从联机大厅「我当房主的房间」继续。\n关闭房间：立即结束房间。'
     const action = await dialog.confirm({
       title: '离开房间',
       message,

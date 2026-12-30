@@ -344,7 +344,7 @@ describe('ft-leave host room exit flow', () => {
     expect(dialog).not.toBeNull()
     expect(dialog.textContent).toContain('2 位朋友')
     expect(dialog.textContent).toContain('10 分钟')
-    expect(dialog.textContent).toContain('我的房间')
+    expect(dialog.textContent).toContain('我当房主的房间')
     expect(document.querySelector('[data-testid="global-dialog-secondary"]').textContent.trim()).toBe('关闭房间')
     expect(document.querySelector('[data-testid="global-dialog-confirm"]').textContent.trim()).toBe('暂时离开')
     expect(document.querySelector('[data-testid="global-dialog-cancel"]').textContent.trim()).toBe('取消')
@@ -370,7 +370,7 @@ describe('ft-leave host room exit flow', () => {
 
     const dialog = document.querySelector('[data-testid="global-dialog"]')
     expect(dialog.textContent).toContain('10 分钟')
-    expect(dialog.textContent).toContain('我的房间')
+    expect(dialog.textContent).toContain('我当房主的房间')
     expect(dialog.textContent).not.toContain('0 位朋友')
     expect(dialog.textContent).not.toContain('会影响')
 
