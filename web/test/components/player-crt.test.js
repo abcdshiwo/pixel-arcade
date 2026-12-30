@@ -564,6 +564,7 @@ describe('Player arcade CRT behavior', () => {
   test('shows the catalog Chinese title and exact English title in the player toolbar', async () => {
     const rom = makeRom()
     rom.title = "The King of Fighters '97 (NGM-2320)"
+    rom.localizedTitle = { zh: '拳皇 97（NGM-2320）', en: "The King of Fighters '97 (NGM-2320)" }
     rom.coreName = 'fbneo'
     rom.setName = 'kof97'
     rom.setNameNormalized = 'kof97'

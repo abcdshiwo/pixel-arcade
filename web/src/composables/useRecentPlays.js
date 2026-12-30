@@ -1,5 +1,6 @@
 import { ref, computed, watch } from 'vue'
 import { useAuth } from './useAuth.js'
+import { safeGetItem, safeSetItem } from '../utils/safeStorage.js'
 
 export const MAX_RECENT_PLAYS = 24
 
@@ -40,24 +41,21 @@ const memoryStore = new Map()
 
 function readStored(userId) {
   const key = storageKey(userId)
-  try {
-    if (typeof localStorage?.getItem === 'function') {
-      const raw = localStorage.getItem(key)
-      if (!raw) return []
+  const raw = safeGetItem('local', key, null)
+  if (raw !== null) {
+    try {
       return normalizeRecentEntries(JSON.parse(raw))
+    } catch {
+      return []
     }
-  } catch {}
+  }
   return normalizeRecentEntries(memoryStore.get(key) || [])
 }
 
 function writeStored(userId, entries) {
   const key = storageKey(userId)
   memoryStore.set(key, entries)
-  try {
-    if (typeof localStorage?.setItem === 'function') {
-      localStorage.setItem(key, JSON.stringify(entries))
-    }
-  } catch {}
+  safeSetItem('local', key, JSON.stringify(entries))
 }
 
 export function useRecentPlays() {
@@ -83,6 +81,19 @@ export function useRecentPlays() {
     writeStored(activeUserId.value, next)
   }
 
+  function removeRecentIds(ids) {
+    const removeSet = new Set(
+      (Array.isArray(ids) ? ids : [])
+        .map((id) => Number(id))
+        .filter((id) => Number.isInteger(id) && id > 0),
+    )
+    if (!removeSet.size) return
+    const next = recentEntries.value.filter((entry) => !removeSet.has(entry.romId))
+    if (next.length === recentEntries.value.length) return
+    recentEntries.value = next
+    writeStored(activeUserId.value, next)
+  }
+
   function clearRecentPlays() {
     recentEntries.value = []
     writeStored(activeUserId.value, [])
@@ -95,6 +106,7 @@ export function useRecentPlays() {
     recentIds,
     refreshRecentPlays,
     recordRecentPlay,
+    removeRecentIds,
     clearRecentPlays,
   }
 }

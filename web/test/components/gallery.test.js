@@ -5,18 +5,29 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 const harness = vi.hoisted(() => ({
   api: {
     romsPublic: vi.fn(),
+    romsFavorites: vi.fn(),
     romFavorite: vi.fn(),
     romUnfavorite: vi.fn(),
+    roomsPublic: vi.fn(),
+    roomCreate: vi.fn(),
   },
   auth: null,
   route: null,
   routerPush: vi.fn(),
+  routerReplace: vi.fn(() => Promise.resolve()),
   settings: null,
+  dialogConfirm: vi.fn(() => Promise.resolve(true)),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastInfo: vi.fn(),
 }))
 
 vi.mock('vue-router', () => ({
   useRoute: () => harness.route,
-  useRouter: () => ({ push: harness.routerPush }),
+  useRouter: () => ({
+    push: harness.routerPush,
+    replace: harness.routerReplace,
+  }),
 }))
 
 vi.mock('../../src/api/client.js', () => ({ api: harness.api }))
@@ -27,6 +38,19 @@ vi.mock('../../src/composables/useAuth.js', () => ({
 
 vi.mock('../../src/composables/useSettings.js', () => ({
   useSettings: () => ({ settings: harness.settings }),
+}))
+
+vi.mock('../../src/composables/useDialog.js', () => ({
+  useDialog: () => ({
+    confirm: harness.dialogConfirm,
+    alert: vi.fn(() => Promise.resolve()),
+    prompt: vi.fn(() => Promise.resolve(null)),
+  }),
+  useToast: () => ({
+    error: harness.toastError,
+    success: harness.toastSuccess,
+    info: harness.toastInfo,
+  }),
 }))
 
 vi.mock('../../src/components/AppHeader.vue', () => ({
@@ -46,6 +70,7 @@ function makeRom(overrides = {}) {
   return {
     id,
     title: `游戏 ${id}`,
+    localizedTitle: null,
     platform: 'arcade',
     hardwareFamily: null,
     setName,
@@ -55,14 +80,12 @@ function makeRom(overrides = {}) {
     parentRomId: null,
     versionLabel: 'Original',
     coreName: 'fbneo',
-    coreVersion: '1.0.0',
     archiveLayout: 'standalone',
     thumbnailUrl: `/api/roms/${id}/thumbnail?v=${HASH}`,
-    thumbnailMatchKind: 'exact',
-    thumbnailSourceSetName: setName,
     isPublic: true,
     isFavorite: false,
     versionCount: 0,
+    createdAt: '2026-01-01T00:00:00Z',
     ...overrides,
   }
 }
@@ -72,11 +95,11 @@ function galleryRows() {
     makeRom({
       id: 1,
       title: "The King of Fighters '97 (NGM-2320)",
+      localizedTitle: { zh: '拳皇 97', en: "The King of Fighters '97 (NGM-2320)" },
       setName: 'kof97',
       hardwareFamily: 'Neo Geo MVS',
       versionLabel: 'Original',
       thumbnailMatchKind: 'exact',
-      thumbnailSourceSetName: 'kof97',
     }),
     makeRom({
       id: 2,
@@ -88,7 +111,6 @@ function galleryRows() {
       coreName: 'mame2003_plus',
       coreVersion: '62c7089',
       thumbnailMatchKind: 'alias',
-      thumbnailSourceSetName: 'mslug',
       versionCount: 3,
     }),
     makeRom({
@@ -101,7 +123,6 @@ function galleryRows() {
       datParentSetName: 'sf2',
       archiveLayout: 'split',
       thumbnailMatchKind: 'parent',
-      thumbnailSourceSetName: 'sf2',
     }),
     makeRom({
       id: 4,
@@ -110,7 +131,6 @@ function galleryRows() {
       variantKind: 'official',
       versionLabel: 'World',
       thumbnailMatchKind: 'source_reference',
-      thumbnailSourceSetName: 'kov',
     }),
     makeRom({
       id: 5,
@@ -119,16 +139,51 @@ function galleryRows() {
       variantKind: null,
       versionLabel: null,
       thumbnailUrl: null,
-      thumbnailMatchKind: null,
-      thumbnailSourceSetName: null,
     }),
   ]
 }
 
-async function mountGallery(rows = galleryRows(), { authed = true, guestPlayEnabled = true } = {}) {
-  harness.auth = { isAuthed: ref(authed) }
-  harness.settings = ref({ guestPlayEnabled })
-  harness.api.romsPublic.mockResolvedValue({ roms: rows })
+function defaultFacets(rows) {
+  const platCounts = new Map()
+  const coreCounts = new Map()
+  for (const r of rows) {
+    if (r.platform) platCounts.set(r.platform, (platCounts.get(r.platform) || 0) + 1)
+    if (r.coreName) coreCounts.set(r.coreName, (coreCounts.get(r.coreName) || 0) + 1)
+  }
+  return {
+    platforms: [...platCounts.entries()].map(([id, count]) => ({ id, count })),
+    cores: [...coreCounts.entries()].map(([name, count]) => ({ name, count })),
+  }
+}
+
+async function mountGallery(rows = galleryRows(), {
+  authed = true,
+  user = authed ? { id: 1, username: 'alice', role: 'user' } : null,
+  guestPlayEnabled = true,
+  siteSubtitle = '打开浏览器就能和朋友一起玩经典游戏',
+  facets = defaultFacets(rows),
+  hasMore = false,
+  total = rows.length,
+} = {}) {
+  harness.auth = { isAuthed: ref(authed), user: ref(user) }
+  harness.settings = ref({ guestPlayEnabled, netplayEnabled: true, registrationEnabled: true, siteSubtitle })
+  harness.api.romsPublic.mockResolvedValue({
+    roms: rows,
+    total,
+    page: 1,
+    limit: 24,
+    hasMore,
+    facets,
+  })
+  harness.api.romsFavorites.mockResolvedValue({
+    roms: rows.filter((r) => r.isFavorite),
+    total: rows.filter((r) => r.isFavorite).length,
+    page: 1,
+    limit: 24,
+    hasMore: false,
+  })
+  harness.api.roomsPublic.mockResolvedValue({ rooms: [] })
+
   const wrapper = mount(Gallery, {
     global: {
       stubs: { RouterLink: RouterLinkStub },
@@ -145,22 +200,27 @@ function card(wrapper, id) {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  harness.route = reactive({ name: 'Gallery', meta: {} })
+  harness.route = reactive({ name: 'Gallery', meta: {}, query: {} })
   harness.api.romFavorite.mockResolvedValue({ ok: true })
   harness.api.romUnfavorite.mockResolvedValue({ ok: true })
+  harness.dialogConfirm.mockResolvedValue(true)
 })
 
 afterEach(() => {
   while (wrappers.length) wrappers.pop().unmount()
 })
 
-describe('CRT gallery', () => {
+describe('Gallery', () => {
   test('scopes the arcade shell theme to the Gallery route', async () => {
+    harness.auth = { isAuthed: ref(false), user: ref(null) }
+    harness.settings = ref({ guestPlayEnabled: true, netplayEnabled: true })
     const wrapper = mount(App, {
       global: {
         stubs: {
           AppHeader: true,
           RouterView: true,
+          DialogHost: true,
+          ToastHost: true,
         },
       },
     })
@@ -172,158 +232,196 @@ describe('CRT gallery', () => {
     expect(wrapper.get('.app-shell').classes()).not.toContain('app-shell--gallery')
   })
 
-  test('renders every API variant as an independently playable metadata card', async () => {
+  test('renders site intro, localized titles, friendly badges, and hides empty placeholders', async () => {
     const wrapper = await mountGallery()
 
+    expect(wrapper.get('[data-testid="gallery-subtitle"]').text()).toBe('打开浏览器就能和朋友一起玩经典游戏')
     expect(wrapper.findAll('.game-card')).toHaveLength(5)
-    const hack = card(wrapper, 2)
-    expect(hack.get('.game-title').text()).toBe('合金弹头 Plus')
-    expect(hack.get('.game-set').text()).toContain('mslugps')
-    expect(hack.get('.game-version').text()).toContain('Plus Edition')
-    expect(hack.get('.game-core').text()).toContain('mame2003_plus')
-    expect(hack.get('.game-core').text()).toContain('62c7089')
-    expect(hack.get('.game-hardware').text()).toContain('Neo Geo MVS')
-    expect(hack.get('.variant-badge').text()).toBe('HACK')
 
-    const cloneBadges = card(wrapper, 3).findAll('.variant-badge').map((badge) => badge.text())
-    expect(cloneBadges).toEqual(['BOOTLEG', 'CLONE'])
-
-    const unclassified = card(wrapper, 5)
-    expect(unclassified.get('.game-version').text()).toBe('未标注')
-    expect(unclassified.get('.variant-badge').text()).toBe('未分类')
-
-    await hack.trigger('click')
-    expect(harness.routerPush).toHaveBeenCalledWith('/play/2')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-  })
-
-  test('renders catalog Chinese titles with searchable exact English subtitles', async () => {
-    const wrapper = await mountGallery()
     const kof = card(wrapper, 1)
-
-    expect(kof.get('.game-title').text()).toContain('拳皇 97')
+    expect(kof.get('.game-title').text()).toBe('拳皇 97')
     expect(kof.get('.game-title-en').text()).toBe("The King of Fighters '97 (NGM-2320)")
     expect(kof.attributes('aria-label')).toContain('拳皇 97')
-    expect(kof.attributes('aria-label')).toContain("The King of Fighters '97")
-    expect(kof.get('img').attributes('alt')).toContain('拳皇 97')
-    expect(kof.get('img').attributes('alt')).toContain("The King of Fighters '97")
-    expect(kof.get('.favorite-button').attributes('aria-label')).toContain('拳皇 97')
-    expect(kof.get('.favorite-button').attributes('aria-label')).toContain("The King of Fighters '97")
-    expect(kof.get('.favorite-button').attributes('title')).toContain('拳皇 97')
-    expect(kof.get('.favorite-button').attributes('title')).toContain("The King of Fighters '97")
+    expect(kof.get('img').attributes('width')).toBe('320')
+    expect(kof.get('img').attributes('height')).toBe('240')
 
-    const search = wrapper.get('input[aria-label="搜索游戏"]')
-    for (const term of ['拳皇 97', '拳皇97', "The King of Fighters '97", 'kof97']) {
-      await search.setValue(term)
+    const hack = card(wrapper, 2)
+    expect(hack.get('.variant-badge').text()).toBe('改版')
+
+    const cloneBadges = card(wrapper, 3).findAll('.variant-badge').map((b) => b.text())
+    expect(cloneBadges).toEqual(['复刻', '分支版'])
+
+    const noMeta = card(wrapper, 5)
+    expect(noMeta.find('.variant-badge').exists()).toBe(false)
+    expect(noMeta.get('.thumbnail-fallback').text()).toContain('暂无封面')
+  })
+
+  test('hides unknown thumbnail evidence badge when thumbnailMatchKind is omitted', async () => {
+    const wrapper = await mountGallery([
+      makeRom({ id: 10, title: '标准卡片' }),
+    ])
+    const item = card(wrapper, 10)
+    expect(item.find('img').exists()).toBe(true)
+    expect(item.find('.thumbnail-evidence').exists()).toBe(false)
+  })
+
+  test('shows error state with retry button instead of empty state when loading fails', async () => {
+    harness.auth = { isAuthed: ref(true), user: ref({ id: 1, username: 'alice' }) }
+    harness.settings = ref({ guestPlayEnabled: true, netplayEnabled: true })
+    harness.api.roomsPublic.mockResolvedValue({ rooms: [] })
+    harness.api.romsFavorites.mockResolvedValue({ roms: [], total: 0, page: 1, limit: 1, hasMore: false })
+
+    const netErr = Object.assign(new Error('网络连接失败'), { code: 'network_error', status: 0 })
+    harness.api.romsPublic.mockRejectedValueOnce(netErr)
+
+    const wrapper = mount(Gallery, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    wrappers.push(wrapper)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="gallery-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="gallery-empty"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="gallery-error"]').text()).toContain('网络连接失败')
+
+    harness.api.romsPublic.mockResolvedValueOnce({
+      roms: [makeRom({ id: 1, title: '恢复的游戏' })],
+      total: 1,
+      page: 1,
+      limit: 24,
+      hasMore: false,
+      facets: { platforms: [{ id: 'arcade', count: 1 }], cores: [{ name: 'fbneo', count: 1 }] },
+    })
+    await wrapper.get('[data-testid="gallery-retry-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="gallery-error"]').exists()).toBe(false)
+    expect(wrapper.findAll('.game-card')).toHaveLength(1)
+  })
+
+  test('supports server pagination load-more and debounced server search', async () => {
+    vi.useFakeTimers()
+    try {
+      const page1 = [makeRom({ id: 1, title: '第一页游戏' })]
+      const page2 = [makeRom({ id: 2, title: '第二页游戏' })]
+      const wrapper = await mountGallery(page1, { hasMore: true, total: 2 })
+
+      const loadMoreBtn = wrapper.get('[data-testid="load-more-btn"]')
+      expect(loadMoreBtn.text()).toContain('加载更多')
+
+      harness.api.romsPublic.mockResolvedValueOnce({
+        roms: page2,
+        total: 2,
+        page: 2,
+        limit: 24,
+        hasMore: false,
+      })
+      await loadMoreBtn.trigger('click')
+      await flushPromises()
+      expect(harness.api.romsPublic).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 2, limit: 24, sort: 'new' }),
+        expect.any(Object),
+      )
+      expect(wrapper.findAll('.game-card')).toHaveLength(2)
+      expect(wrapper.find('[data-testid="load-more-btn"]').exists()).toBe(false)
+
+      // Search input is debounced
+      const beforeSearchCalls = harness.api.romsPublic.mock.calls.length
+      harness.api.romsPublic.mockResolvedValueOnce({
+        roms: [makeRom({ id: 9, title: '魂斗罗' })],
+        total: 1,
+        page: 1,
+        limit: 24,
+        hasMore: false,
+        facets: { platforms: [{ id: 'nes', count: 1 }], cores: [{ name: 'fceumm', count: 1 }] },
+      })
+      await wrapper.get('input[aria-label="搜索游戏"]').setValue('魂斗罗')
+      expect(harness.api.romsPublic.mock.calls.length).toBe(beforeSearchCalls)
+
+      vi.advanceTimersByTime(300)
+      await flushPromises()
+      expect(harness.api.romsPublic).toHaveBeenLastCalledWith(
+        expect.objectContaining({ q: '魂斗罗', page: 1, limit: 24, facets: true }),
+        expect.any(Object),
+      )
       expect(wrapper.findAll('.game-card')).toHaveLength(1)
-      expect(wrapper.get('.game-card').attributes('data-rom-id')).toBe('1')
+    } finally {
+      vi.useRealTimers()
     }
   })
 
-  test('falls back to one title without rendering a duplicate English subtitle', async () => {
-    const wrapper = await mountGallery([
-      makeRom({ id: 77, title: 'Future Test ROM', coreName: 'fixture', setName: 'future-set' }),
-    ])
+  test('ignores stale responses when newer search completes first', async () => {
+    const resolvers = []
+    harness.auth = { isAuthed: ref(false), user: ref(null) }
+    harness.settings = ref({ guestPlayEnabled: true, netplayEnabled: false })
+    harness.api.romsPublic.mockImplementation(() => new Promise((resolve) => {
+      resolvers.push(resolve)
+    }))
 
-    const cardWrapper = card(wrapper, 77)
-    expect(cardWrapper.get('.game-title').text()).toBe('Future Test ROM')
-    expect(cardWrapper.find('.game-title-en').exists()).toBe(false)
-  })
+    const wrapper = mount(Gallery, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    wrappers.push(wrapper)
 
-  test('marks experimental catalog builds without changing their ROM variant label', async () => {
-    const wrapper = await mountGallery([
-      makeRom({ id: 9, variantKind: 'hack', publicationMode: 'experimental' }),
-    ])
-
-    expect(card(wrapper, 9).findAll('.variant-badge').map((badge) => badge.text()))
-      .toEqual(['HACK', '实验'])
-  })
-
-  test('uses lazy stable image frames with truthful match labels and an error fallback', async () => {
-    const wrapper = await mountGallery()
-    const labels = new Map(wrapper.findAll('.game-card').map((item) => [
-      Number(item.attributes('data-rom-id')),
-      item.get('.thumbnail-evidence').text(),
-    ]))
-
-    expect(labels.get(1)).toBe('本作截图')
-    expect(labels.get(2)).toBe('别名图')
-    expect(labels.get(3)).toBe('参考图')
-    expect(labels.get(4)).toBe('参考图')
-    expect(labels.get(5)).toBe('暂无截图')
-
-    const image = card(wrapper, 2).get('img')
-    expect(image.attributes('loading')).toBe('lazy')
-    expect(image.attributes('decoding')).toBe('async')
-    expect(image.attributes('alt')).toContain('合金弹头 Plus')
-    expect(image.attributes('alt')).toContain('mslugps')
-    expect(card(wrapper, 2).get('.thumbnail-frame').classes()).toContain('thumbnail-frame')
-
-    await image.trigger('error')
+    // Change sort immediately -> spawns second request while first is still pending
+    await wrapper.get('[data-testid="sort-filter"]').setValue('name')
     await nextTick()
-    expect(card(wrapper, 2).find('img').exists()).toBe(false)
-    expect(card(wrapper, 2).get('.thumbnail-fallback').text()).toContain('合')
-    expect(card(wrapper, 2).get('.thumbnail-evidence').text()).toBe('暂无截图')
+    expect(resolvers.length).toBeGreaterThanOrEqual(2)
+
+    // Resolve newest request first
+    resolvers[1]({
+      roms: [makeRom({ id: 20, title: '最新响应游戏' })],
+      total: 1,
+      page: 1,
+      limit: 24,
+      hasMore: false,
+      facets: { platforms: [{ id: 'arcade', count: 1 }], cores: [{ name: 'fbneo', count: 1 }] },
+    })
+    await flushPromises()
+    expect(wrapper.get('.game-card').attributes('data-rom-id')).toBe('20')
+
+    // Now resolve stale request -> must NOT overwrite newest state
+    resolvers[0]({
+      roms: [makeRom({ id: 10, title: '过期响应游戏' })],
+      total: 1,
+      page: 1,
+      limit: 24,
+      hasMore: false,
+      facets: { platforms: [{ id: 'arcade', count: 1 }], cores: [{ name: 'fbneo', count: 1 }] },
+    })
+    await flushPromises()
+    expect(wrapper.get('.game-card').attributes('data-rom-id')).toBe('20')
   })
 
-  test('searches all returned metadata and filters by core and variant type', async () => {
-    const wrapper = await mountGallery()
-    const search = wrapper.get('input[aria-label="搜索游戏"]')
-
-    for (const term of ['合金弹头', 'mslugps', 'Plus Edition', 'mame2003_plus', 'hack']) {
-      await search.setValue(term)
-      expect(wrapper.findAll('.game-card')).toHaveLength(1)
-      expect(wrapper.get('.game-card').attributes('data-rom-id')).toBe('2')
-    }
-
-    await search.setValue('Neo Geo MVS')
-    expect(wrapper.findAll('.game-card').map((item) => item.attributes('data-rom-id'))).toEqual(['1', '2'])
-
-    await search.setValue('arcade')
-    expect(wrapper.findAll('.game-card')).toHaveLength(5)
-    await search.setValue('')
-
-    await wrapper.get('[data-testid="core-filter"]').setValue('mame2003_plus')
-    expect(wrapper.findAll('.game-card')).toHaveLength(1)
-    expect(wrapper.get('.game-card').attributes('data-rom-id')).toBe('2')
-
-    await wrapper.get('[data-testid="core-filter"]').setValue('all')
-    await wrapper.get('[data-testid="variant-filter"]').setValue('clone')
-    expect(wrapper.findAll('.game-card')).toHaveLength(1)
-    expect(wrapper.get('.game-card').attributes('data-rom-id')).toBe('3')
-  })
-
-  test('preserves guest and authenticated direct-play behavior', async () => {
+  test('explains why login is required before redirecting guests when guest play is disabled', async () => {
     const guest = await mountGallery(galleryRows(), { authed: false, guestPlayEnabled: false })
+
+    // User cancels dialog -> stays on Gallery
+    harness.dialogConfirm.mockResolvedValueOnce(false)
     await card(guest, 1).trigger('click')
+    await flushPromises()
+    expect(harness.dialogConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '登录后即可游玩',
+        message: expect.stringContaining('拳皇 97'),
+      }),
+    )
+    expect(harness.routerPush).not.toHaveBeenCalled()
+
+    // User confirms dialog -> redirects to login with redirect back to game
+    harness.dialogConfirm.mockResolvedValueOnce(true)
+    await card(guest, 1).trigger('click')
+    await flushPromises()
     expect(harness.routerPush).toHaveBeenLastCalledWith(
       `/auth?redirect=${encodeURIComponent('/play/1')}`,
     )
 
+    // Enabled guest enters directly without prompt
+    harness.dialogConfirm.mockClear()
     const enabledGuest = await mountGallery(galleryRows(), { authed: false, guestPlayEnabled: true })
     await card(enabledGuest, 3).trigger('keydown', { key: 'Enter' })
+    expect(harness.dialogConfirm).not.toHaveBeenCalled()
     expect(harness.routerPush).toHaveBeenLastCalledWith('/play/3')
-
-    const authed = await mountGallery(galleryRows(), { authed: true, guestPlayEnabled: false })
-    await card(authed, 2).trigger('keydown', { key: ' ' })
-    expect(harness.routerPush).toHaveBeenLastCalledWith('/play/2')
   })
 
-  test('renders 512 variants without replacing cards or eager-loading images', async () => {
-    const rows = Array.from({ length: 512 }, (_, index) => makeRom({
-      id: index + 1,
-      title: `批量游戏 ${index + 1}`,
-      setName: `bulk_${index + 1}`,
-    }))
-    const wrapper = await mountGallery(rows)
-
-    expect(wrapper.findAll('.game-card')).toHaveLength(512)
-    expect(wrapper.findAll('img')).toHaveLength(512)
-    expect(wrapper.findAll('img').every((image) => image.attributes('loading') === 'lazy')).toBe(true)
-  })
-
-  test('filters by specific console platform and orders recent plays newest-first', async () => {
-    harness.auth = { isAuthed: ref(false) }
+  test('uses ids parameter for recent plays tab and keeps core filter inside advanced filters', async () => {
+    harness.auth = { isAuthed: ref(false), user: ref(null) }
     const { recordRecentPlay, clearRecentPlays } = useRecentPlays()
     clearRecentPlays()
     recordRecentPlay(301, 2000)
@@ -332,27 +430,88 @@ describe('CRT gallery', () => {
     const rows = [
       makeRom({ id: 301, title: '魂斗罗', platform: 'nes', coreName: 'fceumm', setName: 'contra' }),
       makeRom({ id: 302, title: '缩小帽', platform: 'gba', coreName: 'mgba', setName: 'minish_cap' }),
-      makeRom({ id: 303, title: '超级马力欧世界', platform: 'sfc', coreName: 'snes9x', setName: 'smw' }),
     ]
 
     try {
       const wrapper = await mountGallery(rows, { authed: false, guestPlayEnabled: true })
 
-      // Filter by granular platform 'gba'
-      const platSelect = wrapper.get('[data-testid="platform-filter"]')
-      await platSelect.setValue('gba')
-      expect(wrapper.findAll('.game-card').map((c) => c.attributes('data-rom-id'))).toEqual(['302'])
+      // Advanced filters collapsed by default
+      expect(wrapper.find('[data-testid="core-filter"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="advanced-filters-toggle"]').trigger('click')
+      expect(wrapper.find('[data-testid="core-filter"]').exists()).toBe(true)
 
-      await platSelect.setValue('all')
-      expect(wrapper.findAll('.game-card')).toHaveLength(3)
+      await wrapper.get('[data-testid="core-filter"]').setValue('mgba')
+      await flushPromises()
+      expect(harness.api.romsPublic).toHaveBeenLastCalledWith(
+        expect.objectContaining({ core: 'mgba' }),
+        expect.any(Object),
+      )
 
-      // Switch to Recently Played tab -> ordered 302 (playedAt 5000) before 301 (playedAt 2000)
-      const recentTab = wrapper.get('[data-testid="recent-tab"]')
-      expect(recentTab.text()).toContain('2')
-      await recentTab.trigger('click')
+      // Switch to recent tab -> fetches by ids
+      await wrapper.get('[data-testid="core-filter"]').setValue('all')
+      harness.api.romsPublic.mockResolvedValueOnce({
+        roms: [rows[1], rows[0]],
+        total: 2,
+        page: 1,
+        limit: 24,
+        hasMore: false,
+      })
+      await wrapper.get('[data-testid="recent-tab"]').trigger('click')
+      await flushPromises()
+      expect(harness.api.romsPublic).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ids: [302, 301] }),
+        expect.any(Object),
+      )
       expect(wrapper.findAll('.game-card').map((c) => c.attributes('data-rom-id'))).toEqual(['302', '301'])
     } finally {
       clearRecentPlays()
+    }
+  })
+
+  test('refreshes state and exits favorites tab immediately on logout', async () => {
+    const wrapper = await mountGallery(
+      [makeRom({ id: 1, title: '收藏游戏', isFavorite: true })],
+      { authed: true, user: { id: 1, username: 'alice' } },
+    )
+
+    await wrapper.get('[data-testid="favorites-tab"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="favorites-tab"]').classes()).toContain('active')
+
+    // Simulate logout
+    harness.auth.user.value = null
+    harness.auth.isAuthed.value = false
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="favorites-tab"]').exists()).toBe(false)
+    expect(wrapper.get('button.library-tab').classes()).toContain('active')
+  })
+
+  test('uses toast instead of window.alert on favorite failure and prevents concurrent toggles', async () => {
+    let rejectFav
+    harness.api.romFavorite.mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectFav = reject }),
+    )
+    const origAlert = window.alert
+    const alertSpy = vi.fn()
+    window.alert = alertSpy
+    try {
+      const wrapper = await mountGallery([makeRom({ id: 7, title: '星标游戏', isFavorite: false })])
+      const favBtn = card(wrapper, 7).get('.favorite-button')
+
+      await favBtn.trigger('click')
+      await favBtn.trigger('click')
+      expect(harness.api.romFavorite).toHaveBeenCalledTimes(1)
+
+      rejectFav(Object.assign(new Error('操作失败'), { code: 'rate_limited', status: 429 }))
+      await flushPromises()
+
+      expect(alertSpy).not.toHaveBeenCalled()
+      expect(harness.toastError).toHaveBeenCalledWith(expect.stringContaining('频繁'))
+      expect(favBtn.attributes('aria-pressed')).toBe('false')
+    } finally {
+      window.alert = origAlert
     }
   })
 })
