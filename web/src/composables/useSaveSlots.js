@@ -1405,9 +1405,12 @@ export function createSaveSlotsManager({
 
     return runSlotSerial(key, async () => {
       const existingLocal = await readLocalSlotRecord(identity, slot)
-      const knownRev = knownCloudRevisions.has(key)
+      const rawKnownRev = knownCloudRevisions.has(key)
         ? knownCloudRevisions.get(key)
-        : (existingLocal?.pendingSync ? existingLocal.baseRevision : 0)
+        : (existingLocal?.pendingSync ? existingLocal.baseRevision : existingLocal?.cloudRevision)
+      const knownRev = Number.isInteger(Number(rawKnownRev)) && rawKnownRev !== null && rawKnownRev !== undefined && Number(rawKnownRev) >= 0
+        ? Number(rawKnownRev)
+        : 0
       const authed = Boolean(isAuthenticated?.() && typeof apiClient?.saveDelete === 'function')
 
       if (authed) {
@@ -1434,10 +1437,25 @@ export function createSaveSlotsManager({
           if (isConflictError(err)) {
             const current = err?.data?.current || null
             if (current?.revision != null) knownCloudRevisions.set(key, Number(current.revision))
+            const persisted = await writeLocalSlotRecord(
+              identity,
+              slot,
+              existingLocal?.bytes || null,
+              existingLocal?.thumbBytes || null,
+              {
+                pendingSync: false,
+                pendingDelete: true,
+                deletedAt: Date.now(),
+                updatedAt: Date.now(),
+                baseRevision: knownRev,
+                cloudRevision: current?.revision ?? knownRev,
+                conflictCloudMeta: current,
+              },
+            )
             setConflict(slot, {
               slot,
               kind: 'delete',
-              localRecord: existingLocal,
+              localRecord: persisted.record || existingLocal,
               cloudMeta: current,
               errorMessage: '云端存档已在其他设备更新，请确认是否仍要删除',
             })
@@ -1870,9 +1888,11 @@ export function createSaveSlotsManager({
               continue
             }
             try {
-              const delRes = await apiClient.saveDelete(identity.romId, identity.buildId, slot, {
-                baseRevision: local.baseRevision,
-              })
+              const rawBaseRev = Number(local.baseRevision)
+              const deleteOpts = Number.isInteger(rawBaseRev) && local.baseRevision !== null && local.baseRevision !== undefined && rawBaseRev >= 0
+                ? { baseRevision: rawBaseRev }
+                : { force: true }
+              const delRes = await apiClient.saveDelete(identity.romId, identity.buildId, slot, deleteOpts)
               if (typeof delRes?.revision === 'number') knownCloudRevisions.set(key, delRes.revision)
               await localStore.remove(key)
               clearConflict(slot)
@@ -2001,9 +2021,9 @@ export function createSaveSlotsManager({
     if (choice === 'local') {
       if (entry.kind === 'delete') {
         const expectedRev = entry.cloudMeta?.revision
-        const opts = typeof expectedRev === 'number' && Number.isFinite(expectedRev)
+        const opts = typeof expectedRev === 'number' && Number.isInteger(expectedRev) && expectedRev >= 0
           ? { baseRevision: expectedRev }
-          : {}
+          : { force: true }
         const res = await apiClient.saveDelete(identity.romId, identity.buildId, slot, opts)
         if (typeof res?.revision === 'number') knownCloudRevisions.set(key, res.revision)
         await localStore.remove(key)
@@ -2068,9 +2088,11 @@ export function createSaveSlotsManager({
 
   async function deleteOtherSave(saveItem) {
     if (!saveItem || typeof apiClient?.saveDelete !== 'function') return { ok: false }
-    const res = await apiClient.saveDelete(saveItem.romId, saveItem.romBuildId, saveItem.slot, {
-      baseRevision: saveItem.revision,
-    })
+    const rev = Number(saveItem.revision)
+    const opts = saveItem.revision !== null && saveItem.revision !== undefined && Number.isInteger(rev) && rev >= 0
+      ? { baseRevision: rev }
+      : { force: true }
+    const res = await apiClient.saveDelete(saveItem.romId, saveItem.romBuildId, saveItem.slot, opts)
     await loadOtherVersionSaves()
     return res
   }

@@ -187,7 +187,7 @@ export function usePlayerSaves({
     const existingSlot = saveManager.slots.value.find((s) => s.slot === slot)
     if (existingSlot?.hasConflict) {
       showSaves.value = true
-      notify(`${slotLabel(slot)}存在版本冲突，请先在存档管理中选择保留哪一份`, 'error')
+      notify(`${slotLabel(slot)} 存在版本冲突，请先在存档管理中选择保留哪一份`, 'error')
       return
     }
 
@@ -217,7 +217,7 @@ export function usePlayerSaves({
       dismissResumePrompt()
       if (res.conflict) {
         showSaves.value = true
-        notify(`${slotLabel(slot)}在云端有更新版本，两份均已保留，请选择要保留哪一份`, 'error')
+        notify(`${slotLabel(slot)} 在云端有更新版本，两份均已保留，请选择要保留哪一份`, 'error')
       } else if (res.rejected) {
         notify(res.errorMessage || `云端拒收存档，已仅保存至本地`, 'error')
       } else if (res.warning) {
@@ -451,7 +451,7 @@ export function usePlayerSaves({
     try {
       const res = await saveManager.resolveConflict(slot, choice)
       if (res.ok) {
-        notify(choice === 'local' ? `已保留本地${slotLabel(slot)}并同步` : `已采用云端${slotLabel(slot)}`, 'success')
+        notify(choice === 'local' ? `已保留本地 ${slotLabel(slot)} 并同步` : `已采用云端 ${slotLabel(slot)}`, 'success')
       } else {
         notify('处理冲突失败，请稍后重试', 'error')
       }

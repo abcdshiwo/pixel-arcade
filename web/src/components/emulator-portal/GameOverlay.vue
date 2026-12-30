@@ -41,7 +41,6 @@
         <h1 class="bar-title">{{ title }}</h1>
         <span v-if="titleEn" class="bar-title-en">{{ titleEn }}</span>
       </div>
-      <span v-if="coreName" class="bar-core">{{ coreName }}</span>
       <span
         class="playing-led"
         :class="[`status-${effectiveStatus}`, { paused: effectiveStatus === 'paused' }]"
@@ -64,8 +63,9 @@
       data-testid="crt-toggle"
       aria-label="CRT 滤镜"
       :aria-pressed="crtEnabled"
+      :disabled="controlsDisabled"
       :title="crtEnabled ? '关闭 CRT 滤镜' : '开启 CRT 滤镜'"
-      @click="$emit('toggle-crt')"
+      @click.stop="$emit('toggle-crt')"
     >
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
       <span class="bar-btn-label">CRT</span>
@@ -78,7 +78,7 @@
       data-testid="save-drawer-button"
       aria-label="存档"
       :aria-expanded="savesOpen"
-      :disabled="effectiveStatus === 'error'"
+      :disabled="controlsDisabled"
       title="存档管理 (F2)"
       @click.stop="$emit('save-state')"
     >
@@ -87,13 +87,13 @@
     </button>
     <button
       v-if="canSave"
-      class="bar-btn"
+      class="bar-btn bar-btn-quickload"
       type="button"
       data-testid="quick-load-button"
       aria-label="读档"
-      :disabled="effectiveStatus === 'error' || effectiveStatus === 'loading'"
+      :disabled="controlsDisabled || effectiveStatus === 'loading'"
       title="快速读取最近存档 (F8)"
-      @click="$emit('load-state')"
+      @click.stop="$emit('load-state')"
     >
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
       <span class="bar-btn-label bar-btn-label-desk">读档</span>
@@ -105,6 +105,7 @@
       data-testid="control-menu-button"
       aria-label="控制菜单"
       :aria-expanded="controlsOpen"
+      :disabled="controlsDisabled"
       title="运行控制与音量"
       @click.stop="$emit('toggle-controls')"
     >
@@ -114,7 +115,8 @@
     <button
       class="bar-btn bar-btn-keys"
       type="button"
-      @click="$emit('keys')"
+      :disabled="controlsDisabled"
+      @click.stop="$emit('keys')"
       aria-label="按键设置"
       title="按键设置与键位说明"
     >
@@ -128,8 +130,9 @@
       data-testid="fullscreen-button"
       :aria-label="isFullscreen ? '退出全屏' : '全屏'"
       :aria-pressed="isFullscreen"
+      :disabled="controlsDisabled"
       :title="isFullscreen ? '退出全屏 (Esc)' : '全屏游玩'"
-      @click="$emit('fullscreen')"
+      @click.stop="$emit('fullscreen')"
     >
       <svg v-if="!isFullscreen" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
       <svg v-else width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></svg>
@@ -179,16 +182,27 @@ onBeforeUnmount(() => {
 })
 
 const effectiveStatus = computed(() => {
-  if (props.status === 'loading' || props.status === 'playing' || props.status === 'paused' || props.status === 'error') {
+  if (
+    props.status === 'loading'
+    || props.status === 'playing'
+    || props.status === 'paused'
+    || props.status === 'password'
+    || props.status === 'error'
+  ) {
     return props.status
   }
   return props.isPaused ? 'paused' : 'playing'
 })
 
+const controlsDisabled = computed(() => (
+  effectiveStatus.value === 'error' || effectiveStatus.value === 'password'
+))
+
 const STATUS_MAP = {
   loading: { label: '加载中', title: '正在加载游戏' },
   playing: { label: '运行中', title: '游戏运行中' },
   paused: { label: '已暂停', title: '已暂停' },
+  password: { label: '需密码', title: '请输入房间密码' },
   error: { label: '出错', title: '加载或运行出错' },
 }
 const statusMeta = computed(() => STATUS_MAP[effectiveStatus.value] || STATUS_MAP.playing)
@@ -311,11 +325,13 @@ const badgeTextColor = computed(() => {
   animation: led-pulse 1.1s ease-in-out infinite;
 }
 .playing-led.status-paused,
+.playing-led.status-password,
 .playing-led.paused {
   background: rgba(245, 158, 11, 0.22);
   color: #fcd34d;
 }
 .playing-led.status-paused .led-dot,
+.playing-led.status-password .led-dot,
 .playing-led.paused .led-dot {
   background: #fbbf24;
   animation: none;
@@ -460,10 +476,16 @@ const badgeTextColor = computed(() => {
     padding-right: calc(3px + env(safe-area-inset-right));
     padding-left: calc(3px + env(safe-area-inset-left));
   }
-  .bar-center { gap: 3px; }
+  .bar-center { gap: 3px; min-width: 64px; }
   .bar-badge { display: none; }
-  .bar-title { font-size: 11px; }
+  .bar-title { font-size: 12px; }
   .bar-title-en { display: none; }
   .bar-btn { min-width: 28px; min-height: 36px; padding: 3px; }
+  /* Tuck secondary controls into ControlPopover on ≤380px so the game title stays readable */
+  .bar-btn-crt,
+  .bar-btn-quickload,
+  .bar-btn-keys {
+    display: none;
+  }
 }
 </style>

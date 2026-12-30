@@ -86,10 +86,13 @@ export function buildEmulatorOptions({
 
   const makeFetcher = (stage) => (url) => {
     if (!signal && !onProgress) return assetFetcher(url)
+    if (onProgress) {
+      onProgress({ stage, url, loaded: 0, total: 0, percent: null, cached: false })
+    }
     return assetFetcher(url, {
       signal,
       onProgress: onProgress
-        ? (info) => onProgress({ ...info, stage })
+        ? (info) => onProgress({ ...info, stage, url })
         : undefined,
     })
   }

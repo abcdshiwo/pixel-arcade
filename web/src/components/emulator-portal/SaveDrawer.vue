@@ -114,7 +114,7 @@
             :data-testid="`conflict-card-${c.slot}`"
           >
             <div class="sd-conflict-title">
-              {{ conflictLabel(c.slot) }}存在版本冲突
+              {{ conflictLabel(c.slot) }} 存在版本冲突
             </div>
             <p class="sd-conflict-desc">{{ c.errorMessage }}</p>
             <div class="sd-conflict-compare">
@@ -307,8 +307,8 @@
                     <span class="sd-tag src-local">构建 #{{ item.romBuildId }}</span>
                     <span v-if="!item.romAvailable" class="sd-tag src-conflict">游戏已下架</span>
                   </div>
-                  <div class="sd-meta-sub">
-                    {{ item.coreName || '模拟器' }} · {{ fmtTime(item.updatedAt, { withSeconds: true }) }} · {{ fmtSize(item.size) }}
+                  <div class="sd-meta-sub" :title="item.coreName ? `模拟器：${item.coreName}` : undefined">
+                    {{ fmtTime(item.updatedAt, { withSeconds: true }) }} · {{ fmtSize(item.size) }}
                   </div>
                   <div class="sd-actions">
                     <button

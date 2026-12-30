@@ -112,29 +112,57 @@ export function usePlayerLoading() {
   }
 
   function setStage(nextStage) {
-    stage.value = nextStage
+    if (stage.value !== nextStage) {
+      stage.value = nextStage
+      activeUrl.value = ''
+    }
+  }
+
+  function isCoreStage(s) {
+    return s === 'core-js' || s === 'core-wasm'
   }
 
   function reportProgress(info) {
     if (!info || typeof info !== 'object') return
-    if (info.stage) stage.value = info.stage
-    const key = info.url || info.fileName || info.stage || 'asset'
-    activeUrl.value = key
+    const nextStage = info.stage || stage.value
+    const prevStage = stage.value
+    if (info.stage) {
+      // Keep the primary core-wasm progress visible if core-js finishes alongside it.
+      if (!(prevStage === 'core-wasm' && nextStage === 'core-js')) {
+        stage.value = nextStage
+      }
+    }
+    const key = info.url || info.fileName || nextStage || 'asset'
     const next = new Map(fileProgress.value)
     next.set(key, {
       loaded: Number(info.loaded) || 0,
       total: Number(info.total) || 0,
       percent: typeof info.percent === 'number' ? info.percent : null,
-      stage: info.stage || stage.value,
+      stage: nextStage,
       cached: Boolean(info.cached),
     })
     fileProgress.value = next
+
+    const activeEntry = activeUrl.value ? next.get(activeUrl.value) : null
+    if (
+      activeEntry
+      && isCoreStage(activeEntry.stage)
+      && nextStage === 'core-js'
+      && activeEntry.stage === 'core-wasm'
+      && activeEntry.percent !== 100
+    ) {
+      return
+    }
+    activeUrl.value = key
   }
 
   const activeItem = computed(() => {
     const map = fileProgress.value
     if (activeUrl.value && map.has(activeUrl.value)) {
-      return map.get(activeUrl.value)
+      const entry = map.get(activeUrl.value)
+      if (!stage.value || entry.stage === stage.value || (isCoreStage(stage.value) && isCoreStage(entry.stage))) {
+        return entry
+      }
     }
     return null
   })

@@ -394,13 +394,36 @@ export function useEmulator({
     }
   }
 
+  async function captureCanvasPngBlob() {
+    if (typeof currentCanvas?.toBlob !== 'function') return null
+    const runCapture = () => new Promise((resolve) => {
+      try {
+        currentCanvas.toBlob((blob) => resolve(blob || null), 'image/png')
+      } catch {
+        resolve(null)
+      }
+    })
+    // Run inside requestAnimationFrame so WebGL canvases with preserveDrawingBuffer=false
+    // still contain the drawn frame instead of returning a transparent buffer.
+    if (typeof requestAnimationFrame === 'function') {
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => { runCapture().then(resolve) })
+      })
+    }
+    return runCapture()
+  }
+
   async function saveStateBundle() {
     if (!instance.value) return null
     const res = await instance.value.saveState()
     if (!res) return null
+    const raThumb = res.thumbnail ?? null
+    // Prefer RetroArch's software-rendered savestate thumbnail (never blank on WebGL),
+    // and fall back to a rAF-timed live canvas capture when the core omits one.
+    const thumbnail = (raThumb && raThumb.size > 0) ? raThumb : await captureCanvasPngBlob()
     return {
       state: res.state ?? res,
-      thumbnail: res.thumbnail ?? null,
+      thumbnail,
     }
   }
 
@@ -465,21 +488,26 @@ export function useEmulator({
     return rawBlob
   }
 
+  async function waitAnimationFrames(count = 3) {
+    if (typeof requestAnimationFrame !== 'function') return
+    for (let i = 0; i < count; i += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    }
+  }
+
   async function loadState(blobOrArrayBuffer) {
     if (!instance.value) return
     const inst = instance.value
     const wasPaused = isPaused.value
     await inst.loadState(blobOrArrayBuffer)
     // RetroArch applies LOAD_STATE on the next running frame; briefly unpause
-    // for one frame when paused so the canvas visibly refreshes (preventing
-    // misleading stale frames and wrong thumbnails on immediate resave).
+    // for a few animation frames when paused so the emulator loop reliably
+    // decodes and renders the loaded frame before pausing again.
     if (wasPaused && instance.value === inst && isPaused.value) {
       try {
         if (typeof inst.resume === 'function' && typeof inst.pause === 'function') {
           inst.resume()
-          if (typeof requestAnimationFrame === 'function') {
-            await new Promise((resolve) => requestAnimationFrame(resolve))
-          }
+          await waitAnimationFrames(3)
           if (instance.value === inst && isPaused.value) {
             inst.pause()
           }
@@ -646,6 +674,7 @@ export function useEmulator({
     const bootedInstance = await boot(nextOptions)
     if (bootedInstance && state) {
       await loadState(state)
+      await waitAnimationFrames(2)
     }
     return bootedInstance
   }

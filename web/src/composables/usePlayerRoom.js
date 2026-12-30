@@ -1235,7 +1235,15 @@ export function usePlayerRoom({
       })
       if (!created?.code) throw new Error('创建房间失败')
 
+      const prevSignalMe = signalMe.value
+      const prevActiveRoomCode = activeRoomCode.value
+      const prevRoomInfo = roomInfo.value
+      const prevInPlace = inPlaceSoloHostPromotion
+
       const liveBlob = await Promise.resolve(portalRef.value?.captureCoverBlob?.()).catch(() => null)
+      const stateSnapshot = booted.value
+        ? await Promise.resolve(portalRef.value?.saveState?.()).catch(() => null)
+        : null
       pendingSoloShareHandoff = {
         sourceInstanceId: playerInstanceId,
         code: created.code,
@@ -1247,39 +1255,60 @@ export function usePlayerRoom({
         at: Date.now(),
       }
 
+      // Promote to host BEFORE updating the route URL so Player.vue never sees
+      // the transient `isRoomMode && !isHostMode` state that unmounts EmulatorPortal.
+      roomInfo.value = {
+        ...(roomInfo.value || {}),
+        ...created,
+        roomCode: created.code,
+        romId: Number(romMeta.value.id),
+        allowPlay: true,
+      }
+      inPlaceSoloHostPromotion = Boolean(rom.value && biosReady.value)
+      signalMe.value = { peerId: signalMe.value?.peerId || 'host-local', isHost: true }
+      activeRoomCode.value = normalizeRoomCode(created.code)
+
       const nextLocation = {
         path: route?.path || `/play/${romMeta.value.id}`,
         query: { ...(route?.query || {}), room: created.code },
       }
-      if (typeof router?.replace === 'function') {
-        await router.replace(nextLocation)
-      } else if (typeof router?.push === 'function') {
-        await router.push(nextLocation)
+      try {
+        if (typeof router?.replace === 'function') {
+          await router.replace(nextLocation)
+        } else if (typeof router?.push === 'function') {
+          await router.push(nextLocation)
+        }
+      } catch (navErr) {
+        inPlaceSoloHostPromotion = prevInPlace
+        signalMe.value = prevSignalMe
+        activeRoomCode.value = prevActiveRoomCode
+        roomInfo.value = prevRoomInfo
+        pendingSoloShareHandoff = null
+        throw navErr
       }
 
       await nextTick()
       if (!isUnmounted()) {
-        roomInfo.value = {
-          ...(roomInfo.value || {}),
-          ...created,
-          roomCode: created.code,
-          romId: Number(romMeta.value.id),
-          allowPlay: true,
-        }
-        inPlaceSoloHostPromotion = Boolean(rom.value && biosReady.value)
-        signalMe.value = { peerId: signalMe.value?.peerId || 'host-local', isHost: true }
-        activeRoomCode.value = normalizeRoomCode(created.code)
         setupRoom()
         bindGuestKeyHandlers()
         if (booted.value && typeof portalRef.value?.reboot === 'function') {
-          const stateSnapshot = await Promise.resolve(portalRef.value?.saveState?.()).catch(() => null)
-          await Promise.resolve(
-            portalRef.value.reboot({
-              retroarchConfig: retroarchConfig.value,
-              sram: initialSram.value,
-              state: stateSnapshot,
-            }),
-          ).catch(() => {})
+          try {
+            await Promise.resolve(
+              portalRef.value.reboot({
+                retroarchConfig: retroarchConfig.value,
+                sram: initialSram.value,
+                state: stateSnapshot,
+              }),
+            )
+          } catch (rebootErr) {
+            console.warn('[coop] host reboot to apply P2 bindings failed', rebootErr)
+            notify(
+              stateSnapshot
+                ? '切入房间时未能无损保留当前进度，请从自动存档继续'
+                : '切入房间时重启模拟器失败，请刷新重试',
+              'error',
+            )
+          }
           disposeHostCaptureStream()
           for (const p of Object.values(signalPeers)) {
             if (p && !p.isHost && p.id !== signalMe.value?.peerId) queueGuestInvite(p.id)

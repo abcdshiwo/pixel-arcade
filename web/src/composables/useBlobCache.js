@@ -178,6 +178,7 @@ export async function cachedFetch(url, options = {}) {
     // When Content-Encoding is gzip/br, Content-Length reflects compressed wire
     // bytes while reader.read() yields decompressed bytes.
     const knownTotal = !encoding && Number.isFinite(rawLen) && rawLen > 0 ? rawLen : 0
+    onProgress({ loaded: 0, total: knownTotal, percent: knownTotal > 0 ? 0 : null, url, cached: false })
     const reader = res.body.getReader()
     const chunks = []
     let loaded = 0

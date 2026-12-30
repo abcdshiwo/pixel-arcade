@@ -168,4 +168,12 @@ defineExpose({
   background: #000;
   outline: none;
 }
+@media (max-width: 768px) and (orientation: portrait) {
+  .portal {
+    align-items: flex-start;
+  }
+  .portal :deep(.portal-canvas) {
+    object-position: top center !important;
+  }
+}
 </style>
