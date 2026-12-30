@@ -362,13 +362,17 @@ test('MyRoms can unpublish a public build even after compatibility regresses', a
 })
 
 test('room Player boots only the room locked build and disables version switching', async () => {
-  const source = await readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8')
+  const [playerSource, roomComposableSource] = await Promise.all([
+    readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../../src/composables/usePlayerRoom.js', import.meta.url), 'utf8'),
+  ])
+  const combined = `${playerSource}\n${roomComposableSource}`
 
-  assert.match(source, /api\.roomJoin\(roomCode(?:\.value)?, pw\)/)
-  assert.match(source, /api\.romBuild\(room\.romBuildId\)/)
-  assert.match(source, /activeBuild:\s*locked\?\.build/)
-  assert.match(source, /v-if="!isRoomMode && siblings\.length > 1"/)
-  assert.match(source, /if \(isRoomMode(?:\.value)?\) return/)
+  assert.match(combined, /api\.roomJoin\((?:roomCode(?:\.value)?|code),\s*pw\)/)
+  assert.match(combined, /api\.romBuild\(room\.romBuildId\)/)
+  assert.match(combined, /activeBuild:\s*locked\?\.build/)
+  assert.match(playerSource, /v-if="!isRoomMode && siblings\.length > 1"/)
+  assert.match(playerSource, /if \(isRoomMode(?:\.value)?\) return/)
 })
 
 test('save state client and Player scope cloud and local saves to the immutable build', async () => {
