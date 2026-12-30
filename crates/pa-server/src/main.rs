@@ -38,7 +38,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = AppState::new(config.clone(), pool, blob_store);
+    if let Err(err) = pa_server::routes::rooms::close_all_open_rooms_on_startup(&state).await {
+        tracing::warn!(error = %err, "failed to close leftover open rooms on startup");
+    }
     let _maintenance = spawn_maintenance_tasks(state.clone());
+    let _room_maintenance = pa_server::routes::rooms::spawn_room_maintenance_task(state.clone());
 
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(config.bind_addr()).await?;
