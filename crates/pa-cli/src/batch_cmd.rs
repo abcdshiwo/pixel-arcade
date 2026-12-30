@@ -10,9 +10,7 @@ use pa_core::canonical::{canonicalize_lf_bytes, hash_canonical_library_json, sha
 use pa_core::fingerprint::{BuildIdentity, compute_build_fingerprint};
 use pa_core::normalize_sha256;
 use pa_core::platforms::detect_thumbnail_mime;
-use pa_storage::{
-    AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, run_migrations,
-};
+use pa_storage::{AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, run_migrations};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -520,8 +518,8 @@ pub fn verify_manifest_thumbnails_parallel(
             match (source_by_basename.get(&source_key), &thumb.sha256) {
                 (None, None) => {}
                 (Some(src), Some(t_sha)) => {
-                    let norm_t_sha = normalize_sha256(t_sha, "thumbnail.sha256")
-                        .map_err(|e| anyhow!(e))?;
+                    let norm_t_sha =
+                        normalize_sha256(t_sha, "thumbnail.sha256").map_err(|e| anyhow!(e))?;
                     let norm_src_sha = normalize_sha256(&src.sha256, "thumbnailSource.sha256")
                         .map_err(|e| anyhow!(e))?;
                     if norm_t_sha != norm_src_sha
@@ -573,8 +571,7 @@ pub fn verify_manifest_thumbnails_parallel(
                     &format!("thumbnail {}", thumb.candidate_id),
                 )?;
                 if let Some(existing) = targets_by_path.get(asset_path) {
-                    if existing.expected_sha256 != sha
-                        || existing.expected_size != thumb.file_size
+                    if existing.expected_sha256 != sha || existing.expected_size != thumb.file_size
                     {
                         bail!(
                             "conflicting thumbnail sha256/fileSize metadata for {}",
@@ -678,8 +675,9 @@ fn is_valid_canonical_set_name(set_name: &str) -> bool {
 fn canonicalize_core_file_bytes(raw: &[u8], hash_mode: Option<&str>) -> anyhow::Result<Vec<u8>> {
     match hash_mode.unwrap_or("raw") {
         "raw" => Ok(raw.to_vec()),
-        "lf-normalized-text" => canonicalize_lf_bytes(raw)
-            .map_err(|e| anyhow!("LF text canonicalization failed: {e}")),
+        "lf-normalized-text" => {
+            canonicalize_lf_bytes(raw).map_err(|e| anyhow!("LF text canonicalization failed: {e}"))
+        }
         other => bail!("unsupported core artifact hashMode: {other:?}"),
     }
 }
@@ -696,11 +694,8 @@ fn load_core_artifact_file_from_root(
         &format!("core {core_id} {kind} expected sha256"),
     )
     .map_err(|e| anyhow!(e))?;
-    let source_path = resolve_safe_subpath(
-        root,
-        &contract.path,
-        &format!("core {core_id} {kind}"),
-    )?;
+    let source_path =
+        resolve_safe_subpath(root, &contract.path, &format!("core {core_id} {kind}"))?;
     let meta = fs::symlink_metadata(&source_path).with_context(|| {
         format!(
             "core {core_id} {kind} file is missing: {}",
@@ -723,11 +718,7 @@ fn load_core_artifact_file_from_root(
     let raw_sha256 = sha256_hex(&raw_bytes);
     let raw_size = raw_bytes.len() as u64;
 
-    let hash_mode = contract
-        .hash_mode
-        .as_deref()
-        .unwrap_or("raw")
-        .to_string();
+    let hash_mode = contract.hash_mode.as_deref().unwrap_or("raw").to_string();
     let canonical = canonicalize_core_file_bytes(&raw_bytes, Some(&hash_mode))?;
     let canonical_sha = sha256_hex(&canonical);
     if canonical_sha != expected_sha {
@@ -1229,12 +1220,11 @@ async fn assert_existing_batch_integrity(
         }
     }
 
-    let thumb_asset_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT asset_id FROM rom_asset_refs WHERE import_batch_id = $1",
-    )
-    .bind(&manifest.batch_id)
-    .fetch_all(pool)
-    .await?;
+    let thumb_asset_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT asset_id FROM rom_asset_refs WHERE import_batch_id = $1")
+            .bind(&manifest.batch_id)
+            .fetch_all(pool)
+            .await?;
     asset_ids.extend(thumb_asset_ids);
 
     for asset_id in asset_ids {
@@ -2434,11 +2424,10 @@ async fn reverse_single_operation(
                     .as_ref()
                     .map(|j| j.0.clone())
                     .ok_or_else(|| anyhow!("rom update operation {} lacks before_json", op.id))?;
-                let after_val = op
-                    .after_json
-                    .as_ref()
-                    .map(|j| j.0.clone())
-                    .ok_or_else(|| anyhow!("rom update operation {} lacks after_json", op.id))?;
+                let after_val =
+                    op.after_json.as_ref().map(|j| j.0.clone()).ok_or_else(|| {
+                        anyhow!("rom update operation {} lacks after_json", op.id)
+                    })?;
 
                 let before_rom: RomDbRow = serde_json::from_value(before_val)
                     .with_context(|| format!("failed to parse rom before_json on op {}", op.id))?;
@@ -2598,30 +2587,24 @@ async fn reverse_single_operation(
             .await?;
         }
         "build_validation_run" => {
-            let run_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid build_validation_run id"))
-                })?;
+            let run_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid build_validation_run id"))
+            })?;
             sqlx::query("DELETE FROM build_validation_runs WHERE id = $1")
                 .bind(run_id)
                 .execute(&mut **tx)
                 .await?;
         }
         "rom_asset_ref" => {
-            let ref_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid rom_asset_ref id"))
-                })?;
+            let ref_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid rom_asset_ref id"))
+            })?;
             let in_use: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM roms WHERE active_thumbnail_ref_id = $1)",
             )
@@ -2642,15 +2625,12 @@ async fn reverse_single_operation(
             }
         }
         "rom_build" => {
-            let build_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid rom_build id"))
-                })?;
+            let build_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid rom_build id"))
+            })?;
             if build_is_protected(tx, build_id).await? {
                 preserved.push(PreservedEntity {
                     entity_type: "rom_build".to_string(),
@@ -2666,12 +2646,11 @@ async fn reverse_single_operation(
         }
         "core_artifact" => {
             let fp = op.entity_key.trim();
-            let core_id_opt: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM core_artifacts WHERE artifact_fingerprint = $1",
-            )
-            .bind(fp)
-            .fetch_optional(&mut **tx)
-            .await?;
+            let core_id_opt: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM core_artifacts WHERE artifact_fingerprint = $1")
+                    .bind(fp)
+                    .fetch_optional(&mut **tx)
+                    .await?;
             if let Some(core_id) = core_id_opt {
                 if core_is_protected(tx, core_id).await? {
                     preserved.push(PreservedEntity {
@@ -2688,15 +2667,12 @@ async fn reverse_single_operation(
             }
         }
         "rom" => {
-            let rom_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid rom id"))
-                })?;
+            let rom_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid rom id"))
+            })?;
             if rom_is_protected(tx, rom_id).await? {
                 preserved.push(PreservedEntity {
                     entity_type: "rom".to_string(),
@@ -2893,7 +2869,8 @@ pub async fn rollback_batch(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    cas_key_for_sha256(&sha).unwrap_or_else(|_| format!("sha256/{}/{}", &sha[..2], sha))
+                    cas_key_for_sha256(&sha)
+                        .unwrap_or_else(|_| format!("sha256/{}/{}", &sha[..2], sha))
                 });
             candidate_blob_deletions.insert(sha, file_path);
         }
@@ -2936,13 +2913,9 @@ pub async fn rollback_batch(
                 .await
                 {
                     let after_fail = after_fail.normalized();
-                    let _ = write_status_operation(
-                        &mut fail_tx,
-                        &batch.id,
-                        &before_fail,
-                        &after_fail,
-                    )
-                    .await;
+                    let _ =
+                        write_status_operation(&mut fail_tx, &batch.id, &before_fail, &after_fail)
+                            .await;
                     let _ = fail_tx.commit().await;
                 }
             }

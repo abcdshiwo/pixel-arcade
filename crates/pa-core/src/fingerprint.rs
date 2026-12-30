@@ -93,7 +93,9 @@ struct CanonicalBuildPreimage {
 }
 
 fn valid_set_name(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
 fn valid_logical_scope(s: &str) -> bool {

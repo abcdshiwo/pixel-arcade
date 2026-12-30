@@ -244,8 +244,11 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
     let h = TestHarness::start_with_max_upload(64 * 1024 * 1024).await;
 
     let (user_id, user_cookie) = h.create_user_with_cookie("player_one", "user", None).await;
-    let (_stranger_id, stranger_cookie) = h.create_user_with_cookie("player_two", "user", None).await;
-    let (_admin_id, admin_cookie) = h.create_user_with_cookie("arcade_admin", "admin", None).await;
+    let (_stranger_id, stranger_cookie) =
+        h.create_user_with_cookie("player_two", "user", None).await;
+    let (_admin_id, admin_cookie) = h
+        .create_user_with_cookie("arcade_admin", "admin", None)
+        .await;
 
     // Regular user uploads NES ROM requesting isPublic=true while allowUserPublicUpload="0" -> clamped to false
     let mario_bytes = b"NES\x1aSUPER_MARIO_BROS_PAYLOAD_DATA".to_vec();
@@ -272,7 +275,10 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
     assert_eq!(mario["setNameNormalized"], json!("super_mario_bros"));
     assert_eq!(mario["fileName"], json!("Super Mario Bros.nes"));
     assert_eq!(mario["fileSize"], json!(mario_bytes.len()));
-    assert!(mario.get("filePath").is_none(), "must never expose disk filePath");
+    assert!(
+        mario.get("filePath").is_none(),
+        "must never expose disk filePath"
+    );
 
     // Public list is empty because Mario was clamped to private
     let pub_empty: Value = h
@@ -368,11 +374,13 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
     .execute(h.pool())
     .await
     .unwrap();
-    sqlx::query("INSERT INTO batch_build_refs (import_batch_id, rom_build_id) VALUES ('batch-1', $1)")
-        .bind(batch_build_id)
-        .execute(h.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO batch_build_refs (import_batch_id, rom_build_id) VALUES ('batch-1', $1)",
+    )
+    .bind(batch_build_id)
+    .execute(h.pool())
+    .await
+    .unwrap();
 
     let batch_patch = h
         .client
@@ -403,7 +411,10 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
         .map(|r| r["id"].as_i64().unwrap())
         .collect();
     assert_eq!(pub_ids, vec![contra_id, mario_id]);
-    assert_eq!(all_pub["roms"][0]["owner"]["username"], json!("arcade_admin"));
+    assert_eq!(
+        all_pub["roms"][0]["owner"]["username"],
+        json!("arcade_admin")
+    );
     assert_eq!(all_pub["roms"][1]["owner"]["username"], json!("player_one"));
 
     // Chinese title substring search via pg_trgm ILIKE
@@ -447,7 +458,10 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
 
     let search_none: Value = h
         .client
-        .get(format!("{}/api/roms/public?q=魂斗罗&platform=nes", h.base_url))
+        .get(format!(
+            "{}/api/roms/public?q=魂斗罗&platform=nes",
+            h.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -491,7 +505,10 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
     assert_eq!(fav_list["roms"].as_array().unwrap().len(), 1);
     assert_eq!(fav_list["roms"][0]["id"], json!(contra_id));
     assert_eq!(fav_list["roms"][0]["isFavorite"], json!(true));
-    assert_eq!(fav_list["roms"][0]["owner"]["username"], json!("arcade_admin"));
+    assert_eq!(
+        fav_list["roms"][0]["owner"]["username"],
+        json!("arcade_admin")
+    );
 
     let unfav_ok: Value = h
         .client
@@ -541,7 +558,9 @@ async fn per_user_storage_quota_mid_stream_abort_admin_exempt_and_purge_recovery
     h.set_setting("defaultUserQuotaBytes", "100000").await; // 100,000 B default quota
 
     let (_user_id, user_cookie) = h.create_user_with_cookie("quota_user", "user", None).await;
-    let (_admin_id, admin_cookie) = h.create_user_with_cookie("exempt_admin", "admin", None).await;
+    let (_admin_id, admin_cookie) = h
+        .create_user_with_cookie("exempt_admin", "admin", None)
+        .await;
 
     // 1. Regular user uploads 60,000 B ROM -> succeeds, usedBytes = 60,000, quotaBytes = 100,000
     let rom1_res = h
@@ -1198,7 +1217,10 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
             .fetch_one(h.pool())
             .await
             .unwrap();
-    assert!(!old_asset_exists, "superseded PNG asset row must be garbage-collected");
+    assert!(
+        !old_asset_exists,
+        "superseded PNG asset row must be garbage-collected"
+    );
     let old_cas_key = format!("sha256/{}/{}", &png_sha[..2], png_sha);
     assert!(
         !h.state.blob_store().key_exists(&old_cas_key).await.unwrap(),
@@ -1306,7 +1328,13 @@ async fn soft_delete_trash_restore_permanent_delete_blockers_and_blob_purge() {
         .unwrap()
         .to_string();
 
-    assert!(h.state.blob_store().key_exists(&unique_cas_key).await.unwrap());
+    assert!(
+        h.state
+            .blob_store()
+            .key_exists(&unique_cas_key)
+            .await
+            .unwrap()
+    );
 
     // 1. Soft delete -> moves from /mine to /trash and hides build file (404)
     let soft_res = h
@@ -1527,7 +1555,11 @@ async fn soft_delete_trash_restore_permanent_delete_blockers_and_blob_purge() {
             .unwrap();
     assert!(!asset_exists, "unreferenced asset row must be deleted");
     assert!(
-        !h.state.blob_store().key_exists(&unique_cas_key).await.unwrap(),
+        !h.state
+            .blob_store()
+            .key_exists(&unique_cas_key)
+            .await
+            .unwrap(),
         "unreferenced CAS blob must be deleted from disk"
     );
 
@@ -1672,11 +1704,13 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
     .await
     .unwrap();
 
-    sqlx::query("INSERT INTO batch_build_refs (import_batch_id, rom_build_id) VALUES ('blk-batch', $1)")
-        .bind(build_a_id)
-        .execute(h.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO batch_build_refs (import_batch_id, rom_build_id) VALUES ('blk-batch', $1)",
+    )
+    .bind(build_a_id)
+    .execute(h.pool())
+    .await
+    .unwrap();
     let blk_batch = h
         .client
         .delete(format!("{}/api/roms/{rom_a_id}?permanent=1", h.base_url))
@@ -1801,7 +1835,10 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(loc.contains("X-Amz-Signature="), "expected SigV4 presigned redirect URL, got {loc}");
+    assert!(
+        loc.contains("X-Amz-Signature="),
+        "expected SigV4 presigned redirect URL, got {loc}"
+    );
 
     // Rate limit 429 on second upload attempt within 1 minute
     let first_attempt = h
@@ -1840,11 +1877,15 @@ async fn rom_detail_endpoint_thumbnail_sha_route_and_case_insensitive_platform_f
     let h = TestHarness::start_with_max_upload(64 * 1024 * 1024).await;
     h.set_setting("allowUserPublicUpload", "1").await;
 
-    let (_owner_id, owner_cookie) = h.create_user_with_cookie("detail_owner", "user", None).await;
-    let (_stranger_id, stranger_cookie) =
-        h.create_user_with_cookie("detail_stranger", "user", None).await;
-    let (_admin_id, admin_cookie) =
-        h.create_user_with_cookie("detail_admin", "admin", None).await;
+    let (_owner_id, owner_cookie) = h
+        .create_user_with_cookie("detail_owner", "user", None)
+        .await;
+    let (_stranger_id, stranger_cookie) = h
+        .create_user_with_cookie("detail_stranger", "user", None)
+        .await;
+    let (_admin_id, admin_cookie) = h
+        .create_user_with_cookie("detail_admin", "admin", None)
+        .await;
 
     let priv_rom: Value = h
         .upload_rom_form(

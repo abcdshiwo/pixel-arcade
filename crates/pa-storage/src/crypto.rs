@@ -30,7 +30,10 @@ pub async fn hash_password(password: String) -> Result<String, StorageError> {
 
 /// Hashes a plaintext password using Bcrypt with an explicit cost factor on Tokio's blocking pool.
 /// Useful for room password compatibility or generating legacy Bcrypt hashes in tests.
-pub async fn hash_password_bcrypt_cost(password: String, cost: u32) -> Result<String, StorageError> {
+pub async fn hash_password_bcrypt_cost(
+    password: String,
+    cost: u32,
+) -> Result<String, StorageError> {
     tokio::task::spawn_blocking(move || {
         bcrypt::hash(password, cost)
             .map_err(|e| StorageError::Crypto(format!("bcrypt hash failed: {e}")))

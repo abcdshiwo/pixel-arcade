@@ -104,11 +104,10 @@ impl Drop for IsolatedTestDb {
                 rt.block_on(async move {
                     pool.close().await;
                     if let Ok(admin_pool) = connect_pool(&admin_url, 1).await {
-                        let _ = sqlx::query(&format!(
-                            "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
-                        ))
-                        .execute(&admin_pool)
-                        .await;
+                        let _ =
+                            sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
+                                .execute(&admin_pool)
+                                .await;
                         admin_pool.close().await;
                     }
                 });
@@ -324,9 +323,7 @@ async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
         .expect_err("must reject stream exceeding 70 KiB");
     assert!(matches!(
         abort_err,
-        StorageError::PayloadTooLarge {
-            max_bytes: 71_680
-        }
+        StorageError::PayloadTooLarge { max_bytes: 71_680 }
     ));
     // 3 chunks * 32 KiB = 96 KiB > 70 KiB -> must stop immediately on chunk 3 and never poll chunks 4..10!
     assert_eq!(
@@ -353,9 +350,7 @@ async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
         .expect_err("must reject stream exceeding 100 KiB after >64 KiB flush");
     assert!(matches!(
         flushed_abort_err,
-        StorageError::PayloadTooLarge {
-            max_bytes: 102_400
-        }
+        StorageError::PayloadTooLarge { max_bytes: 102_400 }
     ));
     assert_eq!(flushed_polled.load(Ordering::SeqCst), 4);
     assert_eq!(
@@ -512,7 +507,9 @@ fn verify_header_sigv4(
     let expected_scope = format!("{date_stamp}/{}/s3/aws4_request", state.region);
     let expected_cred = format!("{}/{expected_scope}", state.access_key);
     if cred != expected_cred {
-        return Err(format!("credential mismatch: got {cred}, expected {expected_cred}"));
+        return Err(format!(
+            "credential mismatch: got {cred}, expected {expected_cred}"
+        ));
     }
 
     let payload_sha = headers
@@ -553,11 +550,11 @@ fn verify_header_sigv4(
         expected_scope,
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key =
-        derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
-            .map_err(|e| e.to_string())?;
-    let expected_sig =
-        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?);
+    let signing_key = derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
+        .map_err(|e| e.to_string())?;
+    let expected_sig = hex::encode(
+        hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?,
+    );
 
     if provided_sig != expected_sig {
         return Err(format!(
@@ -573,7 +570,8 @@ fn verify_presigned_get_sigv4(
     raw_query: &str,
     headers: &HeaderMap,
 ) -> Result<Option<String>, String> {
-    let parsed = Url::parse(&format!("http://localhost/?{raw_query}")).map_err(|e| e.to_string())?;
+    let parsed =
+        Url::parse(&format!("http://localhost/?{raw_query}")).map_err(|e| e.to_string())?;
     let mut params: Vec<(String, String)> = Vec::new();
     let mut provided_sig = None;
     let mut amz_date = None;
@@ -625,11 +623,11 @@ fn verify_presigned_get_sigv4(
         scope,
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key =
-        derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
-            .map_err(|e| e.to_string())?;
-    let expected_sig =
-        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?);
+    let signing_key = derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
+        .map_err(|e| e.to_string())?;
+    let expected_sig = hex::encode(
+        hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?,
+    );
 
     if provided_sig != expected_sig {
         return Err(format!(
@@ -868,9 +866,7 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
         .expect_err("S3 put_cas_stream must abort immediately over max_bytes");
     assert!(matches!(
         s3_abort,
-        StorageError::PayloadTooLarge {
-            max_bytes: 102_400
-        }
+        StorageError::PayloadTooLarge { max_bytes: 102_400 }
     ));
     assert_eq!(s3_polled.load(Ordering::SeqCst), 4);
     assert_eq!(state.head_calls.load(Ordering::SeqCst), head_before);
@@ -991,10 +987,7 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
         s3_store.get_keyed_bytes(save_key).await.unwrap(),
         Some(Bytes::from_static(b"SAVE_S3_V1"))
     );
-    s3_store
-        .delete_key(save_key)
-        .await
-        .expect("S3 delete_key");
+    s3_store.delete_key(save_key).await.expect("S3 delete_key");
     assert!(!s3_store.key_exists(save_key).await.unwrap());
 
     server_handle.abort();
@@ -1034,12 +1027,11 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
         .await
         .expect("idempotent ensure_initial_admin");
 
-    let users: Vec<(i64, String, String, String, i16)> = sqlx::query_as(
-        "SELECT id, username, password_hash, role, status FROM users",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .unwrap();
+    let users: Vec<(i64, String, String, String, i16)> =
+        sqlx::query_as("SELECT id, username, password_hash, role, status FROM users")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(users.len(), 1);
     let (admin_id, username, pw_hash, role, status) = &users[0];
     assert_eq!(username, "admin");
@@ -1094,7 +1086,10 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
     )
     .await;
     assert!(matches!(kind_conflict, Err(StorageError::Conflict(_))));
-    assert_eq!(count_asset_references(&mut *tx, asset_a1.id).await.unwrap(), 0);
+    assert_eq!(
+        count_asset_references(&mut *tx, asset_a1.id).await.unwrap(),
+        0
+    );
     tx.commit().await.expect("transaction remains healthy");
 
     // Create core + rom + rom_build + rom_asset_ref + build_validation_run referencing assets
@@ -1228,14 +1223,20 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
     .await
     .unwrap();
 
-    assert_eq!(count_asset_references(&db.pool, js_asset.id).await.unwrap(), 1);
+    assert_eq!(
+        count_asset_references(&db.pool, js_asset.id).await.unwrap(),
+        1
+    );
     assert_eq!(
         count_asset_references(&db.pool, bios_member_asset.id)
             .await
             .unwrap(),
         1
     );
-    assert_eq!(count_asset_references(&db.pool, asset_a1.id).await.unwrap(), 1);
+    assert_eq!(
+        count_asset_references(&db.pool, asset_a1.id).await.unwrap(),
+        1
+    );
     assert_eq!(
         count_asset_references(&db.pool, thumb_asset.id)
             .await
@@ -1279,7 +1280,10 @@ async fn seed_builtin_cores_fixture_and_real_data_idempotency() {
     let seeded_first = seed_builtin_cores(&db.pool, &blob_store, &cores_dir, &bios_dir)
         .await
         .expect("first seed_builtin_cores");
-    assert_eq!(seeded_first, vec!["fbneo".to_string(), "snes9x".to_string()]);
+    assert_eq!(
+        seeded_first,
+        vec!["fbneo".to_string(), "snes9x".to_string()]
+    );
 
     // Verify CRLF -> LF normalization was applied to fbneo.js
     let expected_lf_js = b"console.log('fbneo');\nexport default 1;\n";
@@ -1300,7 +1304,9 @@ async fn seed_builtin_cores_fixture_and_real_data_idempotency() {
     assert_eq!(members[0]["fileName"], "neogeo.zip");
     let bios_asset_id = members[0]["assetId"].as_i64().unwrap();
     assert_eq!(
-        count_asset_references(&db.pool, bios_asset_id).await.unwrap(),
+        count_asset_references(&db.pool, bios_asset_id)
+            .await
+            .unwrap(),
         1
     );
 
@@ -1589,12 +1595,11 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
         "roms_active_build_ownership_fk must reject build belonging to another ROM"
     );
 
-    let cross_thumb_fk =
-        sqlx::query("UPDATE roms SET active_thumbnail_ref_id = $1 WHERE id = $2")
-            .bind(ref_b)
-            .bind(rom_a)
-            .execute(&db.pool)
-            .await;
+    let cross_thumb_fk = sqlx::query("UPDATE roms SET active_thumbnail_ref_id = $1 WHERE id = $2")
+        .bind(ref_b)
+        .bind(rom_a)
+        .execute(&db.pool)
+        .await;
     assert!(
         cross_thumb_fk.is_err(),
         "roms_active_thumbnail_ownership_fk must reject asset_ref belonging to another ROM"

@@ -184,7 +184,12 @@ impl S3Config {
         };
 
         let canonical_uri = format!("/{}", all_segments.join("/"));
-        let raw_url = format!("{}://{}{}", endpoint_url.scheme(), host_header, canonical_uri);
+        let raw_url = format!(
+            "{}://{}{}",
+            endpoint_url.scheme(),
+            host_header,
+            canonical_uri
+        );
         let url = Url::parse(&raw_url)
             .map_err(|e| StorageError::Validation(format!("invalid S3 object URL: {e}")))?;
 
@@ -293,7 +298,10 @@ impl S3Config {
             ),
             (
                 aws_uri_encode("X-Amz-Credential", true),
-                aws_uri_encode(&format!("{}/{}", self.access_key.trim(), credential_scope), true),
+                aws_uri_encode(
+                    &format!("{}/{}", self.access_key.trim(), credential_scope),
+                    true,
+                ),
             ),
             (
                 aws_uri_encode("X-Amz-Date", true),
@@ -415,14 +423,14 @@ mod tests {
         let url = cfg
             .presign_get_url("sha256/ab/abcd", Some("Super Mario.nes"), fixed_time)
             .unwrap();
-        assert!(url.starts_with(
-            "https://s3.example.com/pixel-arcade-assets/sha256/ab/abcd?"
-        ));
+        assert!(url.starts_with("https://s3.example.com/pixel-arcade-assets/sha256/ab/abcd?"));
         assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
         assert!(url.contains("X-Amz-Date=20261229T010203Z"));
         assert!(url.contains("X-Amz-Expires=3600"));
         assert!(url.contains("X-Amz-SignedHeaders=host"));
-        assert!(url.contains("response-content-disposition=inline%3B%20filename%3D%22Super%20Mario.nes%22"));
+        assert!(url.contains(
+            "response-content-disposition=inline%3B%20filename%3D%22Super%20Mario.nes%22"
+        ));
         assert!(url.contains("&X-Amz-Signature="));
     }
 }

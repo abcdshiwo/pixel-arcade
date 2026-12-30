@@ -110,7 +110,9 @@ pub fn sanitize_runtime_archive_file_name(value: &str) -> Option<String> {
     let leaf = normalized.rsplit('/').next()?.trim();
     if leaf.is_empty()
         || leaf.len() > 255
-        || leaf.chars().any(|c| (c as u32) <= 0x1f || (c as u32) == 0x7f)
+        || leaf
+            .chars()
+            .any(|c| (c as u32) <= 0x1f || (c as u32) == 0x7f)
     {
         return None;
     }
@@ -232,7 +234,10 @@ mod tests {
         assert_eq!(sanitize_runtime_archive_file_name("bad\0name.zip"), None);
         assert_eq!(sanitize_runtime_archive_file_name(&"a".repeat(256)), None);
 
-        assert_eq!(sanitize_hardware_family("  Neo Geo MVS  "), Some("Neo Geo MVS".into()));
+        assert_eq!(
+            sanitize_hardware_family("  Neo Geo MVS  "),
+            Some("Neo Geo MVS".into())
+        );
         assert_eq!(sanitize_hardware_family("   "), None);
         assert_eq!(sanitize_hardware_family("bad\nfamily"), None);
         assert_eq!(sanitize_hardware_family(&"x".repeat(81)), None);

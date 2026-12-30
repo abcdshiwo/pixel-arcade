@@ -586,12 +586,13 @@ async fn hydrate_builds(
     .map_err(map_sqlx_error)?;
     let validation_by_build: HashMap<i64, String> = validation_rows.into_iter().collect();
 
-    let batch_rows: Vec<(i64,)> =
-        sqlx::query_as("SELECT DISTINCT rom_build_id FROM batch_build_refs WHERE rom_build_id = ANY($1)")
-            .bind(&unique_ids)
-            .fetch_all(pool)
-            .await
-            .map_err(map_sqlx_error)?;
+    let batch_rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT DISTINCT rom_build_id FROM batch_build_refs WHERE rom_build_id = ANY($1)",
+    )
+    .bind(&unique_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_error)?;
     let imported_build_ids: HashSet<i64> = batch_rows.into_iter().map(|(id,)| id).collect();
 
     let experimental_enabled = state.config().experimental_unverified_enabled;
@@ -611,11 +612,8 @@ async fn hydrate_builds(
         };
 
         let has_batch_ref = imported_build_ids.contains(&root.id);
-        let is_manual = is_manual_build_details(
-            root.static_failure_details_json
-                .as_ref()
-                .map(|j| &j.0),
-        );
+        let is_manual =
+            is_manual_build_details(root.static_failure_details_json.as_ref().map(|j| &j.0));
         let mode = publication_mode(PublicationInputs {
             rom_is_public: rom.is_public,
             static_status: &root.static_status,
@@ -786,8 +784,8 @@ async fn serialize_rom_rows(
     let mut views = Vec::with_capacity(rom_rows.len());
     for rom in rom_rows {
         let build = rom.active_build_id.and_then(|bid| builds.get(&bid));
-        let primary_archive = build
-            .and_then(|b| b.view.archives.iter().find(|a| a.role == "primary"));
+        let primary_archive =
+            build.and_then(|b| b.view.archives.iter().find(|a| a.role == "primary"));
 
         let candidate_ref = rom
             .active_thumbnail_ref_id
@@ -881,14 +879,13 @@ async fn favorite_set_for(
     if rom_ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let rows: Vec<(i64,)> = sqlx::query_as(
-        "SELECT rom_id FROM favorites WHERE user_id = $1 AND rom_id = ANY($2)",
-    )
-    .bind(u.id)
-    .bind(rom_ids)
-    .fetch_all(pool)
-    .await
-    .map_err(map_sqlx_error)?;
+    let rows: Vec<(i64,)> =
+        sqlx::query_as("SELECT rom_id FROM favorites WHERE user_id = $1 AND rom_id = ANY($2)")
+            .bind(u.id)
+            .bind(rom_ids)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_error)?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
@@ -921,11 +918,7 @@ async fn list_public_roms(
     headers: HeaderMap,
     Query(query): Query<PublicRomsQuery>,
 ) -> AppResult<Json<Value>> {
-    let q_trimmed = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let q_trimmed = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let platform_norm = query
         .platform
         .as_deref()
@@ -1350,7 +1343,9 @@ struct UploadedCasFile {
 }
 
 fn format_max_upload_limit_msg(max_upload_bytes: u64) -> String {
-    let mb = (max_upload_bytes as f64 / (1024.0 * 1024.0)).round().max(1.0) as u64;
+    let mb = (max_upload_bytes as f64 / (1024.0 * 1024.0))
+        .round()
+        .max(1.0) as u64;
     format!("文件超过 {mb}MB")
 }
 
@@ -1597,17 +1592,15 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Js
                 .await?;
                 uploaded_file = Some(up);
             }
-            "platform" => {
-                match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
-                    Ok(v) => platform_raw = Some(v),
-                    Err(e) => {
-                        if let Some(ref up) = uploaded_file {
-                            cleanup_unreferenced_cas_blob(&state, &up.stored).await;
-                        }
-                        return Err(e);
+            "platform" => match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
+                Ok(v) => platform_raw = Some(v),
+                Err(e) => {
+                    if let Some(ref up) = uploaded_file {
+                        cleanup_unreferenced_cas_blob(&state, &up.stored).await;
                     }
+                    return Err(e);
                 }
-            }
+            },
             "title" => match read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await {
                 Ok(v) => title_raw = Some(v),
                 Err(e) => {
@@ -1825,13 +1818,12 @@ async fn finalize_rom_upload(
     .await
     .map_err(map_sqlx_error)?;
 
-    let (locked_used, locked_quota, locked_role): (i64, Option<i64>, String) = sqlx::query_as(
-        "SELECT used_bytes, quota_bytes, role FROM users WHERE id = $1 FOR UPDATE",
-    )
-    .bind(me.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_sqlx_error)?;
+    let (locked_used, locked_quota, locked_role): (i64, Option<i64>, String) =
+        sqlx::query_as("SELECT used_bytes, quota_bytes, role FROM users WHERE id = $1 FOR UPDATE")
+            .bind(me.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
 
     let existing_rom: Option<RomRow> = sqlx::query_as(
         "SELECT * FROM roms
@@ -1847,9 +1839,7 @@ async fn finalize_rom_upload(
 
     let rom = if let Some(existing) = existing_rom {
         if existing.parent_rom_id != parent_rom_id {
-            return Err(AppError::Conflict(
-                "同名 ROM 已存在且版本归属不同".into(),
-            ));
+            return Err(AppError::Conflict("同名 ROM 已存在且版本归属不同".into()));
         }
         existing
     } else {
@@ -1960,12 +1950,7 @@ async fn finalize_rom_upload(
     };
 
     let effective_is_public = initial_is_public
-        && is_manual_build_details(
-            build
-                .static_failure_details_json
-                .as_ref()
-                .map(|j| &j.0),
-        );
+        && is_manual_build_details(build.static_failure_details_json.as_ref().map(|j| &j.0));
     let next_version_label = if parent_rom_id.is_some() {
         version_label
     } else {
@@ -1998,12 +1983,13 @@ async fn finalize_rom_upload(
     .await
     .map_err(map_sqlx_error)?;
 
-    let recomputed_used_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(file_size), 0)::BIGINT FROM roms WHERE user_id = $1")
-            .bind(me.id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
+    let recomputed_used_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(file_size), 0)::BIGINT FROM roms WHERE user_id = $1",
+    )
+    .bind(me.id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
 
     if let Some(limit) = effective_user_quota_bytes(&locked_role, locked_quota, default_quota)
         && recomputed_used_bytes > limit
@@ -2082,7 +2068,9 @@ async fn get_rom_detail(
         },
     )
     .await?;
-    let view = views.pop().ok_or_else(|| AppError::NotFound("不存在".into()))?;
+    let view = views
+        .pop()
+        .ok_or_else(|| AppError::NotFound("不存在".into()))?;
 
     let is_owner_or_admin = me
         .as_ref()
@@ -2724,12 +2712,11 @@ async fn delete_rom(
         .try_lock()
         .map_err(|_| AppError::ServiceUnavailable("内容库正在维护，请稍后重试".into()))?;
 
-    let builds: Vec<RomBuildRow> =
-        sqlx::query_as("SELECT * FROM rom_builds WHERE rom_id = $1")
-            .bind(id)
-            .fetch_all(state.pool())
-            .await
-            .map_err(map_sqlx_error)?;
+    let builds: Vec<RomBuildRow> = sqlx::query_as("SELECT * FROM rom_builds WHERE rom_id = $1")
+        .bind(id)
+        .fetch_all(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
 
     if let Some(blocker_msg) = hard_delete_blocker(state.pool(), rom.id, &builds).await? {
         return Err(AppError::Conflict(blocker_msg.into()));
@@ -2904,11 +2891,8 @@ async fn serve_rom_thumbnail_version(
         Some(st) => compute_compatibility_status(st, res.accepted_result.as_deref()).ok(),
         None => None,
     };
-    let is_manual_build = is_manual_build_details(
-        res.build_static_failure_details_json
-            .as_ref()
-            .map(|j| &j.0),
-    );
+    let is_manual_build =
+        is_manual_build_details(res.build_static_failure_details_json.as_ref().map(|j| &j.0));
     let experimental_enabled = state.config().experimental_unverified_enabled;
 
     let has_batch_reference = if compat_status == Some("unverified")
@@ -3095,8 +3079,9 @@ async fn get_rom_build_file(
         parse_positive_id(&raw_build_id).ok_or_else(|| AppError::NotFound("not found".into()))?;
     let root_build_id = match query.for_build.as_deref().map(str::trim) {
         None | Some("") => requested_build_id,
-        Some(raw_root) => parse_positive_id(raw_root)
-            .ok_or_else(|| AppError::NotFound("not found".into()))?,
+        Some(raw_root) => {
+            parse_positive_id(raw_root).ok_or_else(|| AppError::NotFound("not found".into()))?
+        }
     };
 
     let root = exact_build(&state, root_build_id)

@@ -9,13 +9,9 @@ use pa_server::auth::create_session;
 use pa_server::build_app;
 use pa_server::config::ServerConfig;
 use pa_server::cookie::SESSION_COOKIE_NAME;
-use pa_server::routes::saves::{
-    MAX_THUMBNAIL_BYTES, SRAM_SLOT, parse_build_id, parse_save_slot,
-};
+use pa_server::routes::saves::{MAX_THUMBNAIL_BYTES, SRAM_SLOT, parse_build_id, parse_save_slot};
 use pa_server::state::{AppState, AuthenticatedUser};
-use pa_storage::{
-    BlobStore, LocalFsBlobStore, connect_pool, ensure_asset_record, run_migrations,
-};
+use pa_storage::{BlobStore, LocalFsBlobStore, connect_pool, ensure_asset_record, run_migrations};
 use rand::RngCore;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -330,7 +326,14 @@ fn unit_parses_save_slots_and_build_ids() {
 
     assert_eq!(parse_build_id(Some("1")).unwrap(), 1);
     assert_eq!(parse_build_id(Some(" 42 ")).unwrap(), 42);
-    for bad in [None, Some(""), Some("0"), Some("-3"), Some("abc"), Some("1.5")] {
+    for bad in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("-3"),
+        Some("abc"),
+        Some("1.5"),
+    ] {
         assert!(parse_build_id(bad).is_err(), "bad buildId: {bad:?}");
     }
 }
@@ -339,7 +342,9 @@ fn unit_parses_save_slots_and_build_ids() {
 async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     let h = TestHarness::start().await;
     let player = h.create_user("alice", "user").await;
-    let rb = h.seed_rom_and_build(player.user.id, "zelda_nes", true).await;
+    let rb = h
+        .seed_rom_and_build(player.user.id, "zelda_nes", true)
+        .await;
     let png = sample_png_bytes();
 
     // 0. Initial /slots shows empty slots and sram.exists = false
@@ -468,7 +473,10 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     let put_thumb_2_json: Value = put_thumb_2.json().await.unwrap();
     assert_eq!(put_thumb_2_json["ok"], true);
     assert_eq!(put_thumb_2_json["slot"], 2);
-    let thumb_url_2 = put_thumb_2_json["thumbnailUrl"].as_str().unwrap().to_string();
+    let thumb_url_2 = put_thumb_2_json["thumbnailUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(thumb_url_2.starts_with(&format!(
         "/api/saves/{}/thumbnail?buildId={}&slot=2&v=",
         rb.rom_id, rb.build_id
@@ -620,8 +628,14 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
         .unwrap();
     assert_eq!(re_thumb.status(), StatusCode::OK);
 
-    let data_key_2 = format!("saves/{}/{}/slot-2.state", player.user.id, rb.build_fingerprint);
-    let thumb_key_2 = format!("saves/{}/{}/slot-2.png", player.user.id, rb.build_fingerprint);
+    let data_key_2 = format!(
+        "saves/{}/{}/slot-2.state",
+        player.user.id, rb.build_fingerprint
+    );
+    let thumb_key_2 = format!(
+        "saves/{}/{}/slot-2.png",
+        player.user.id, rb.build_fingerprint
+    );
     assert!(h.state.blob_store().key_exists(&data_key_2).await.unwrap());
     assert!(h.state.blob_store().key_exists(&thumb_key_2).await.unwrap());
 
@@ -637,7 +651,10 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
             .await
             .unwrap();
         assert_eq!(del_res.status(), StatusCode::OK);
-        assert_eq!(del_res.json::<Value>().await.unwrap(), json!({ "ok": true }));
+        assert_eq!(
+            del_res.json::<Value>().await.unwrap(),
+            json!({ "ok": true })
+        );
     }
 
     assert!(!h.state.blob_store().key_exists(&data_key_2).await.unwrap());
@@ -710,7 +727,10 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     assert_eq!(get_revived.bytes().await.unwrap().as_ref(), revived_payload);
 
     // 9. Missing file graceful filtering on /slots & 404 {"error":"存档文件缺失"} on GET
-    let data_key_5 = format!("saves/{}/{}/slot-5.state", player.user.id, rb.build_fingerprint);
+    let data_key_5 = format!(
+        "saves/{}/{}/slot-5.state",
+        player.user.id, rb.build_fingerprint
+    );
     h.state.blob_store().delete_key(&data_key_5).await.unwrap();
 
     let get_missing_blob = h
@@ -757,7 +777,9 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
 async fn high_concurrency_16_tasks_sram_upsert_stress_test() {
     let h = TestHarness::start().await;
     let player = h.create_user("speedrunner", "user").await;
-    let rb = h.seed_rom_and_build(player.user.id, "metroid_nes", true).await;
+    let rb = h
+        .seed_rom_and_build(player.user.id, "metroid_nes", true)
+        .await;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(16));
     let mut handles = Vec::with_capacity(16);

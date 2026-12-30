@@ -106,10 +106,7 @@ fn ensure_regular_dir(path: &Path, label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_optional_json(
-    raw: &Option<String>,
-    label: &str,
-) -> anyhow::Result<Option<Json<Value>>> {
+fn parse_optional_json(raw: &Option<String>, label: &str) -> anyhow::Result<Option<Json<Value>>> {
     match raw {
         None => Ok(None),
         Some(text) if text.trim().is_empty() => Ok(None),
@@ -408,10 +405,7 @@ pub async fn migrate_legacy(
     let storage_backend = blob_store.backend_name().to_string();
 
     let asset_blobs_transferred = verified_assets.len();
-    let asset_bytes_transferred: u64 = verified_assets
-        .iter()
-        .map(|a| a.bytes.len() as u64)
-        .sum();
+    let asset_bytes_transferred: u64 = verified_assets.iter().map(|a| a.bytes.len() as u64).sum();
 
     let mut save_blobs_transferred = 0usize;
     let mut save_companion_pngs_transferred = 0usize;
@@ -906,9 +900,8 @@ pub async fn migrate_legacy(
 
     // 12. rooms
     for room in &snapshot.rooms {
-        let status_i16 = i16::try_from(room.status).with_context(|| {
-            format!("room {} has out-of-range status {}", room.id, room.status)
-        })?;
+        let status_i16 = i16::try_from(room.status)
+            .with_context(|| format!("room {} has out-of-range status {}", room.id, room.status))?;
         sqlx::query(
             "INSERT INTO rooms (
                 id, code, host_user_id, rom_id, rom_build_id, name,
@@ -1073,17 +1066,11 @@ pub async fn migrate_legacy(
         })?;
         let crc_norm = normalize_crc32_hex(
             &member.crc32,
-            &format!(
-                "build_source_members[build={}].crc32",
-                member.rom_build_id
-            ),
+            &format!("build_source_members[build={}].crc32", member.rom_build_id),
         )?;
         let sha_norm = norm_sha_field(
             &member.sha256,
-            &format!(
-                "build_source_members[build={}].sha256",
-                member.rom_build_id
-            ),
+            &format!("build_source_members[build={}].sha256", member.rom_build_id),
         )?;
 
         sqlx::query(

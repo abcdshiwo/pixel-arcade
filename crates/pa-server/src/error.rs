@@ -92,11 +92,9 @@ impl IntoResponse for AppError {
                 (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()
             }
             Self::Gone(msg) => (StatusCode::GONE, Json(json!({ "error": msg }))).into_response(),
-            Self::PayloadTooLarge(msg) => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": msg })),
-            )
-                .into_response(),
+            Self::PayloadTooLarge(msg) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": msg }))).into_response()
+            }
             Self::RangeNotSatisfiable { total_size } => {
                 let mut resp = Response::new(Body::empty());
                 *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
@@ -158,7 +156,13 @@ mod tests {
         let resp = err.into_response();
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
         (status, headers, bytes)
     }
 
@@ -171,14 +175,46 @@ mod tests {
     #[tokio::test]
     async fn standard_json_error_variants_match_contract() {
         let cases = vec![
-            (AppError::BadRequest("格式不正确".into()), StatusCode::BAD_REQUEST, "格式不正确"),
-            (AppError::Unauthorized("unauthorized".into()), StatusCode::UNAUTHORIZED, "unauthorized"),
-            (AppError::Forbidden("forbidden".into()), StatusCode::FORBIDDEN, "forbidden"),
-            (AppError::NotFound("不存在".into()), StatusCode::NOT_FOUND, "不存在"),
-            (AppError::Conflict("用户名已被占用".into()), StatusCode::CONFLICT, "用户名已被占用"),
-            (AppError::Gone("房间已关闭".into()), StatusCode::GONE, "房间已关闭"),
-            (AppError::PayloadTooLarge("文件过大".into()), StatusCode::PAYLOAD_TOO_LARGE, "文件过大"),
-            (AppError::ServiceUnavailable("维护中".into()), StatusCode::SERVICE_UNAVAILABLE, "维护中"),
+            (
+                AppError::BadRequest("格式不正确".into()),
+                StatusCode::BAD_REQUEST,
+                "格式不正确",
+            ),
+            (
+                AppError::Unauthorized("unauthorized".into()),
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ),
+            (
+                AppError::Forbidden("forbidden".into()),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                AppError::NotFound("不存在".into()),
+                StatusCode::NOT_FOUND,
+                "不存在",
+            ),
+            (
+                AppError::Conflict("用户名已被占用".into()),
+                StatusCode::CONFLICT,
+                "用户名已被占用",
+            ),
+            (
+                AppError::Gone("房间已关闭".into()),
+                StatusCode::GONE,
+                "房间已关闭",
+            ),
+            (
+                AppError::PayloadTooLarge("文件过大".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "文件过大",
+            ),
+            (
+                AppError::ServiceUnavailable("维护中".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "维护中",
+            ),
         ];
 
         for (err, expected_status, expected_msg) in cases {
@@ -199,7 +235,8 @@ mod tests {
 
     #[tokio::test]
     async fn room_password_required_includes_needs_password_flag() {
-        let (status, _, body) = into_json(AppError::RoomPasswordRequired("需要房间密码".into())).await;
+        let (status, _, body) =
+            into_json(AppError::RoomPasswordRequired("需要房间密码".into())).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             body,
@@ -231,7 +268,11 @@ mod tests {
             into_parts(AppError::RangeNotSatisfiable { total_size: 65_536 }).await;
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(
-            headers.get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+            headers
+                .get(header::CONTENT_RANGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "bytes */65536"
         );
         assert!(bytes.is_empty());
@@ -239,10 +280,15 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limited_sets_retry_after_and_localized_message() {
-        let (status, headers, body) =
-            into_json(AppError::RateLimited { retry_after_secs: 12 }).await;
+        let (status, headers, body) = into_json(AppError::RateLimited {
+            retry_after_secs: 12,
+        })
+        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(headers.get(header::RETRY_AFTER).unwrap().to_str().unwrap(), "12");
+        assert_eq!(
+            headers.get(header::RETRY_AFTER).unwrap().to_str().unwrap(),
+            "12"
+        );
         assert_eq!(body, json!({ "error": "请求过于频繁，请稍后再试" }));
     }
 

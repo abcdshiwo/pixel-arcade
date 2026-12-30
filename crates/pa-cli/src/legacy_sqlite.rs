@@ -437,11 +437,19 @@ pub fn topological_sort_rom_builds(
                 );
             }
             (other, _) => {
-                bail!("rom_build {} has unknown archive_layout {other:?}", build.id);
+                bail!(
+                    "rom_build {} has unknown archive_layout {other:?}",
+                    build.id
+                );
             }
         }
     }
-    bfs_topological_sort(builds, "rom_builds", |b| b.id, |b| b.runtime_parent_build_id)
+    bfs_topological_sort(
+        builds,
+        "rom_builds",
+        |b| b.id,
+        |b| b.runtime_parent_build_id,
+    )
 }
 
 /// Resolves a legacy `assets.file_path` (e.g. `sha256/ab/<64-hex>`) safely inside `legacy_asset_root`.
@@ -509,7 +517,11 @@ fn extract_safe_user_save_subpath(raw_file_path: &str, user_id: i64) -> Option<S
 
 /// Walks `rel_posix` under `base_dir` segment-by-segment, rejecting any symlinks along the path.
 /// Returns `Ok(Some(full_path))` if a regular file exists at the leaf, `Ok(None)` if not found.
-fn probe_non_symlink_regular_file(base_dir: &Path, rel_posix: &str, label: &str) -> anyhow::Result<Option<PathBuf>> {
+fn probe_non_symlink_regular_file(
+    base_dir: &Path,
+    rel_posix: &str,
+    label: &str,
+) -> anyhow::Result<Option<PathBuf>> {
     validate_safe_zip_member_name(rel_posix)
         .with_context(|| format!("{label} has unsafe relative path {rel_posix:?}"))?;
 
@@ -570,7 +582,11 @@ pub fn resolve_legacy_save_state(
     row: &LegacySaveState,
 ) -> anyhow::Result<ResolvedLegacySaveState> {
     if row.user_id <= 0 {
-        bail!("save_states {} has non-positive user_id {}", row.id, row.user_id);
+        bail!(
+            "save_states {} has non-positive user_id {}",
+            row.id,
+            row.user_id
+        );
     }
     validate_safe_path_segment(
         &row.build_fingerprint,
@@ -591,7 +607,10 @@ pub fn resolve_legacy_save_state(
         .join(row.user_id.to_string())
         .join(&row.build_fingerprint)
         .join(&file_name);
-    let target_blob_key = format!("saves/{}/{}/{}", row.user_id, row.build_fingerprint, file_name);
+    let target_blob_key = format!(
+        "saves/{}/{}/{}",
+        row.user_id, row.build_fingerprint, file_name
+    );
     let is_active = row.is_active();
 
     let mut candidate_rels = vec![primary_rel.clone()];
@@ -750,8 +769,7 @@ pub fn compute_user_used_bytes(
 ) -> BTreeMap<i64, i64> {
     let mut used_by_user: BTreeMap<i64, i64> = users.iter().map(|u| (u.id, 0_i64)).collect();
     let asset_by_id: HashMap<i64, &LegacyAsset> = assets.iter().map(|a| (a.id, a)).collect();
-    let build_by_id: HashMap<i64, &LegacyRomBuild> =
-        rom_builds.iter().map(|b| (b.id, b)).collect();
+    let build_by_id: HashMap<i64, &LegacyRomBuild> = rom_builds.iter().map(|b| (b.id, b)).collect();
     let ref_by_id: HashMap<i64, &LegacyRomAssetRef> =
         rom_asset_refs.iter().map(|r| (r.id, r)).collect();
 
@@ -828,7 +846,9 @@ fn verify_contracted_database(conn: &Connection) -> anyhow::Result<String> {
             REQUIRED_MIGRATION_PHASE,
             other
         ),
-        None => bail!("legacy SQLite database lacks singleton row in library_migration_state (id = 1)"),
+        None => {
+            bail!("legacy SQLite database lacks singleton row in library_migration_state (id = 1)")
+        }
     }
 }
 
@@ -841,7 +861,12 @@ pub fn load_legacy_snapshot(
     legacy_saves_dir: &Path,
 ) -> anyhow::Result<LegacySnapshot> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("failed to open legacy SQLite database read-only: {}", db_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to open legacy SQLite database read-only: {}",
+                db_path.display()
+            )
+        })?;
     load_legacy_snapshot_from_connection(&conn, legacy_saves_dir)
 }
 
@@ -854,9 +879,8 @@ pub fn load_legacy_snapshot_from_connection(
 
     // 1. settings
     let settings = {
-        let mut stmt = conn.prepare(
-            "SELECT key, value, updated_at FROM settings ORDER BY key ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT key, value, updated_at FROM settings ORDER BY key ASC")?;
         let iter = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -939,10 +963,7 @@ pub fn load_legacy_snapshot_from_connection(
                 ip,
                 user_agent,
                 expires_at: epoch_secs_to_utc(expires_at, "sessions.expires_at")?,
-                last_activity_at: epoch_secs_to_utc(
-                    last_activity_at,
-                    "sessions.last_activity_at",
-                )?,
+                last_activity_at: epoch_secs_to_utc(last_activity_at, "sessions.last_activity_at")?,
                 created_at: epoch_secs_to_utc(created_at, "sessions.created_at")?,
             });
         }
@@ -1942,14 +1963,70 @@ mod tests {
 
             // Assets: core JS/WASM, parent ROM, split clone ROM, batch thumbnail, manual ROM, manual thumbnail, deleted ROM
             let assets_rows = [
-                (1_i64, "core_js", "sha256/11/11", "text/javascript", 10_000_i64, "1".repeat(64)),
-                (2, "core_wasm", "sha256/22/22", "application/wasm", 200_000, "2".repeat(64)),
-                (3, "rom", "sha256/33/33", "application/zip", 50_000, "3".repeat(64)),
-                (4, "rom", "sha256/44/44", "application/zip", 12_000, "4".repeat(64)),
-                (5, "thumbnail", "sha256/55/55", "image/webp", 4_000, "5".repeat(64)),
-                (6, "rom", "sha256/66/66", "application/octet-stream", 40_960, "6".repeat(64)),
-                (7, "thumbnail", "sha256/77/77", "image/png", 8_192, "7".repeat(64)),
-                (8, "rom", "sha256/88/88", "application/octet-stream", 99_999, "8".repeat(64)),
+                (
+                    1_i64,
+                    "core_js",
+                    "sha256/11/11",
+                    "text/javascript",
+                    10_000_i64,
+                    "1".repeat(64),
+                ),
+                (
+                    2,
+                    "core_wasm",
+                    "sha256/22/22",
+                    "application/wasm",
+                    200_000,
+                    "2".repeat(64),
+                ),
+                (
+                    3,
+                    "rom",
+                    "sha256/33/33",
+                    "application/zip",
+                    50_000,
+                    "3".repeat(64),
+                ),
+                (
+                    4,
+                    "rom",
+                    "sha256/44/44",
+                    "application/zip",
+                    12_000,
+                    "4".repeat(64),
+                ),
+                (
+                    5,
+                    "thumbnail",
+                    "sha256/55/55",
+                    "image/webp",
+                    4_000,
+                    "5".repeat(64),
+                ),
+                (
+                    6,
+                    "rom",
+                    "sha256/66/66",
+                    "application/octet-stream",
+                    40_960,
+                    "6".repeat(64),
+                ),
+                (
+                    7,
+                    "thumbnail",
+                    "sha256/77/77",
+                    "image/png",
+                    8_192,
+                    "7".repeat(64),
+                ),
+                (
+                    8,
+                    "rom",
+                    "sha256/88/88",
+                    "application/octet-stream",
+                    99_999,
+                    "8".repeat(64),
+                ),
             ];
             for (id, kind, path, mime, size, sha) in assets_rows {
                 conn.execute(
@@ -2195,9 +2272,11 @@ mod tests {
         );
 
         // Verify safe asset path resolution
-        let resolved_asset =
-            resolve_legacy_asset_path(&asset_root, &snapshot.assets[0]).unwrap();
-        assert_eq!(resolved_asset, asset_root.join("sha256").join("11").join("11"));
+        let resolved_asset = resolve_legacy_asset_path(&asset_root, &snapshot.assets[0]).unwrap();
+        assert_eq!(
+            resolved_asset,
+            asset_root.join("sha256").join("11").join("11")
+        );
     }
 
     #[test]
@@ -2214,7 +2293,10 @@ mod tests {
         let err = load_legacy_snapshot_from_connection(&conn, tmp.path())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("contracted"), "expected phase error, got: {err}");
+        assert!(
+            err.contains("contracted"),
+            "expected phase error, got: {err}"
+        );
 
         // Cycle in ROMs (1 -> 2 -> 1)
         let now = Utc::now();
@@ -2344,7 +2426,10 @@ mod tests {
         let res_base = resolve_legacy_save_state(&saves_dir, &row_baseline).unwrap();
         assert!(res_base.source_exists);
         assert_eq!(res_base.source_file_size, Some(baseline_bytes.len() as u64));
-        assert_eq!(res_base.target_blob_key, format!("saves/7/{fp}/slot-2.state"));
+        assert_eq!(
+            res_base.target_blob_key,
+            format!("saves/7/{fp}/slot-2.state")
+        );
         assert_eq!(
             res_base.companion_png.as_ref().unwrap().target_blob_key,
             format!("saves/7/{fp}/slot-2.png")
@@ -2363,7 +2448,10 @@ mod tests {
         let res_nested = resolve_legacy_save_state(&saves_dir, &row_nested).unwrap();
         assert!(res_nested.source_exists);
         assert_eq!(res_nested.source_sha256, Some(sha256_hex(nested_bytes)));
-        assert_eq!(res_nested.target_blob_key, format!("saves/7/{fp}/slot-3.state"));
+        assert_eq!(
+            res_nested.target_blob_key,
+            format!("saves/7/{fp}/slot-3.state")
+        );
 
         // 3. Cross-user `row.file_path` (`saves/99/...` for `user_id = 7`) MUST be rejected!
         fs::write(saves_dir.join("99/stolen.state"), b"other-user-save").unwrap();
@@ -2377,4 +2465,3 @@ mod tests {
         assert!(resolve_legacy_save_state(&saves_dir, &row_cross_user).is_err());
     }
 }
-

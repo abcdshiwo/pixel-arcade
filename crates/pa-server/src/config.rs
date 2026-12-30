@@ -86,8 +86,8 @@ impl ServerConfig {
                 .map_err(|_| format!("invalid PORT: '{v}'"))?,
         };
 
-        let database_url = get_non_empty(map, "DATABASE_URL")
-            .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string());
+        let database_url =
+            get_non_empty(map, "DATABASE_URL").unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string());
 
         let db_max_connections = match get_trimmed(map, "DB_MAX_CONNECTIONS") {
             None => DEFAULT_DB_MAX_CONNECTIONS,
@@ -313,7 +313,10 @@ mod tests {
             ("DEFAULT_USER_QUOTA_BYTES".into(), "1073741824".into()),
             ("REGISTRATION_ENABLED".into(), "0".into()),
             ("ARCADE_EXPERIMENTAL_UNVERIFIED".into(), "1".into()),
-            ("TURN_URLS".into(), "turn:turn.example.com:3478?transport=udp".into()),
+            (
+                "TURN_URLS".into(),
+                "turn:turn.example.com:3478?transport=udp".into(),
+            ),
             ("TURN_SHARED_SECRET".into(), "turn-secret".into()),
             ("TURN_CREDENTIAL_TTL_SECONDS".into(), "1800".into()),
         ]);

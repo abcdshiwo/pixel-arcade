@@ -5,8 +5,8 @@ use pa_server::build_app;
 use pa_server::config::ServerConfig;
 use pa_server::state::AppState;
 use pa_storage::{
-    create_blob_store_from_env, ensure_initial_admin, run_migrations, seed_builtin_cores,
-    connect_pool,
+    connect_pool, create_blob_store_from_env, ensure_initial_admin, run_migrations,
+    seed_builtin_cores,
 };
 use tracing_subscriber::EnvFilter;
 

@@ -132,8 +132,7 @@ impl RoomState {
     }
 
     fn set_allow_play(&mut self, allow_play: bool, deliveries: &mut Vec<OutboundDelivery>) {
-        let changed =
-            self.allow_play != allow_play || (!allow_play && self.p2_peer_id.is_some());
+        let changed = self.allow_play != allow_play || (!allow_play && self.p2_peer_id.is_some());
         self.allow_play = allow_play;
         if !allow_play {
             self.p2_peer_id = None;
@@ -156,8 +155,7 @@ impl RoomState {
             .peers
             .iter()
             .filter(|existing| {
-                let same_tab_client =
-                    client_id.is_some() && existing.client_id == client_id;
+                let same_tab_client = client_id.is_some() && existing.client_id == client_id;
                 let legacy_same_user = client_id.is_none()
                     && existing.client_id.is_none()
                     && user.is_some()
@@ -201,10 +199,7 @@ impl RoomState {
             }
         };
         let active_host = self.peers.iter().any(|p| p.is_host);
-        let is_host = user
-            .as_ref()
-            .is_some_and(|u| u.id == self.host_user_id)
-            && !active_host;
+        let is_host = user.as_ref().is_some_and(|u| u.id == self.host_user_id) && !active_host;
 
         // Step 3 — Multi-tab `username (2P)` naming
         let base_name = user
@@ -245,10 +240,7 @@ impl RoomState {
 
         if !is_host
             && self.allow_play
-            && self
-                .p2_peer_id
-                .as_ref()
-                .is_none_or(|id| !self.has_peer(id))
+            && self.p2_peer_id.as_ref().is_none_or(|id| !self.has_peer(id))
         {
             self.p2_peer_id = Some(peer_id.clone());
         }
@@ -354,10 +346,8 @@ impl RoomState {
                             Value::Number(n) => n.to_string(),
                             _ => return,
                         };
-                        let valid_target = self
-                            .peers
-                            .iter()
-                            .any(|p| p.id == target_id && !p.is_host);
+                        let valid_target =
+                            self.peers.iter().any(|p| p.id == target_id && !p.is_host);
                         if !valid_target {
                             return;
                         }
@@ -409,11 +399,7 @@ impl RoomState {
     /// Removes `peer_id` from `self.peers`.
     /// Returns `true` iff `peer_id` was found & removed AND `self.peers` is now empty
     /// (signaling the caller to remove the room entry from `DashMap`).
-    fn remove_peer(
-        &mut self,
-        peer_id: &str,
-        deliveries: &mut Vec<OutboundDelivery>,
-    ) -> bool {
+    fn remove_peer(&mut self, peer_id: &str, deliveries: &mut Vec<OutboundDelivery>) -> bool {
         let Some(pos) = self.peers.iter().position(|p| p.id == peer_id) else {
             return false;
         };
@@ -474,11 +460,8 @@ impl RoomHub {
         };
         let host_online = room.peers.iter().any(|p| p.is_host);
         let online_count = room.peers.len();
-        let p2_occupied = room.allow_play
-            && room
-                .p2_peer_id
-                .as_ref()
-                .is_some_and(|id| room.has_peer(id));
+        let p2_occupied =
+            room.allow_play && room.p2_peer_id.as_ref().is_some_and(|id| room.has_peer(id));
         let has_vacant_p2 = room.allow_play && !p2_occupied;
         RoomLiveSnapshot {
             host_online,
@@ -678,7 +661,10 @@ mod tests {
         assert_eq!(tab1_msgs[0]["peers"][0]["userId"], 1);
         assert_eq!(tab1_msgs[0]["peers"][0]["isHost"], true);
         assert_eq!(tab1_msgs[0]["peers"][0]["isGuest"], false);
-        assert_eq!(tab1_msgs[0]["iceServers"][0]["username"], "1700000300:room-SAME01-1");
+        assert_eq!(
+            tab1_msgs[0]["iceServers"][0]["username"],
+            "1700000300:room-SAME01-1"
+        );
 
         // Tab 2 of same account joins -> isHost = false ("admin (2P)"), auto-claims P2, does NOT kick Tab 1
         let (tab2_id, mut tab2_rx) = hub.add_peer(
@@ -793,7 +779,11 @@ mod tests {
             vec![],
         );
         let _ = drain_all(&mut rx1);
-        hub.handle_client_text("SOLO01", &p1, &json!({"type": "chat", "text": "persist me"}).to_string());
+        hub.handle_client_text(
+            "SOLO01",
+            &p1,
+            &json!({"type": "chat", "text": "persist me"}).to_string(),
+        );
         let _ = drain_all(&mut rx1);
 
         // Solo peer refreshes: room must NOT be deleted when peers temporarily hits 0 during supersede
@@ -819,7 +809,8 @@ mod tests {
 
         // Legacy (client_id = None) same authenticated user supersedes old connection,
         // while two anonymous guests with client_id = None do NOT supersede each other.
-        let (_leg1, mut leg_rx1) = hub.add_peer("LEG001", 10, true, Some(host.clone()), None, vec![]);
+        let (_leg1, mut leg_rx1) =
+            hub.add_peer("LEG001", 10, true, Some(host.clone()), None, vec![]);
         let _ = drain_all(&mut leg_rx1);
         let (_leg2, _leg_rx2) = hub.add_peer("LEG001", 10, true, Some(host), None, vec![]);
         assert_eq!(
@@ -849,7 +840,8 @@ mod tests {
         assert_eq!(hub.get_online_peer_count("EARLY1"), 0);
 
         // Anonymous guest arrives before host
-        let (guest_id, mut guest_rx) = hub.add_peer("EARLY1", 42, true, None, Some("g-tab".into()), vec![]);
+        let (guest_id, mut guest_rx) =
+            hub.add_peer("EARLY1", 42, true, None, Some("g-tab".into()), vec![]);
         assert!(!hub.is_host_online("EARLY1"));
         assert_eq!(hub.get_online_peer_count("EARLY1"), 1);
 
@@ -1259,8 +1251,7 @@ mod tests {
 
         // Verify rejection_error_json helper
         for reason in ["netplay-disabled", "room-not-found", "bad-password"] {
-            let err: Value =
-                serde_json::from_str(&RoomHub::rejection_error_json(reason)).unwrap();
+            let err: Value = serde_json::from_str(&RoomHub::rejection_error_json(reason)).unwrap();
             assert_eq!(err, json!({ "type": "error", "reason": reason }));
         }
     }
@@ -1285,14 +1276,8 @@ mod tests {
                         username: format!("player-{t}"),
                     })
                 };
-                let (peer_id, mut rx) = hub_clone.add_peer(
-                    code,
-                    1,
-                    true,
-                    user,
-                    Some(format!("tab-{}", t % 6)),
-                    vec![],
-                );
+                let (peer_id, mut rx) =
+                    hub_clone.add_peer(code, 1, true, user, Some(format!("tab-{}", t % 6)), vec![]);
                 for step in 0..25 {
                     hub_clone.handle_client_text(
                         code,
@@ -1617,4 +1602,3 @@ mod tests {
         );
     }
 }
-

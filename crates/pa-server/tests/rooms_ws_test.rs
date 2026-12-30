@@ -112,7 +112,11 @@ impl TestHarness {
         }
     }
 
-    async fn create_user_with_cookie(&self, username: &str, role: &str) -> (AuthenticatedUser, String) {
+    async fn create_user_with_cookie(
+        &self,
+        username: &str,
+        role: &str,
+    ) -> (AuthenticatedUser, String) {
         let pw_hash = hash_password("pass1234".to_string())
             .await
             .expect("hash user password");
@@ -139,7 +143,12 @@ impl TestHarness {
         (user, format!("session={token}"))
     }
 
-    async fn seed_core_artifact(&self, core_name: &str, display_version: &str, hex_char: char) -> i64 {
+    async fn seed_core_artifact(
+        &self,
+        core_name: &str,
+        display_version: &str,
+        hex_char: char,
+    ) -> i64 {
         let js_sha = hex_char.to_string().repeat(64);
         let wasm_sha = format!("f{}", &js_sha[1..]);
         let fp = format!("e{}", &js_sha[1..]);
@@ -310,13 +319,12 @@ impl TestHarness {
         }
 
         if flavor == "verified" {
-            let core_fp: String = sqlx::query_scalar(
-                "SELECT artifact_fingerprint FROM core_artifacts WHERE id = $1",
-            )
-            .bind(core_id)
-            .fetch_one(&self.pool)
-            .await
-            .expect("fetch core fp");
+            let core_fp: String =
+                sqlx::query_scalar("SELECT artifact_fingerprint FROM core_artifacts WHERE id = $1")
+                    .bind(core_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("fetch core fp");
 
             sqlx::query(
                 r#"
@@ -362,8 +370,10 @@ type WsStream =
 async fn connect_ws(url: &str, cookie: Option<&str>) -> WsStream {
     let mut req = url.into_client_request().expect("build ws client request");
     if let Some(c) = cookie {
-        req.headers_mut()
-            .insert(http::header::COOKIE, c.parse().expect("valid cookie header"));
+        req.headers_mut().insert(
+            http::header::COOKIE,
+            c.parse().expect("valid cookie header"),
+        );
     }
     let (stream, _) = tokio_tungstenite::connect_async(req)
         .await
@@ -568,7 +578,10 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     // 8. Connect Alice (Host) and Bob (2P Guest) via WS to verified_code, then PATCH allowPlay=false
     //    and verify live `seat-updated` broadcast + locked romId 409!
     let mut host_ws = connect_ws(
-        &format!("{}/api/rooms/{verified_code}/ws?clientId=alice-host", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{verified_code}/ws?clientId=alice-host",
+            harness.ws_base_url
+        ),
         Some(&alice_cookie),
     )
     .await;
@@ -577,7 +590,10 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
     assert_eq!(host_welcome["isHost"], true);
 
     let mut bob_ws = connect_ws(
-        &format!("{}/api/rooms/{verified_code}/ws?clientId=bob-p2", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{verified_code}/ws?clientId=bob-p2",
+            harness.ws_base_url
+        ),
         Some(&bob_cookie),
     )
     .await;
@@ -710,10 +726,16 @@ async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
         .await
         .unwrap();
     assert_eq!(alice_del.status(), StatusCode::OK);
-    assert_eq!(alice_del.json::<Value>().await.unwrap(), json!({ "ok": true }));
+    assert_eq!(
+        alice_del.json::<Value>().await.unwrap(),
+        json!({ "ok": true })
+    );
 
     let join_closed = client
-        .post(format!("{}/api/rooms/{verified_code}/join", harness.base_url))
+        .post(format!(
+            "{}/api/rooms/{verified_code}/join",
+            harness.base_url
+        ))
         .json(&json!({}))
         .send()
         .await
@@ -848,11 +870,18 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
         .await
         .unwrap();
     assert_eq!(guest_rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(guest_rate_limited.headers().contains_key(http::header::RETRY_AFTER));
+    assert!(
+        guest_rate_limited
+            .headers()
+            .contains_key(http::header::RETRY_AFTER)
+    );
 
     // 6. Guest WS with wrong password -> receives {"type":"error","reason":"bad-password"} and closes cleanly!
     let mut bad_ws = connect_ws(
-        &format!("{}/api/rooms/{code}/ws?password=wrong-password&clientId=g1", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code}/ws?password=wrong-password&clientId=g1",
+            harness.ws_base_url
+        ),
         None,
     )
     .await;
@@ -875,7 +904,10 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
 
     // 7. Host WS WITHOUT password query param succeeds via session cookie bypass!
     let mut host_ws = connect_ws(
-        &format!("{}/api/rooms/{code}/ws?clientId=host-tab", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=host-tab",
+            harness.ws_base_url
+        ),
         Some(&host_cookie),
     )
     .await;
@@ -893,7 +925,10 @@ async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit
         .await
         .unwrap();
     assert_eq!(clear_pw_res.status(), StatusCode::OK);
-    assert_eq!(clear_pw_res.json::<Value>().await.unwrap()["hasPassword"], false);
+    assert_eq!(
+        clear_pw_res.json::<Value>().await.unwrap()["hasPassword"],
+        false
+    );
 
     let unlocked_join = client
         .post(format!("{}/api/rooms/{code}/join", harness.base_url))
@@ -948,7 +983,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
     let code_a = room_a["code"].as_str().unwrap().to_string();
 
     let mut tab_a = connect_ws(
-        &format!("{}/api/rooms/{code_a}/ws?clientId=tabA", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=tabA",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -972,7 +1010,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
 
     // Second tab of SAME account connects with ?clientId=tabB -> admin (2P) auto-claims P2!
     let mut tab_b = connect_ws(
-        &format!("{}/api/rooms/{code_a}/ws?clientId=tabB", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=tabB",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1082,7 +1123,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
 
     // Tab A refreshes with same ?clientId=tabA -> old tabA receives Close(4000, "superseded")
     let mut tab_a_refreshed = connect_ws(
-        &format!("{}/api/rooms/{code_a}/ws?clientId=tabA", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=tabA",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1142,7 +1186,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
 
     // Anonymous guest connects WS first -> auto-claims P2 & gets guest Coturn credentials
     let mut guest_ws = connect_ws(
-        &format!("{}/api/rooms/{code_b}/ws?clientId=guest-early", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_b}/ws?clientId=guest-early",
+            harness.ws_base_url
+        ),
         None,
     )
     .await;
@@ -1160,7 +1207,10 @@ async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_
 
     // Host connects WS later -> receives welcome with isHost: true AND guest already in p2PeerId!
     let mut late_host_ws = connect_ws(
-        &format!("{}/api/rooms/{code_b}/ws?clientId=host-late", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code_b}/ws?clientId=host-late",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1261,7 +1311,10 @@ async fn public_rooms_alias_and_live_ws_room_closed_broadcast_on_delete() {
 
     // 2. Connect both Host and Guest over WS
     let mut host_ws = connect_ws(
-        &format!("{}/api/rooms/{code}/ws?clientId=host-c1", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=host-c1",
+            harness.ws_base_url
+        ),
         Some(&host_cookie),
     )
     .await;
@@ -1270,7 +1323,10 @@ async fn public_rooms_alias_and_live_ws_room_closed_broadcast_on_delete() {
     assert_eq!(host_welcome["isHost"], true);
 
     let mut guest_ws = connect_ws(
-        &format!("{}/api/rooms/{code}/ws?clientId=guest-c2", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=guest-c2",
+            harness.ws_base_url
+        ),
         Some(&guest_cookie),
     )
     .await;
@@ -1507,7 +1563,10 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
 
     // Host connects -> hostOnline = true, p2Occupied = false, hasVacantP2 = true
     let mut full_host_ws = connect_ws(
-        &format!("{}/api/rooms/{full_code}/ws?clientId=admin-h", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{full_code}/ws?clientId=admin-h",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1534,7 +1593,10 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
 
     // Carol joins as 2P -> p2Occupied = true, hasVacantP2 = false
     let mut full_p2_ws = connect_ws(
-        &format!("{}/api/rooms/{full_code}/ws?clientId=carol-p2", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{full_code}/ws?clientId=carol-p2",
+            harness.ws_base_url
+        ),
         Some(&carol_cookie),
     )
     .await;
@@ -1680,7 +1742,10 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
         .unwrap();
     let tier0_older_code = tier0_older["code"].as_str().unwrap().to_string();
     let mut tier0_older_ws = connect_ws(
-        &format!("{}/api/rooms/{tier0_older_code}/ws?clientId=t0-old", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{tier0_older_code}/ws?clientId=t0-old",
+            harness.ws_base_url
+        ),
         Some(&admin_cookie),
     )
     .await;
@@ -1719,7 +1784,10 @@ async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
         .unwrap();
     let tier0_newer_code = tier0_newer["code"].as_str().unwrap().to_string();
     let mut tier0_newer_ws = connect_ws(
-        &format!("{}/api/rooms/{tier0_newer_code}/ws?clientId=t0-new", harness.ws_base_url),
+        &format!(
+            "{}/api/rooms/{tier0_newer_code}/ws?clientId=t0-new",
+            harness.ws_base_url
+        ),
         Some(&carol_cookie),
     )
     .await;

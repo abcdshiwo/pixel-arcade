@@ -142,9 +142,9 @@ fn escape_xml(s: &str) -> String {
 fn is_valid_host_authority(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
-        && host.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']')
-        })
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']'))
 }
 
 pub fn resolve_origin(state: &AppState, headers: &HeaderMap) -> String {
@@ -226,10 +226,7 @@ struct PublicOgRom {
     thumbnail_sha256: Option<String>,
 }
 
-fn candidate_is_publicly_visible(
-    row: &PublicRomCandidateRow,
-    experimental_enabled: bool,
-) -> bool {
+fn candidate_is_publicly_visible(row: &PublicRomCandidateRow, experimental_enabled: bool) -> bool {
     if row.archive_layout == "split"
         && row.runtime_parent_build_id.is_some()
         && !row.parent_archive_valid
@@ -243,11 +240,7 @@ fn candidate_is_publicly_visible(
         return false;
     };
 
-    let is_manual = is_manual_build_details(
-        row.static_failure_details_json
-            .as_ref()
-            .map(|j| &j.0),
-    );
+    let is_manual = is_manual_build_details(row.static_failure_details_json.as_ref().map(|j| &j.0));
 
     publication_mode(PublicationInputs {
         rom_is_public: true,
@@ -426,7 +419,10 @@ fn sanitize_room_code(raw: &str) -> Option<String> {
     Some(trimmed.to_ascii_uppercase())
 }
 
-async fn load_live_room_for_og(state: &AppState, raw_code: &str) -> AppResult<Option<LiveRoomOgRow>> {
+async fn load_live_room_for_og(
+    state: &AppState,
+    raw_code: &str,
+) -> AppResult<Option<LiveRoomOgRow>> {
     let Some(code) = sanitize_room_code(raw_code) else {
         return Ok(None);
     };
@@ -612,7 +608,10 @@ pub async fn render_spa_index_html(
                     let plat_upper = rom.platform.to_ascii_uppercase();
                     SpaPageMeta {
                         site_name: site_title.clone(),
-                        title: format!("{} ({}) · 在线游玩 | {}", rom.title, plat_upper, site_title),
+                        title: format!(
+                            "{} ({}) · 在线游玩 | {}",
+                            rom.title, plat_upper, site_title
+                        ),
                         description: format!(
                             "在{}打开浏览器即点即玩《{}》，支持云存档、手柄与好友双人联机一起玩。",
                             site_title, rom.title
@@ -666,24 +665,24 @@ fn inject_meta_into_html(template_html: &str, meta: &SpaPageMeta) -> String {
     let esc_image = escape_html(&meta.og_image);
 
     let title_tag = format!("<title>{esc_title}</title>");
-    let (with_title, replaced_title) =
-        if let Some(t_start) = find_ascii_case_insensitive(template_html, "<title>") {
-            let after_open = t_start + "<title>".len();
-            if let Some(rel_end) =
-                find_ascii_case_insensitive(&template_html[after_open..], "</title>")
-            {
-                let t_end = after_open + rel_end + "</title>".len();
-                let mut buf = String::with_capacity(template_html.len() + title_tag.len());
-                buf.push_str(&template_html[..t_start]);
-                buf.push_str(&title_tag);
-                buf.push_str(&template_html[t_end..]);
-                (buf, true)
-            } else {
-                (template_html.to_string(), false)
-            }
+    let (with_title, replaced_title) = if let Some(t_start) =
+        find_ascii_case_insensitive(template_html, "<title>")
+    {
+        let after_open = t_start + "<title>".len();
+        if let Some(rel_end) = find_ascii_case_insensitive(&template_html[after_open..], "</title>")
+        {
+            let t_end = after_open + rel_end + "</title>".len();
+            let mut buf = String::with_capacity(template_html.len() + title_tag.len());
+            buf.push_str(&template_html[..t_start]);
+            buf.push_str(&title_tag);
+            buf.push_str(&template_html[t_end..]);
+            (buf, true)
         } else {
             (template_html.to_string(), false)
-        };
+        }
+    } else {
+        (template_html.to_string(), false)
+    };
 
     let mut injected = String::with_capacity(1024);
     if !replaced_title {
@@ -871,9 +870,7 @@ async fn fetch_thumbnail_rgba(state: &AppState, file_path: Option<&str>) -> Opti
         buf.extend_from_slice(&chunk);
     }
 
-    image::load_from_memory(&buf)
-        .ok()
-        .map(|img| img.to_rgba8())
+    image::load_from_memory(&buf).ok().map(|img| img.to_rgba8())
 }
 
 fn encode_png_bytes(img: &RgbaImage) -> AppResult<Bytes> {
@@ -908,9 +905,7 @@ async fn og_site_png_handler(
     .await
     .map_err(|e| AppError::Internal(format!("OG render join error: {e}")))??;
 
-    static_og_cache()
-        .insert(cache_key, png_bytes.clone())
-        .await;
+    static_og_cache().insert(cache_key, png_bytes.clone()).await;
     Ok(build_png_response(&headers, png_bytes, 300))
 }
 
@@ -961,9 +956,7 @@ async fn og_rom_png_handler(
     .await
     .map_err(|e| AppError::Internal(format!("OG render join error: {e}")))??;
 
-    static_og_cache()
-        .insert(cache_key, png_bytes.clone())
-        .await;
+    static_og_cache().insert(cache_key, png_bytes.clone()).await;
     Ok(build_png_response(&headers, png_bytes, 300))
 }
 
@@ -1049,15 +1042,15 @@ struct RoomPosterSpec<'a> {
 
 fn platform_theme_color(platform: &str) -> [u8; 3] {
     match platform.to_ascii_lowercase().as_str() {
-        "arcade" => [245, 158, 11], // Amber arcade neon
-        "nes" | "fc" => [239, 68, 68], // Famicom crimson
-        "snes" | "sfc" => [139, 92, 246], // Super Famicom violet
-        "gba" | "gb" | "gbc" => [59, 130, 246], // Game Boy cobalt
+        "arcade" => [245, 158, 11],                        // Amber arcade neon
+        "nes" | "fc" => [239, 68, 68],                     // Famicom crimson
+        "snes" | "sfc" => [139, 92, 246],                  // Super Famicom violet
+        "gba" | "gb" | "gbc" => [59, 130, 246],            // Game Boy cobalt
         "md" | "genesis" | "sms" | "gg" => [14, 165, 233], // Mega Drive sky
-        "psx" | "ps1" => [99, 102, 241], // PlayStation indigo
-        "nds" => [16, 185, 129], // Dual-screen emerald
-        "pce" | "ngp" | "ws" => [236, 72, 153], // Retro magenta
-        _ => [99, 102, 241], // Default indigo
+        "psx" | "ps1" => [99, 102, 241],                   // PlayStation indigo
+        "nds" => [16, 185, 129],                           // Dual-screen emerald
+        "pce" | "ngp" | "ws" => [236, 72, 153],            // Retro magenta
+        _ => [99, 102, 241],                               // Default indigo
     }
 }
 
@@ -1325,7 +1318,15 @@ fn draw_crt_showcase_panel(
     stroke_rounded_rect(img, sx, sy, sw, sh, 12, 1, [148, 163, 184, 70]);
 
     // Bottom CRT bezel status bar (y: 516..540)
-    fill_rounded_rect(img, sx + 4, 520, 12, 12, 6, [accent[0], accent[1], accent[2], 240]);
+    fill_rounded_rect(
+        img,
+        sx + 4,
+        520,
+        12,
+        12,
+        6,
+        [accent[0], accent[1], accent[2], 240],
+    );
     fill_rounded_rect(img, sx + 7, 523, 6, 6, 3, [255, 255, 255, 200]);
 
     let footer_label = format!("{} // {}", platform_label, sub_code);
@@ -1383,7 +1384,11 @@ fn blit_thumbnail_in_crt(
             let r = (p[0] as u32 * 38 / 100) as u8;
             let g = (p[1] as u32 * 38 / 100) as u8;
             let b = (p[2] as u32 * 44 / 100) as u8;
-            canvas.put_pixel((sx + dx as i32) as u32, (sy + dy as i32) as u32, Rgba([r, g, b, 255]));
+            canvas.put_pixel(
+                (sx + dx as i32) as u32,
+                (sy + dy as i32) as u32,
+                Rgba([r, g, b, 255]),
+            );
         }
     }
 
@@ -1474,7 +1479,14 @@ fn draw_stylized_pixel_crt_art(
 
     // Cartridge shell
     fill_rounded_rect(img, cart_x, cart_y, cart_w, cart_h, 14, [24, 34, 58, 250]);
-    fill_rect(img, cart_x + 22, cart_y - 10, cart_w - 44, 14, [30, 42, 70, 250]);
+    fill_rect(
+        img,
+        cart_x + 22,
+        cart_y - 10,
+        cart_w - 44,
+        14,
+        [30, 42, 70, 250],
+    );
     stroke_rounded_rect(
         img,
         cart_x,
@@ -1615,7 +1627,15 @@ fn draw_pill_badge(
     let h = (px_size * 1.65).round() as i32;
     let w = (text_w + pad_x * 2).max(56);
 
-    fill_rounded_rect(img, x, y, w, h, h / 2, [bg_rgb[0], bg_rgb[1], bg_rgb[2], 42]);
+    fill_rounded_rect(
+        img,
+        x,
+        y,
+        w,
+        h,
+        h / 2,
+        [bg_rgb[0], bg_rgb[1], bg_rgb[2], 42],
+    );
     stroke_rounded_rect(
         img,
         x,
@@ -1634,7 +1654,15 @@ fn draw_pill_badge(
 
 fn draw_qr_code_box(img: &mut RgbaImage, box_x: i32, box_y: i32, box_size: i32, url: &str) {
     // Crisp white quiet-zone box (136x136 px)
-    fill_rounded_rect(img, box_x, box_y, box_size, box_size, 12, [255, 255, 255, 255]);
+    fill_rounded_rect(
+        img,
+        box_x,
+        box_y,
+        box_size,
+        box_size,
+        12,
+        [255, 255, 255, 255],
+    );
     stroke_rounded_rect(
         img,
         box_x,
@@ -2179,7 +2207,12 @@ fn draw_wrapped_text(
     while idx < chars.len() && lines.len() < max_lines {
         if lines.len() + 1 == max_lines {
             let rem: String = chars[idx..].iter().collect();
-            lines.push(ellipsize_to_width(font_opt, rem.trim_start(), px_size, max_w));
+            lines.push(ellipsize_to_width(
+                font_opt,
+                rem.trim_start(),
+                px_size,
+                max_w,
+            ));
             break;
         }
 
@@ -2323,57 +2356,159 @@ fn draw_bitmap_glyph_5x7(
 fn bitmap_glyph_5x7(ch: char) -> Option<[u8; 7]> {
     let c = ch.to_ascii_uppercase();
     let rows = match c {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110],
-        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-        '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
-        '(' | '[' => [0b00110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b00110],
-        ')' | ']' => [0b01100, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01100],
-        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
-        '·' | '*' => [0b00000, 0b00000, 0b00100, 0b01110, 0b00100, 0b00000, 0b00000],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        '@' => [
+            0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '#' => [
+            0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010,
+        ],
+        '(' | '[' => [
+            0b00110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b00110,
+        ],
+        ')' | ']' => [
+            0b01100, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01100,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100,
+        ],
+        '·' | '*' => [
+            0b00000, 0b00000, 0b00100, 0b01110, 0b00100, 0b00000, 0b00000,
+        ],
         _ => return None,
     };
     Some(rows)

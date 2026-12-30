@@ -128,10 +128,16 @@ mod tests {
     #[test]
     fn skips_empty_or_unrelated_cookies_and_supports_multiple_cookie_headers() {
         let mut headers = HeaderMap::new();
-        headers.append(header::COOKIE, HeaderValue::from_static("other=1; session="));
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; session="),
+        );
         assert_eq!(extract_session_cookie(&headers), None);
 
-        headers.append(header::COOKIE, HeaderValue::from_static("session=valid_token_42"));
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("session=valid_token_42"),
+        );
         assert_eq!(
             extract_session_cookie(&headers),
             Some("valid_token_42".to_string())
@@ -141,10 +147,7 @@ mod tests {
     #[test]
     fn evaluates_adaptive_secure_cookie_policy() {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-proto",
-            HeaderValue::from_static("https, http"),
-        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
 
         // Always / Never override headers and scheme
         assert!(should_use_secure_cookie(
@@ -184,10 +187,7 @@ mod tests {
 
         // First hop http followed by https must evaluate to false
         let mut spoof_headers = HeaderMap::new();
-        spoof_headers.insert(
-            "x-forwarded-proto",
-            HeaderValue::from_static("http, https"),
-        );
+        spoof_headers.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
         assert!(!should_use_secure_cookie(
             &spoof_headers,
             true,

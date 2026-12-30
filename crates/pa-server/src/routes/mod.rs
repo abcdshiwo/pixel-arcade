@@ -1,7 +1,7 @@
 pub mod auth_settings_cores_admin;
 pub mod og_seo;
-pub mod rooms;
 pub mod roms_builds;
+pub mod rooms;
 pub mod saves;
 
 use axum::Router;

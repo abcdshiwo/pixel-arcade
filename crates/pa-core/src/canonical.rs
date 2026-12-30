@@ -89,7 +89,10 @@ mod tests {
             canonicalize_lf_bytes(raw).unwrap(),
             b"line1\nline2\nline3\rsolo\n"
         );
-        assert_eq!(canonicalize_lf_bytes(&[0xff, 0xfe]), Err(CoreError::InvalidUtf8));
+        assert_eq!(
+            canonicalize_lf_bytes(&[0xff, 0xfe]),
+            Err(CoreError::InvalidUtf8)
+        );
     }
 
     #[test]

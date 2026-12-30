@@ -177,7 +177,12 @@ impl TestHarness {
         (user, format!("session={token}"))
     }
 
-    async fn seed_core_artifact(&self, core_name: &str, display_version: &str, hex_char: char) -> i64 {
+    async fn seed_core_artifact(
+        &self,
+        core_name: &str,
+        display_version: &str,
+        hex_char: char,
+    ) -> i64 {
         let js_sha = hex_char.to_string().repeat(64);
         let wasm_sha = format!("f{}", &js_sha[1..]);
         let fp = format!("e{}", &js_sha[1..]);
@@ -344,13 +349,12 @@ impl TestHarness {
         }
 
         if flavor == "verified" {
-            let core_fp: String = sqlx::query_scalar(
-                "SELECT artifact_fingerprint FROM core_artifacts WHERE id = $1",
-            )
-            .bind(core_id)
-            .fetch_one(&self.pool)
-            .await
-            .expect("fetch core fp");
+            let core_fp: String =
+                sqlx::query_scalar("SELECT artifact_fingerprint FROM core_artifacts WHERE id = $1")
+                    .bind(core_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("fetch core fp");
 
             sqlx::query(
                 r#"
@@ -410,9 +414,12 @@ impl TestHarness {
         self.pool.close().await;
 
         if let Ok(admin_pool) = connect_pool(&self.admin_db_url, 1).await {
-            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.db_name))
-                .execute(&admin_pool)
-                .await;
+            let _ = sqlx::query(&format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                self.db_name
+            ))
+            .execute(&admin_pool)
+            .await;
             admin_pool.close().await;
         }
     }
@@ -563,8 +570,12 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
     let home_html = home_res.text().await.unwrap();
     assert!(home_html.contains("<title>像素游戏厅 · Pixel Arcade 在线怀旧游戏厅</title>"));
     assert!(home_html.contains(r#"<link rel="canonical" href="https://arcade.example.com/">"#));
-    assert!(home_html.contains(r#"<meta property="og:title" content="像素游戏厅 · Pixel Arcade 在线怀旧游戏厅">"#));
-    assert!(home_html.contains(r#"<meta property="og:image" content="https://arcade.example.com/api/og/site.png">"#));
+    assert!(home_html.contains(
+        r#"<meta property="og:title" content="像素游戏厅 · Pixel Arcade 在线怀旧游戏厅">"#
+    ));
+    assert!(home_html.contains(
+        r#"<meta property="og:image" content="https://arcade.example.com/api/og/site.png">"#
+    ));
     assert!(home_html.contains(r#"<meta property="og:image:width" content="1200">"#));
     assert!(home_html.contains(r#"<meta property="og:image:height" content="630">"#));
     assert!(home_html.contains(r#"<meta name="twitter:card" content="summary_large_image">"#));
@@ -578,7 +589,10 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .await
         .expect("GET /assets/main.js");
     assert_eq!(static_js.status(), StatusCode::OK);
-    assert_eq!(static_js.text().await.unwrap(), "console.log('spa-boot');\n");
+    assert_eq!(
+        static_js.text().await.unwrap(),
+        "console.log('spa-boot');\n"
+    );
 
     // 2. GET /rooms -> reflects exact open public room count (AB23CD + WATCH9 = 2)
     let rooms_html = h
@@ -594,7 +608,9 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .unwrap();
     assert!(rooms_html.contains("<title>联机对战大厅 · 像素游戏厅</title>"));
     assert!(rooms_html.contains("当前 2 个公开房间在线"));
-    assert!(rooms_html.contains(r#"<link rel="canonical" href="https://arcade.example.com/rooms">"#));
+    assert!(
+        rooms_html.contains(r#"<link rel="canonical" href="https://arcade.example.com/rooms">"#)
+    );
     assert_friendly_coop_copy(&rooms_html);
 
     // 3. GET /play/{public_id} -> exact ROM title, platform, og:image, canonical
@@ -631,13 +647,16 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .await
         .unwrap();
     assert!(join_html.contains("<title>一起来玩《合金弹头 X》 · 房间 AB23CD | 像素游戏厅</title>"));
-    assert!(join_html.contains("房主 @arcade_host 正在《合金弹头 X》等你一起玩（缺 2P · 来一起玩 · 房间码 AB23CD）"));
+    assert!(join_html.contains(
+        "房主 @arcade_host 正在《合金弹头 X》等你一起玩（缺 2P · 来一起玩 · 房间码 AB23CD）"
+    ));
     assert!(join_html.contains(
         r#"<meta property="og:image" content="https://arcade.example.com/api/og/room/AB23CD.png">"#
     ));
-    assert!(join_html.contains(
-        r#"<link rel="canonical" href="https://arcade.example.com/join/AB23CD">"#
-    ));
+    assert!(
+        join_html
+            .contains(r#"<link rel="canonical" href="https://arcade.example.com/join/AB23CD">"#)
+    );
     assert_friendly_coop_copy(&join_html);
 
     // Simulate 2 online peers in RoomHub -> seat_hint transitions to "多人同房游玩中"
@@ -673,9 +692,10 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .await
         .unwrap();
     assert!(play_with_room_html.contains("多人同房游玩中 · 房间码 AB23CD"));
-    assert!(play_with_room_html.contains(
-        r#"<link rel="canonical" href="https://arcade.example.com/join/AB23CD">"#
-    ));
+    assert!(
+        play_with_room_html
+            .contains(r#"<link rel="canonical" href="https://arcade.example.com/join/AB23CD">"#)
+    );
 
     // Spectator-only room -> seat_hint is "围观联机"
     let watch_html = h
@@ -755,9 +775,9 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         !xss_play_html.contains("evil.example"),
         "Invalid X-Forwarded-Host characters must be rejected: {xss_play_html}"
     );
-    assert!(xss_play_html.contains(
-        "&quot;&gt;&lt;script&gt;alert(&#39;xss&#39;&amp;1)&lt;/script&gt;"
-    ));
+    assert!(
+        xss_play_html.contains("&quot;&gt;&lt;script&gt;alert(&#39;xss&#39;&amp;1)&lt;/script&gt;")
+    );
 
     let xss_join_html = h
         .client
@@ -769,9 +789,9 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .await
         .unwrap();
     assert!(!xss_join_html.contains("<script>alert("));
-    assert!(xss_join_html.contains(
-        "&quot;&gt;&lt;script&gt;alert(&#39;xss&#39;&amp;1)&lt;/script&gt;"
-    ));
+    assert!(
+        xss_join_html.contains("&quot;&gt;&lt;script&gt;alert(&#39;xss&#39;&amp;1)&lt;/script&gt;")
+    );
 
     h.shutdown().await;
 }

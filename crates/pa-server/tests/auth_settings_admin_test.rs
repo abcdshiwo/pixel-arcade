@@ -623,7 +623,10 @@ async fn adaptive_secure_cookie_and_auth_token_bucket_rate_limiting() {
         .unwrap()
         .parse()
         .expect("numeric Retry-After seconds");
-    assert!(retry_after >= 1, "expected Retry-After >= 1, got {retry_after}");
+    assert!(
+        retry_after >= 1,
+        "expected Retry-After >= 1, got {retry_after}"
+    );
     assert_eq!(
         throttled.json::<Value>().await.unwrap(),
         json!({ "error": "请求过于频繁，请稍后再试" })
@@ -655,11 +658,13 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
     std::fs::create_dir_all(bios_dir.join("arcade")).unwrap();
     std::fs::create_dir_all(bios_dir.join("fds")).unwrap();
 
-    let fbneo_js_bytes = b"// EmulatorJS fbneo loader\r\nexport function bootFbneo() { return 42; }\r\n";
+    let fbneo_js_bytes =
+        b"// EmulatorJS fbneo loader\r\nexport function bootFbneo() { return 42; }\r\n";
     let fbneo_js_canonical =
         b"// EmulatorJS fbneo loader\nexport function bootFbneo() { return 42; }\n";
     let fbneo_wasm_bytes: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(7)).collect();
-    let neogeo_zip_bytes: Vec<u8> = b"PK\x03\x04fake-neogeo-bios-archive-payload-0123456789".to_vec();
+    let neogeo_zip_bytes: Vec<u8> =
+        b"PK\x03\x04fake-neogeo-bios-archive-payload-0123456789".to_vec();
 
     let fceumm_js_bytes = b"export const fceumm = true;\n";
     let fceumm_wasm_bytes: Vec<u8> = (0..64u8).collect();
@@ -667,7 +672,11 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
 
     std::fs::write(cores_dir.join("fbneo.js"), fbneo_js_bytes).unwrap();
     std::fs::write(cores_dir.join("fbneo.wasm"), &fbneo_wasm_bytes).unwrap();
-    std::fs::write(bios_dir.join("arcade").join("neogeo.zip"), &neogeo_zip_bytes).unwrap();
+    std::fs::write(
+        bios_dir.join("arcade").join("neogeo.zip"),
+        &neogeo_zip_bytes,
+    )
+    .unwrap();
 
     std::fs::write(cores_dir.join("fceumm.js"), fceumm_js_bytes).unwrap();
     std::fs::write(cores_dir.join("fceumm.wasm"), &fceumm_wasm_bytes).unwrap();
@@ -702,7 +711,10 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
     let client = build_raw_client();
 
     // --- /api/cores/{fp}/{sha}/fbneo.wasm: 200, Range 206, ETag 304 ---
-    let wasm_url = format!("{}/api/cores/{fbneo_fp}/{fbneo_wasm_sha}/fbneo.wasm", h.base_url);
+    let wasm_url = format!(
+        "{}/api/cores/{fbneo_fp}/{fbneo_wasm_sha}/fbneo.wasm",
+        h.base_url
+    );
     let wasm_200 = client.get(&wasm_url).send().await.unwrap();
     assert_eq!(wasm_200.status(), StatusCode::OK);
     assert_eq!(
@@ -715,13 +727,24 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
     );
     let wasm_etag = format!("\"{fbneo_wasm_sha}\"");
     assert_eq!(
-        wasm_200.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+        wasm_200
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         wasm_etag
     );
-    assert_eq!(wasm_200.bytes().await.unwrap().as_ref(), fbneo_wasm_bytes.as_slice());
+    assert_eq!(
+        wasm_200.bytes().await.unwrap().as_ref(),
+        fbneo_wasm_bytes.as_slice()
+    );
 
     // Canonicalized LF JS core asset
-    let js_url = format!("{}/api/cores/{fbneo_fp}/{fbneo_js_sha}/fbneo.js", h.base_url);
+    let js_url = format!(
+        "{}/api/cores/{fbneo_fp}/{fbneo_js_sha}/fbneo.js",
+        h.base_url
+    );
     let js_200 = client.get(&js_url).send().await.unwrap();
     assert_eq!(js_200.status(), StatusCode::OK);
     assert_eq!(js_200.bytes().await.unwrap().as_ref(), fbneo_js_canonical);
@@ -784,7 +807,12 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
     );
     let bios_etag = format!("\"{neogeo_sha}\"");
     assert_eq!(
-        bios_200.headers().get(header::ETAG).unwrap().to_str().unwrap(),
+        bios_200
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         bios_etag
     );
     assert_eq!(
@@ -825,7 +853,10 @@ async fn cores_and_bios_stream_full_range_and_conditional_304_after_seed() {
     assert!(bios_304.bytes().await.unwrap().is_empty());
 
     // Non-.zip BIOS (`disksys.rom`) serves application/octet-stream
-    let bios_rom_url = format!("{}/api/bios/{fceumm_fp}/{disksys_sha}/disksys.rom", h.base_url);
+    let bios_rom_url = format!(
+        "{}/api/bios/{fceumm_fp}/{disksys_sha}/disksys.rom",
+        h.base_url
+    );
     let bios_rom_200 = client.get(&bios_rom_url).send().await.unwrap();
     assert_eq!(bios_rom_200.status(), StatusCode::OK);
     assert_eq!(
@@ -1044,7 +1075,10 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
         .await
         .unwrap();
     assert_eq!(del_res.status(), StatusCode::OK);
-    assert_eq!(del_res.json::<Value>().await.unwrap(), json!({ "ok": true }));
+    assert_eq!(
+        del_res.json::<Value>().await.unwrap(),
+        json!({ "ok": true })
+    );
 
     // Deleting an already-deleted user returns 404 {"error": "not found"}
     let del_again = admin_client
@@ -1123,7 +1157,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
 
 #[tokio::test]
 async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quota_zero_and_session_flush()
-{
+ {
     let h = TestHarness::spawn_with_config(|cfg| {
         std::fs::create_dir_all(cfg.web_dist_dir.join("assets")).unwrap();
         std::fs::write(
@@ -1150,7 +1184,10 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
         .await
         .unwrap();
     assert_eq!(health_res.status(), StatusCode::OK);
-    assert_eq!(health_res.json::<Value>().await.unwrap(), json!({ "ok": true }));
+    assert_eq!(
+        health_res.json::<Value>().await.unwrap(),
+        json!({ "ok": true })
+    );
 
     // 2. Static asset in WEB_DIST_DIR is served directly
     let asset_res = raw
@@ -1165,13 +1202,19 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
     );
 
     // 3. Vue Router SPA paths fall back to 200 index.html
-    for spa_path in ["/", "/rooms", "/play/1", "/my", "/my-roms", "/admin", "/auth"] {
+    for spa_path in [
+        "/", "/rooms", "/play/1", "/my", "/my-roms", "/admin", "/auth",
+    ] {
         let res = raw
             .get(format!("{}{spa_path}", h.base_url))
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "SPA path {spa_path} must return 200");
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "SPA path {spa_path} must return 200"
+        );
         let ct = res
             .headers()
             .get(header::CONTENT_TYPE)

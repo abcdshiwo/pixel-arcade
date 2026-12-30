@@ -504,9 +504,7 @@ pub fn split_member_subtraction(
 
     candidate_members
         .iter()
-        .filter(|m| {
-            !parent_keys.contains(&(m.name.as_str(), m.size, m.normalized_crc32_8hex()))
-        })
+        .filter(|m| !parent_keys.contains(&(m.name.as_str(), m.size, m.normalized_crc32_8hex())))
         .cloned()
         .collect()
 }
@@ -515,7 +513,10 @@ fn read_regular_file(path: &Path, label: &str) -> anyhow::Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("{label} is missing: {}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!("{label} must be a regular non-symlink file: {}", path.display());
+        bail!(
+            "{label} must be a regular non-symlink file: {}",
+            path.display()
+        );
     }
     fs::read(path).with_context(|| format!("failed to read {label}: {}", path.display()))
 }
@@ -612,9 +613,7 @@ pub fn load_and_verify_contract_ledger(
         let actual_sha = sha256_hex(&bytes);
         let expected_sha = &file_hashes[name];
         if &actual_sha != expected_sha {
-            bail!(
-                "contract hash mismatch for {name}: expected {expected_sha}, got {actual_sha}"
-            );
+            bail!("contract hash mismatch for {name}: expected {expected_sha}, got {actual_sha}");
         }
         let parsed: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse contract JSON {name}"))?;
@@ -782,9 +781,7 @@ fn validate_manifest_internal(manifest: &ImportBatchManifest) -> anyhow::Result<
                         archive.candidate_id
                     );
                 }
-                if idx > 0
-                    && archive.members[idx - 1].name.as_bytes() >= member.name.as_bytes()
-                {
+                if idx > 0 && archive.members[idx - 1].name.as_bytes() >= member.name.as_bytes() {
                     bail!(
                         "manifest members for candidate {} are not sorted in UTF-8 byte order",
                         archive.candidate_id
@@ -796,7 +793,10 @@ fn validate_manifest_internal(manifest: &ImportBatchManifest) -> anyhow::Result<
                 )?;
                 normalize_sha256(
                     &member.sha256,
-                    &format!("member SHA-256 for {}!{}", archive.candidate_id, member.name),
+                    &format!(
+                        "member SHA-256 for {}!{}",
+                        archive.candidate_id, member.name
+                    ),
                 )
                 .map_err(|e| anyhow!(e))?;
                 validate_source_member_reference(
@@ -830,7 +830,9 @@ fn validate_manifest_internal(manifest: &ImportBatchManifest) -> anyhow::Result<
 
     let res_ids: HashSet<&str> = resolution_states.keys().copied().collect();
     if archive_ids != res_ids || thumbnail_ids != res_ids {
-        bail!("manifest candidateId coverage mismatch across resolutions, archives, and thumbnails");
+        bail!(
+            "manifest candidateId coverage mismatch across resolutions, archives, and thumbnails"
+        );
     }
 
     Ok(())
@@ -882,10 +884,7 @@ fn verify_manifest_contract_binding(
         if contract_by_id.insert(row.id.as_str(), row).is_some() {
             bail!("candidates.json contains duplicate candidate id {}", row.id);
         }
-        contract_by_core_set.insert(
-            (row.core_artifact_id.as_str(), row.set_name.as_str()),
-            row,
-        );
+        contract_by_core_set.insert((row.core_artifact_id.as_str(), row.set_name.as_str()), row);
     }
 
     let resolution_by_id: HashMap<&str, &CandidateResolution> = manifest
@@ -905,7 +904,9 @@ fn verify_manifest_contract_binding(
         .collect();
 
     if resolution_by_id.len() != contract_by_id.len()
-        || resolution_by_id.keys().any(|id| !contract_by_id.contains_key(id))
+        || resolution_by_id
+            .keys()
+            .any(|id| !contract_by_id.contains_key(id))
     {
         bail!("candidate contract coverage mismatch between manifest and candidates.json");
     }
@@ -930,8 +931,10 @@ fn verify_manifest_contract_binding(
             .as_deref()
             .or(contract.dat_parent_set_name.as_deref())
             .unwrap_or(contract.set_name.as_str());
-        let expected_archive_path =
-            format!("archives/{}/{}.zip", contract.core_artifact_id, contract.set_name);
+        let expected_archive_path = format!(
+            "archives/{}/{}.zip",
+            contract.core_artifact_id, contract.set_name
+        );
 
         if archive.core_artifact_id != contract.core_artifact_id
             || archive.set_name != contract.set_name
@@ -962,7 +965,10 @@ fn verify_manifest_contract_binding(
             expected_mounts.push(ManifestArchiveMount {
                 role: "parent".to_string(),
                 candidate_id: parent.id.clone(),
-                path: format!("archives/{}/{}.zip", parent.core_artifact_id, parent.set_name),
+                path: format!(
+                    "archives/{}/{}.zip",
+                    parent.core_artifact_id, parent.set_name
+                ),
             });
             expected_members = split_member_subtraction(&contract.members, &parent.members);
         }
@@ -990,7 +996,9 @@ fn verify_manifest_contract_binding(
                 })
                 .collect();
             if actual_tuples != expected_tuples {
-                bail!("candidate {candidate_id} archive members do not match expected contract output");
+                bail!(
+                    "candidate {candidate_id} archive members do not match expected contract output"
+                );
             }
         }
 
@@ -1026,10 +1034,7 @@ pub fn parse_and_verify_manifest(
         .as_object()
         .ok_or_else(|| anyhow!("manifest JSON root must be an object"))?;
 
-    let kind = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
     let schema_version = obj
         .get("schemaVersion")
         .and_then(Value::as_u64)
@@ -1042,8 +1047,7 @@ pub fn parse_and_verify_manifest(
         .get("manifestSha256")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("manifestSha256 must be a 64-character SHA-256 string"))?;
-    let claimed_sha =
-        normalize_sha256(claimed_raw, "manifestSha256").map_err(|e| anyhow!(e))?;
+    let claimed_sha = normalize_sha256(claimed_raw, "manifestSha256").map_err(|e| anyhow!(e))?;
 
     let mut body_obj = obj.clone();
     body_obj.remove("manifestSha256");
@@ -1073,7 +1077,12 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    fn setup_manifest_fixture() -> (TempDir, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    fn setup_manifest_fixture() -> (
+        TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
         let tmp = TempDir::new().unwrap();
         let batch_root = tmp.path().join("batch");
         let contracts_dir = tmp.path().join("contracts");
@@ -1090,10 +1099,8 @@ mod tests {
             ("nffu.03".into(), parent_prog.clone()),
         ])
         .unwrap();
-        let (clone_zip, clone_verified) = build_deterministic_zip(&[
-            ("nffj.03".into(), clone_prog.clone()),
-        ])
-        .unwrap();
+        let (clone_zip, clone_verified) =
+            build_deterministic_zip(&[("nffj.03".into(), clone_prog.clone())]).unwrap();
 
         fs::write(
             batch_root.join("archives/fbalpha2012_cps2_028/1944.zip"),
@@ -1195,9 +1202,15 @@ mod tests {
         });
 
         let docs = [
-            ("alias-folds.json", json!({ "schemaVersion": 1, "rows": [] })),
+            (
+                "alias-folds.json",
+                json!({ "schemaVersion": 1, "rows": [] }),
+            ),
             ("candidates.json", candidates_json),
-            ("cores.json", json!({ "schemaVersion": 1, "cores": [core_entry.clone()] })),
+            (
+                "cores.json",
+                json!({ "schemaVersion": 1, "cores": [core_entry.clone()] }),
+            ),
             ("sources.json", json!({ "schemaVersion": 1, "inputs": [] })),
         ];
 
@@ -1351,8 +1364,7 @@ mod tests {
         assert_eq!(parsed_only.archives.len(), 2);
 
         // With contracts_dir (SHA256SUMS.txt + 4 contract JSON ledgers)
-        let parsed_bound =
-            parse_and_verify_manifest(&manifest_path, Some(&contracts_dir)).unwrap();
+        let parsed_bound = parse_and_verify_manifest(&manifest_path, Some(&contracts_dir)).unwrap();
         assert_eq!(parsed_bound, parsed_only);
 
         // Parallel archive verification across the batch
@@ -1379,10 +1391,9 @@ mod tests {
         let sources_path = contracts_dir.join("sources.json");
         let orig_sources = fs::read(&sources_path).unwrap();
         fs::write(&sources_path, b"{\"schemaVersion\":1,\"inputs\":[1]}\n").unwrap();
-        let err_contract =
-            parse_and_verify_manifest(&manifest_path, Some(&contracts_dir))
-                .unwrap_err()
-                .to_string();
+        let err_contract = parse_and_verify_manifest(&manifest_path, Some(&contracts_dir))
+            .unwrap_err()
+            .to_string();
         assert!(
             err_contract.contains("contract hash mismatch for sources.json"),
             "got: {err_contract}"
@@ -1393,10 +1404,9 @@ mod tests {
         let mut sums = fs::read(contracts_dir.join("SHA256SUMS.txt")).unwrap();
         sums.push(b'\n');
         fs::write(contracts_dir.join("SHA256SUMS.txt"), sums).unwrap();
-        let err_binding =
-            parse_and_verify_manifest(&manifest_path, Some(&contracts_dir))
-                .unwrap_err()
-                .to_string();
+        let err_binding = parse_and_verify_manifest(&manifest_path, Some(&contracts_dir))
+            .unwrap_err()
+            .to_string();
         assert!(
             err_binding.contains("manifest.contracts hash binding mismatch"),
             "got: {err_binding}"
@@ -1426,4 +1436,3 @@ mod tests {
         );
     }
 }
-

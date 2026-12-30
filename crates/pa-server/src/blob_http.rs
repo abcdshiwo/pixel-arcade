@@ -45,7 +45,11 @@ pub async fn serve_blob_asset(
             let mut resp = Response::new(Body::empty());
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             insert_header(resp.headers_mut(), header::ETAG, etag);
-            insert_header(resp.headers_mut(), header::CACHE_CONTROL, opts.cache_control);
+            insert_header(
+                resp.headers_mut(),
+                header::CACHE_CONTROL,
+                opts.cache_control,
+            );
             return Ok(resp);
         }
     }
@@ -57,7 +61,11 @@ pub async fn serve_blob_asset(
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::TEMPORARY_REDIRECT;
         insert_header(resp.headers_mut(), header::LOCATION, &redirect_url);
-        insert_header(resp.headers_mut(), header::CACHE_CONTROL, opts.cache_control);
+        insert_header(
+            resp.headers_mut(),
+            header::CACHE_CONTROL,
+            opts.cache_control,
+        );
         if let Some(etag) = quoted_etag.as_deref() {
             insert_header(resp.headers_mut(), header::ETAG, etag);
         }

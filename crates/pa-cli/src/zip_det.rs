@@ -83,7 +83,9 @@ pub fn validate_safe_zip_member_name(name: &str) -> anyhow::Result<()> {
         bail!("ZIP member name contains forbidden backslash or NUL: {name:?}");
     }
     if name.starts_with('/') || name.ends_with('/') {
-        bail!("ZIP member name must be a relative file path without leading/trailing slash: {name}");
+        bail!(
+            "ZIP member name must be a relative file path without leading/trailing slash: {name}"
+        );
     }
     let bytes = name.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -112,14 +114,24 @@ pub fn normalize_crc32_hex(value: &str, label: &str) -> anyhow::Result<String> {
 
 fn read_u16_le(bytes: &[u8], offset: usize, label: &str) -> anyhow::Result<u16> {
     let slice = bytes
-        .get(offset..offset.checked_add(2).ok_or_else(|| anyhow!("overflow reading {label}"))?)
+        .get(
+            offset
+                ..offset
+                    .checked_add(2)
+                    .ok_or_else(|| anyhow!("overflow reading {label}"))?,
+        )
         .ok_or_else(|| anyhow!("malformed ZIP: truncated while reading {label}"))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize, label: &str) -> anyhow::Result<u32> {
     let slice = bytes
-        .get(offset..offset.checked_add(4).ok_or_else(|| anyhow!("overflow reading {label}"))?)
+        .get(
+            offset
+                ..offset
+                    .checked_add(4)
+                    .ok_or_else(|| anyhow!("overflow reading {label}"))?,
+        )
         .ok_or_else(|| anyhow!("malformed ZIP: truncated while reading {label}"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -127,7 +139,10 @@ fn read_u32_le(bytes: &[u8], offset: usize, label: &str) -> anyhow::Result<u32> 
 fn find_eocd_offset(bytes: &[u8]) -> anyhow::Result<usize> {
     const MIN_EOCD_SIZE: usize = 22;
     if bytes.len() < MIN_EOCD_SIZE {
-        bail!("archive is too small to be a valid ZIP ({} bytes)", bytes.len());
+        bail!(
+            "archive is too small to be a valid ZIP ({} bytes)",
+            bytes.len()
+        );
     }
     let min_offset = bytes
         .len()
@@ -189,9 +204,15 @@ pub fn verify_prepared_zip_bytes(
                 member.size
             );
         }
-        let crc = normalize_crc32_hex(&member.crc32, &format!("expected CRC32 for {}", member.name))?;
-        let sha = normalize_sha256(&member.sha256, &format!("expected SHA-256 for {}", member.name))
-            .map_err(|e| anyhow!(e))?;
+        let crc = normalize_crc32_hex(
+            &member.crc32,
+            &format!("expected CRC32 for {}", member.name),
+        )?;
+        let sha = normalize_sha256(
+            &member.sha256,
+            &format!("expected SHA-256 for {}", member.name),
+        )
+        .map_err(|e| anyhow!(e))?;
         normalized_expected.push((member.name.as_str(), member.size, crc, sha));
     }
 
@@ -380,7 +401,10 @@ pub fn verify_prepared_zip_bytes(
             .checked_add(entry.compressed_size as usize)
             .ok_or_else(|| anyhow!("local payload range overflow for {}", entry.name))?;
         if next_local_offset > central_offset as usize {
-            bail!("local payload for {} overlaps central directory", entry.name);
+            bail!(
+                "local payload for {} overlaps central directory",
+                entry.name
+            );
         }
 
         let local_name = std::str::from_utf8(&bytes[lo + 30..lo + 30 + local_name_len])
@@ -425,8 +449,14 @@ pub fn verify_prepared_zip_bytes(
             .with_context(|| format!("failed to open ZIP member #{idx} ({exp_name})"))?;
 
         if let Some(dt) = zip_file.last_modified()
-            && (dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second())
-                != (1980, 1, 1, 0, 0, 0)
+            && (
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second(),
+            ) != (1980, 1, 1, 0, 0, 0)
         {
             bail!("ZIP member {exp_name} timestamp is not 1980-01-01 00:00:00");
         }
@@ -462,16 +492,12 @@ pub fn verify_prepared_zip_bytes(
         }
         let actual_crc = format!("{crc_num:08x}");
         if actual_crc != *exp_crc {
-            bail!(
-                "ZIP member {exp_name} CRC32 mismatch: expected {exp_crc}, got {actual_crc}"
-            );
+            bail!("ZIP member {exp_name} CRC32 mismatch: expected {exp_crc}, got {actual_crc}");
         }
 
         let actual_sha = sha256_hex(&data);
         if actual_sha != *exp_sha {
-            bail!(
-                "ZIP member {exp_name} SHA-256 mismatch: expected {exp_sha}, got {actual_sha}"
-            );
+            bail!("ZIP member {exp_name} SHA-256 mismatch: expected {exp_sha}, got {actual_sha}");
         }
     }
 
@@ -544,8 +570,13 @@ fn verify_single_archive_target(target: &ArchiveVerificationTarget) -> anyhow::R
     )
     .map_err(|e| anyhow!(e))?;
 
-    let meta = fs::symlink_metadata(&target.path)
-        .with_context(|| format!("missing archive file for {}: {}", target.label, target.path.display()))?;
+    let meta = fs::symlink_metadata(&target.path).with_context(|| {
+        format!(
+            "missing archive file for {}: {}",
+            target.label,
+            target.path.display()
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         bail!(
             "archive for {} must be a regular non-symlink file: {}",
@@ -562,8 +593,13 @@ fn verify_single_archive_target(target: &ArchiveVerificationTarget) -> anyhow::R
         );
     }
 
-    let bytes = fs::read(&target.path)
-        .with_context(|| format!("failed to read archive for {}: {}", target.label, target.path.display()))?;
+    let bytes = fs::read(&target.path).with_context(|| {
+        format!(
+            "failed to read archive for {}: {}",
+            target.label,
+            target.path.display()
+        )
+    })?;
     if bytes.len() as u64 != target.expected_archive_size {
         bail!(
             "archive file size changed while reading {}: expected {}, got {}",
@@ -583,8 +619,12 @@ fn verify_single_archive_target(target: &ArchiveVerificationTarget) -> anyhow::R
         );
     }
 
-    verify_prepared_zip_bytes(&bytes, &target.expected_members)
-        .with_context(|| format!("inner deterministic ZIP verification failed for {}", target.label))?;
+    verify_prepared_zip_bytes(&bytes, &target.expected_members).with_context(|| {
+        format!(
+            "inner deterministic ZIP verification failed for {}",
+            target.label
+        )
+    })?;
 
     Ok(())
 }
@@ -606,7 +646,10 @@ pub fn verify_manifest_archives_parallel(
     let root_meta = fs::symlink_metadata(batch_root)
         .with_context(|| format!("failed to stat batch root {}", batch_root.display()))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        bail!("batch root must be a regular non-symlink directory: {}", batch_root.display());
+        bail!(
+            "batch root must be a regular non-symlink directory: {}",
+            batch_root.display()
+        );
     }
 
     let state_by_id: std::collections::HashMap<&str, &str> = manifest
@@ -739,7 +782,11 @@ fn decode_uncompressed_bmp_fallback(bytes: &[u8]) -> anyhow::Result<DynamicImage
             }
         }
         8 => {
-            let palette_entries = if colors_used == 0 { 256 } else { colors_used.min(256) };
+            let palette_entries = if colors_used == 0 {
+                256
+            } else {
+                colors_used.min(256)
+            };
             let palette_end = palette_offset + palette_entries * 4;
             if palette_end > pixel_offset || palette_end > bytes.len() {
                 bail!("BMP 8-bit color palette is truncated");
@@ -879,10 +926,16 @@ mod tests {
         let (zip_a, members_a) = build_deterministic_zip(&input_a).unwrap();
         let (zip_b, members_b) = build_deterministic_zip(&input_b).unwrap();
 
-        assert_eq!(zip_a, zip_b, "deterministic ZIP output must be order-invariant");
+        assert_eq!(
+            zip_a, zip_b,
+            "deterministic ZIP output must be order-invariant"
+        );
         assert_eq!(members_a, members_b);
         assert_eq!(
-            members_a.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            members_a
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["41-1m.3a", "41_19.12c", "nested/sub.rom", "z_rom.bin"]
         );
 
@@ -904,7 +957,10 @@ mod tests {
             "dir//file.rom",
             "bad\0name.rom",
         ] {
-            assert!(validate_safe_zip_member_name(bad).is_err(), "accepted {bad:?}");
+            assert!(
+                validate_safe_zip_member_name(bad).is_err(),
+                "accepted {bad:?}"
+            );
             assert!(
                 build_deterministic_zip(&[(bad.to_string(), b"x".to_vec())]).is_err(),
                 "builder accepted {bad:?}"
@@ -913,10 +969,7 @@ mod tests {
 
         // Also craft raw ZIP bytes containing `../evil` directly in headers
         let payload = b"evil";
-        let raw_traversal = craft_raw_zip(
-            &[("../evil", payload, 0, 0, 33, None)],
-            b"",
-        );
+        let raw_traversal = craft_raw_zip(&[("../evil", payload, 0, 0, 33, None)], b"");
         let exp = vec![ExpectedZipMember {
             name: "../evil".into(),
             size: 4,
@@ -956,17 +1009,12 @@ mod tests {
         assert!(verify_prepared_zip_bytes(&unsorted_raw, &good_expected).is_err());
 
         // Non-empty archive comment
-        let commented_raw = craft_raw_zip(
-            &[("a.rom", b"alpha", 0, 0, 33, None)],
-            b"sneaky-comment",
-        );
+        let commented_raw =
+            craft_raw_zip(&[("a.rom", b"alpha", 0, 0, 33, None)], b"sneaky-comment");
         assert!(verify_prepared_zip_bytes(&commented_raw, &good_expected[..1]).is_err());
 
         // Drifted DOS timestamp
-        let bad_time_raw = craft_raw_zip(
-            &[("a.rom", b"alpha", 0, 12, 33, None)],
-            b"",
-        );
+        let bad_time_raw = craft_raw_zip(&[("a.rom", b"alpha", 0, 12, 33, None)], b"");
         assert!(verify_prepared_zip_bytes(&bad_time_raw, &good_expected[..1]).is_err());
     }
 
@@ -984,10 +1032,7 @@ mod tests {
         let data_start = 30 + local_name_len + local_extra_len;
         let raw_deflate = &legit_big_zip[data_start..data_start + comp_size];
 
-        let forged_bomb = craft_raw_zip(
-            &[("bomb.bin", raw_deflate, 8, 0, 33, Some(16))],
-            b"",
-        );
+        let forged_bomb = craft_raw_zip(&[("bomb.bin", raw_deflate, 8, 0, 33, Some(16))], b"");
         let small = vec![0x42u8; 16];
         let expected = vec![ExpectedZipMember {
             name: "bomb.bin".into(),
@@ -1013,7 +1058,10 @@ mod tests {
         for i in 0..24 {
             let members = vec![
                 (format!("rom_{i:02}_a.bin"), vec![i as u8; 256]),
-                (format!("rom_{i:02}_b.bin"), format!("payload-{i}").into_bytes()),
+                (
+                    format!("rom_{i:02}_b.bin"),
+                    format!("payload-{i}").into_bytes(),
+                ),
             ];
             let (zip_bytes, verified) = build_deterministic_zip(&members).unwrap();
             let path = dir.path().join(format!("set_{i:02}.zip"));
@@ -1095,4 +1143,3 @@ mod tests {
         assert_eq!((decoded_bmp.width(), decoded_bmp.height()), (4, 3));
     }
 }
-

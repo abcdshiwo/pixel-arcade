@@ -184,7 +184,11 @@ fn serialize_effective_quota_json(
     if user_quota_bytes == Some(0) {
         return json!(0);
     }
-    json!(effective_user_quota_bytes(role, user_quota_bytes, default_quota))
+    json!(effective_user_quota_bytes(
+        role,
+        user_quota_bytes,
+        default_quota
+    ))
 }
 
 // ============================================================================
@@ -252,7 +256,9 @@ async fn register_handler(
         used_bytes: inserted.4,
     };
 
-    let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
     let (token, _) = auth::create_session(&state, &auth_user, Some(&ip), user_agent).await?;
 
     let secure = should_use_secure_cookie(
@@ -328,7 +334,9 @@ async fn login_handler(
         used_bytes,
     };
 
-    let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
     let (token, _) = auth::create_session(&state, &auth_user, Some(&ip), user_agent).await?;
 
     let secure = should_use_secure_cookie(
@@ -1017,11 +1025,12 @@ async fn admin_delete_user_handler(
 
     let mut tx = state.pool().begin().await.map_err(map_sqlx_error)?;
 
-    let res = sqlx::query("UPDATE users SET status = 0, updated_at = NOW() WHERE id = $1 AND status = 1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
+    let res =
+        sqlx::query("UPDATE users SET status = 0, updated_at = NOW() WHERE id = $1 AND status = 1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
 
     if res.rows_affected() == 0 {
         let _ = tx.rollback().await;

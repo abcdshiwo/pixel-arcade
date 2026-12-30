@@ -1,8 +1,13 @@
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use bytes::Bytes;
 use pa_core::{
-    canonical::{canonicalize_lf_bytes, canonicalize_library_json, hash_canonical_library_json, sha256_hex},
+    canonical::{
+        canonicalize_lf_bytes, canonicalize_library_json, hash_canonical_library_json, sha256_hex,
+    },
     fingerprint::{CoreArtifactIdentity, compute_core_artifact_fingerprint},
     platforms::{BUILTIN_CORE_NAMES, core_bios_subdirs},
 };
@@ -199,8 +204,7 @@ pub async fn seed_builtin_cores(
             None
         };
 
-        let expected_bios_manifest_sha =
-            bios_preview.as_ref().map(|p| p.manifest_sha256.as_str());
+        let expected_bios_manifest_sha = bios_preview.as_ref().map(|p| p.manifest_sha256.as_str());
         if enabled_rows.len() == 1 {
             let existing_sha = enabled_rows[0]
                 .bios_manifest_sha256

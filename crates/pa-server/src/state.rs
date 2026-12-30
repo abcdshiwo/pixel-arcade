@@ -148,11 +148,10 @@ impl AppState {
         if let Some(cached) = self.inner.settings_cache.get(&"all").await {
             return Ok(cached);
         }
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM settings")
-                .fetch_all(self.pool())
-                .await
-                .map_err(map_sqlx_error)?;
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings")
+            .fetch_all(self.pool())
+            .await
+            .map_err(map_sqlx_error)?;
         let mut map = self.default_settings_map();
         for (k, v) in rows {
             map.insert(k, v);

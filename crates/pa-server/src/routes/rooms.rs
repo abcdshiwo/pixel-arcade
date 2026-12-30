@@ -132,8 +132,7 @@ pub(crate) async fn ready_active_build(
     .await
     .map_err(map_sqlx_error)?;
 
-    let compat_status =
-        compute_compatibility_status("complete", accepted_result.as_deref())?;
+    let compat_status = compute_compatibility_status("complete", accepted_result.as_deref())?;
 
     let has_batch_reference = if compat_status == "unverified" {
         sqlx::query_scalar::<_, bool>(
@@ -575,7 +574,10 @@ fn parse_create_room_body(body: &Bytes) -> AppResult<ParsedCreateRoom> {
         return Err(bad_req());
     };
 
-    let raw_name = obj.get("name").and_then(Value::as_str).ok_or_else(bad_req)?;
+    let raw_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(bad_req)?;
     let raw_name_chars = raw_name.chars().count();
     let trimmed_name = raw_name.trim();
     if !(1..=60).contains(&raw_name_chars) || trimmed_name.is_empty() {

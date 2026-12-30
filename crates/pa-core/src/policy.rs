@@ -3,8 +3,7 @@ use rand::Rng;
 use serde_json::Value;
 
 const ROOM_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-const PEER_ID_ALPHABET: &[u8] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+const PEER_ID_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
 
 pub fn is_manual_build_details(details: Option<&Value>) -> bool {
     details
@@ -65,11 +64,7 @@ pub fn effective_user_quota_bytes(
         return None;
     }
     let effective = user_quota_bytes.unwrap_or(default_user_quota_bytes);
-    if effective > 0 {
-        Some(effective)
-    } else {
-        None
-    }
+    if effective > 0 { Some(effective) } else { None }
 }
 
 pub fn check_quota_allowance(
@@ -261,14 +256,20 @@ mod tests {
         assert!(check_quota_allowance("user", 50_000, None, 0, 50_000).is_ok());
 
         // Overflow safety via saturating_add
-        assert!(check_quota_allowance("user", i64::MAX - 10, Some(i64::MAX - 5), 1000, 100).is_err());
+        assert!(
+            check_quota_allowance("user", i64::MAX - 10, Some(i64::MAX - 5), 1000, 100).is_err()
+        );
     }
 
     #[test]
     fn generates_unambiguous_room_codes_and_tokens() {
         let code = generate_room_code();
         assert_eq!(code.len(), 6);
-        assert!(!code.chars().any(|c| matches!(c, '0' | 'O' | '1' | 'I' | 'L')));
+        assert!(
+            !code
+                .chars()
+                .any(|c| matches!(c, '0' | 'O' | '1' | 'I' | 'L'))
+        );
         assert_eq!(generate_session_token().len(), 43);
         assert_eq!(generate_peer_id().len(), 8);
     }

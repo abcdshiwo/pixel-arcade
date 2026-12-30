@@ -140,7 +140,9 @@ pub fn cas_key_for_sha256(sha256: &str) -> Result<String, StorageError> {
 /// leading/trailing slashes, or control characters.
 pub fn validate_blob_key(key: &str) -> Result<String, StorageError> {
     if key.is_empty() {
-        return Err(StorageError::Validation("blob key must be non-empty".into()));
+        return Err(StorageError::Validation(
+            "blob key must be non-empty".into(),
+        ));
     }
     if key.contains('\\') {
         return Err(StorageError::Validation(
@@ -222,10 +224,7 @@ fn random_temp_filename(prefix: &str) -> String {
     format!(".{prefix}-{}.part", hex::encode(nonce))
 }
 
-async fn abort_writer_and_cleanup(
-    writer: BufWriter<tokio::fs::File>,
-    guard: &mut TempFileGuard,
-) {
+async fn abort_writer_and_cleanup(writer: BufWriter<tokio::fs::File>, guard: &mut TempFileGuard) {
     // Discard any unflushed bytes in BufWriter without extra disk I/O, then wait for
     // any already-dispatched tokio::fs::File blocking write to release the OS handle
     // before unlinking the temp file on Windows.
@@ -589,10 +588,7 @@ impl BlobStore for LocalFsBlobStore {
                     guard.disarm();
                     return Ok(size);
                 }
-                Err(e)
-                    if attempt < 4
-                        && e.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
+                Err(e) if attempt < 4 && e.kind() == std::io::ErrorKind::PermissionDenied => {
                     last_err = Some(e);
                     tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt + 1))).await;
                 }
@@ -654,10 +650,7 @@ impl BlobStore for LocalFsBlobStore {
             match tokio::fs::remove_file(&target_path).await {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e)
-                    if attempt < 4
-                        && e.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
+                Err(e) if attempt < 4 && e.kind() == std::io::ErrorKind::PermissionDenied => {
                     last_err = Some(e);
                     tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt + 1))).await;
                 }
@@ -904,8 +897,8 @@ impl BlobStore for S3BlobStore {
         let body_stream = ReaderStream::with_capacity(file, STREAM_CHUNK_CAPACITY);
         let body = reqwest::Body::wrap_stream(body_stream);
 
-        let req = Self::apply_signed_headers(self.client.put(signed.url.clone()), &signed)
-            .body(body);
+        let req =
+            Self::apply_signed_headers(self.client.put(signed.url.clone()), &signed).body(body);
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -972,9 +965,9 @@ impl BlobStore for S3BlobStore {
             extra.push(("content-type", ct));
         }
 
-        let signed =
-            self.config
-                .sign_request("PUT", &key, &actual_sha, &extra, Utc::now())?;
+        let signed = self
+            .config
+            .sign_request("PUT", &key, &actual_sha, &extra, Utc::now())?;
         let req =
             Self::apply_signed_headers(self.client.put(signed.url.clone()), &signed).body(bytes);
         let resp = req
@@ -1047,11 +1040,9 @@ impl BlobStore for S3BlobStore {
             .map_err(|e| StorageError::Http(format!("S3 GET {valid_key} failed: {e}")))?;
 
         match resp.status() {
-            StatusCode::OK => resp
-                .bytes()
-                .await
-                .map(Some)
-                .map_err(|e| StorageError::Http(format!("S3 GET {valid_key} read body error: {e}"))),
+            StatusCode::OK => resp.bytes().await.map(Some).map_err(|e| {
+                StorageError::Http(format!("S3 GET {valid_key} read body error: {e}"))
+            }),
             StatusCode::NOT_FOUND => Ok(None),
             status => {
                 let body = resp.text().await.unwrap_or_default();
@@ -1069,9 +1060,13 @@ impl BlobStore for S3BlobStore {
 
     async fn delete_key(&self, key: &str) -> Result<(), StorageError> {
         let valid_key = validate_blob_key(key)?;
-        let signed =
-            self.config
-                .sign_request("DELETE", &valid_key, EMPTY_PAYLOAD_SHA256, &[], Utc::now())?;
+        let signed = self.config.sign_request(
+            "DELETE",
+            &valid_key,
+            EMPTY_PAYLOAD_SHA256,
+            &[],
+            Utc::now(),
+        )?;
         let req = Self::apply_signed_headers(self.client.delete(signed.url.clone()), &signed);
         let resp = req
             .send()
@@ -1241,12 +1236,7 @@ pub fn create_blob_store_from_env() -> Result<Arc<dyn BlobStore>, StorageError> 
 
             let force_path_style = std::env::var("S3_FORCE_PATH_STYLE")
                 .ok()
-                .map(|v| {
-                    !matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "false" | "0" | "no"
-                    )
-                })
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
                 .unwrap_or(true);
 
             let config = S3Config {

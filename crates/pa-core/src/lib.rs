@@ -15,7 +15,10 @@ pub enum CoreError {
 }
 
 pub fn is_valid_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn normalize_sha256(value: &str, field: &str) -> Result<String, CoreError> {

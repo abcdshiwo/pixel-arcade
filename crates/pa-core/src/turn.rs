@@ -48,10 +48,14 @@ impl TurnConfig {
         .expect("static TURN regex valid");
 
         let mut urls = Vec::new();
-        for item in urls_trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let caps = re.captures(item).ok_or_else(|| {
-                CoreError::Validation(format!("invalid TURN URL: {item}"))
-            })?;
+        for item in urls_trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let caps = re
+                .captures(item)
+                .ok_or_else(|| CoreError::Validation(format!("invalid TURN URL: {item}")))?;
             let host = caps.get(2).unwrap().as_str();
             if host.starts_with('[') {
                 let inner = &host[1..host.len() - 1];
@@ -60,9 +64,10 @@ impl TurnConfig {
                 })?;
             }
             if let Some(port_match) = caps.get(3) {
-                let port: u32 = port_match.as_str().parse().map_err(|_| {
-                    CoreError::Validation(format!("invalid TURN port: {item}"))
-                })?;
+                let port: u32 = port_match
+                    .as_str()
+                    .parse()
+                    .map_err(|_| CoreError::Validation(format!("invalid TURN port: {item}")))?;
                 if !(1..=65535).contains(&port) {
                     return Err(CoreError::Validation(format!(
                         "TURN port out of range: {item}"
@@ -185,7 +190,11 @@ mod tests {
         assert_eq!(max_clamped.ttl_seconds, 86400);
 
         // Disabled when both absent/blank
-        assert!(TurnConfig::from_env_values(None, None, None).unwrap().is_none());
+        assert!(
+            TurnConfig::from_env_values(None, None, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             TurnConfig::from_env_values(Some("  "), Some(""), None)
                 .unwrap()

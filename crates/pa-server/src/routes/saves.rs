@@ -189,7 +189,9 @@ fn save_thumbnail_key(user_id: i64, build_fingerprint: &str, slot: i16) -> Optio
     if slot < MIN_STATE_SLOT {
         None
     } else {
-        Some(format!("saves/{user_id}/{build_fingerprint}/slot-{slot}.png"))
+        Some(format!(
+            "saves/{user_id}/{build_fingerprint}/slot-{slot}.png"
+        ))
     }
 }
 
@@ -281,8 +283,7 @@ async fn collect_body_bounded(
     let mut stream = body.into_data_stream();
     let mut buf = Vec::new();
     while let Some(chunk_res) = stream.next().await {
-        let chunk =
-            chunk_res.map_err(|e| AppError::BadRequest(format!("读取请求体失败: {e}")))?;
+        let chunk = chunk_res.map_err(|e| AppError::BadRequest(format!("读取请求体失败: {e}")))?;
         if chunk.is_empty() {
             continue;
         }
