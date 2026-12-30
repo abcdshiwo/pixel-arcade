@@ -42,7 +42,7 @@
                 v-model="romQuery"
                 class="input"
                 type="search"
-                placeholder="搜索我的游戏或公开游戏…"
+                placeholder="搜索游戏名、拼音或英文名…"
                 autocomplete="off"
               />
               <div v-if="loadingRoms" class="rom-state" role="status">

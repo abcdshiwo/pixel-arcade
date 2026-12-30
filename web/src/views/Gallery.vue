@@ -32,7 +32,7 @@
             <input
               v-model="query"
               type="search"
-              placeholder="搜索游戏名称、英文名或平台"
+              placeholder="搜索游戏名、拼音或英文名"
               aria-label="搜索游戏"
             />
           </form>

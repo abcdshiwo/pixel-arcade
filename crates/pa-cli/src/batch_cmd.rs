@@ -10,7 +10,7 @@ use pa_core::canonical::{canonicalize_lf_bytes, hash_canonical_library_json, sha
 use pa_core::fingerprint::{BuildIdentity, compute_build_fingerprint};
 use pa_core::normalize_sha256;
 use pa_core::platforms::detect_thumbnail_mime;
-use pa_core::titles::build_search_text;
+use pa_core::titles::{SEARCH_TEXT_VERSION, build_search_corpus};
 use pa_storage::{
     AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, recompute_user_used_bytes,
     run_migrations,
@@ -2126,15 +2126,15 @@ pub async fn import_batch_with_optional_store(
                 let initial_core_name = cores_by_contract_id
                     .get(&archive.core_artifact_id)
                     .map(|c| c.core_name.as_str());
-                let search_text = build_search_text(title, &set_name, initial_core_name);
+                let corpus = build_search_corpus(title, &set_name, initial_core_name);
                 let inserted: RomDbRow = sqlx::query_as(
                     "INSERT INTO roms (
                         user_id, title, platform, file_name, file_path, file_size,
                         is_public, parent_rom_id, set_name_normalized, variant_kind,
                         dat_parent_set_name, family_root_set_name, version_label, status,
-                        search_text
+                        search_text, search_base_text, search_initials, search_text_version
                      )
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, $15, $16, $17)
                      RETURNING id, user_id, title, platform, file_name, file_path, file_size,
                                is_public, parent_rom_id, set_name_normalized, variant_kind,
                                dat_parent_set_name, family_root_set_name, version_label,
@@ -2153,7 +2153,10 @@ pub async fn import_batch_with_optional_store(
                 .bind(&archive.dat_parent_set_name)
                 .bind(&family_root)
                 .bind(title)
-                .bind(&search_text)
+                .bind(&corpus.search_text)
+                .bind(&corpus.base_text)
+                .bind(&corpus.initials)
+                .bind(SEARCH_TEXT_VERSION)
                 .fetch_one(&mut *tx)
                 .await?;
 
@@ -2467,22 +2470,30 @@ pub async fn import_batch_with_optional_store(
             // Set `roms.active_build_id` if unset
             if rom.active_build_id.is_none() {
                 let before_rom = rom.clone();
-                let search_text = build_search_text(
+                let corpus = build_search_corpus(
                     &rom.title,
                     &rom.set_name_normalized,
                     Some(&core.core_name),
                 );
                 rom = sqlx::query_as(
                     "UPDATE roms
-                     SET active_build_id = $1, search_text = $2, updated_at = NOW()
-                     WHERE id = $3
+                     SET active_build_id = $1,
+                         search_text = $2,
+                         search_base_text = $3,
+                         search_initials = $4,
+                         search_text_version = $5,
+                         updated_at = NOW()
+                     WHERE id = $6
                      RETURNING id, user_id, title, platform, file_name, file_path, file_size,
                                is_public, parent_rom_id, set_name_normalized, variant_kind,
                                dat_parent_set_name, family_root_set_name, version_label,
                                active_build_id, active_thumbnail_ref_id, status, created_at, updated_at",
                 )
                 .bind(build.id)
-                .bind(&search_text)
+                .bind(&corpus.search_text)
+                .bind(&corpus.base_text)
+                .bind(&corpus.initials)
+                .bind(SEARCH_TEXT_VERSION)
                 .bind(rom.id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -2934,7 +2945,7 @@ async fn reverse_single_operation(
                             }
                             None => None,
                         };
-                        let restored_search_text = build_search_text(
+                        let restored_corpus = build_search_corpus(
                             &restored_title,
                             &restored_set_name,
                             restored_core_name.as_deref(),
@@ -2957,8 +2968,11 @@ async fn reverse_single_operation(
                                  active_thumbnail_ref_id = $14,
                                  status = $15,
                                  search_text = $16,
+                                 search_base_text = $17,
+                                 search_initials = $18,
+                                 search_text_version = $19,
                                  updated_at = NOW()
-                             WHERE id = $17",
+                             WHERE id = $20",
                         )
                         .bind(&restored_title)
                         .bind(&restored_platform)
@@ -2975,7 +2989,10 @@ async fn reverse_single_operation(
                         .bind(restored_active_build)
                         .bind(restored_active_thumb)
                         .bind(restored_status)
-                        .bind(&restored_search_text)
+                        .bind(&restored_corpus.search_text)
+                        .bind(&restored_corpus.base_text)
+                        .bind(&restored_corpus.initials)
+                        .bind(SEARCH_TEXT_VERSION)
                         .bind(before_rom.id)
                         .execute(&mut **tx)
                         .await?;

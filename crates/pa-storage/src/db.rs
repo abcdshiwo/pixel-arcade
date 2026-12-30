@@ -32,6 +32,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0006_rooms.sql",
         include_str!("../../../migrations/0006_rooms.sql"),
     ),
+    (
+        "0007_search_pinyin.sql",
+        include_str!("../../../migrations/0007_search_pinyin.sql"),
+    ),
 ];
 
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x5041_5243_4144_4501;

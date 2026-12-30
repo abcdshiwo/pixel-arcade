@@ -66,7 +66,7 @@
           v-model="query"
           type="search"
           class="input filter-input"
-          placeholder="搜索游戏标题或文件名…"
+          placeholder="搜索游戏名、拼音或文件名…"
           data-testid="admin-roms-search"
           @input="scheduleSearch"
           @keydown.enter.prevent="searchNow"

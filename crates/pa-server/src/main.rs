@@ -87,9 +87,16 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    let backfilled = pa_server::routes::roms_list::backfill_search_text(&pool).await?;
-    if backfilled > 0 {
-        tracing::info!(count = backfilled, "backfilled roms.search_text");
+    let initial_backfilled = pa_server::routes::roms_list::backfill_search_text_batch(
+        &pool,
+        pa_server::routes::roms_list::BACKFILL_BATCH_SIZE,
+    )
+    .await?;
+    if initial_backfilled > 0 {
+        tracing::info!(
+            count = initial_backfilled,
+            "backfilled initial batch of roms.search_text; remaining rows run in background"
+        );
     }
 
     let state = AppState::new(config.clone(), pool, blob_store);
