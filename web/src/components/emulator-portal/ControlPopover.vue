@@ -1,6 +1,14 @@
 <template>
   <Transition name="pop">
-    <div v-if="open" class="ctrl-popover" data-testid="control-popover" @click.stop>
+    <div
+      v-if="open"
+      ref="popoverRef"
+      class="ctrl-popover"
+      role="region"
+      aria-label="运行控制与音量"
+      data-testid="control-popover"
+      @click.stop
+    >
       <div class="cp-section">
         <div class="cp-vol-head">
           <button
@@ -113,7 +121,8 @@
 </template>
 
 <script setup>
-import { ref, watch, onBeforeUnmount } from 'vue'
+import { ref, toRef, watch, onBeforeUnmount } from 'vue'
+import { useFocusTrap } from '../../composables/useFocusTrap.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -139,6 +148,12 @@ const emit = defineEmits([
   'arcade-player-control',
   'set-cover',
 ])
+
+const popoverRef = ref(null)
+useFocusTrap(popoverRef, {
+  enabled: toRef(props, 'open'),
+  onEscape: () => emit('close'),
+})
 
 const resetArmed = ref(false)
 let resetTimer = null
@@ -174,24 +189,28 @@ onBeforeUnmount(disarmReset)
 <style scoped>
 .ctrl-popover {
   position: fixed;
-  right: 16px;
-  top: 56px;
+  right: calc(16px + env(safe-area-inset-right));
+  top: calc(56px + env(safe-area-inset-top));
   width: 268px;
-  max-width: calc(100vw - 24px);
-  background: rgba(20, 20, 23, 0.95);
+  max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  max-height: calc(100dvh - 68px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgba(20, 20, 23, 0.96);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 14px;
   padding: 12px;
   color: #f5f5f7;
   z-index: 65;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  box-sizing: border-box;
 }
 .cp-section {
   padding-bottom: 10px;
   margin-bottom: 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
 }
 .cp-vol-head {
   display: flex;
@@ -203,53 +222,56 @@ onBeforeUnmount(disarmReset)
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 9px;
+  min-height: 36px;
+  padding: 6px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
   color: #f5f5f7;
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
 }
 .cp-mute-btn.active {
-  background: rgba(239, 68, 68, 0.24);
-  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(248, 113, 113, 0.55);
   color: #fecaca;
 }
 .cp-vol-val {
   font-family: ui-monospace, monospace;
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.72);
+  color: rgba(255, 255, 255, 0.82);
 }
 .cp-slider {
   width: 100%;
-  accent-color: #6366f1;
+  min-height: 32px;
+  accent-color: #818cf8;
   cursor: pointer;
 }
 .cp-mp-title {
   font-size: 11px;
-  color: rgba(255, 255, 255, 0.55);
+  color: rgba(255, 255, 255, 0.72);
   margin-bottom: 6px;
 }
 .cp-mp-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 5px;
+  gap: 6px;
 }
 .cp-mp-btn {
-  padding: 5px 8px;
+  min-height: 36px;
+  padding: 6px 8px;
   border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
   color: #f5f5f7;
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
 }
 .cp-mp-btn:hover {
-  background: rgba(99, 102, 241, 0.25);
-  border-color: rgba(99, 102, 241, 0.5);
+  background: rgba(99, 102, 241, 0.3);
+  border-color: rgba(129, 140, 248, 0.6);
 }
 .cp-actions {
   display: flex;
@@ -258,33 +280,38 @@ onBeforeUnmount(disarmReset)
 }
 .cp-item {
   width: 100%;
+  min-height: 38px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(255, 255, 255, 0.06);
   color: #f5f5f7;
   font-size: 13px;
   font-family: inherit;
   cursor: pointer;
   text-align: left;
 }
-.cp-item:hover {
-  background: rgba(255, 255, 255, 0.1);
+.cp-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+.cp-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .cp-item.active {
-  background: rgba(99, 102, 241, 0.25);
-  border-color: rgba(99, 102, 241, 0.5);
+  background: rgba(99, 102, 241, 0.3);
+  border-color: rgba(129, 140, 248, 0.55);
   color: #fff;
 }
 .cp-item-danger {
   color: #fca5a5;
 }
 .cp-item-danger.armed {
-  background: rgba(239, 68, 68, 0.28);
-  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(220, 38, 38, 0.45);
+  border-color: rgba(248, 113, 113, 0.7);
   color: #fff;
   font-weight: 600;
 }
@@ -293,8 +320,29 @@ kbd {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.85);
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .ctrl-popover {
+    top: calc(46px + env(safe-area-inset-top));
+    max-height: calc(100dvh - 54px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    padding: 10px;
+  }
+  .cp-section {
+    padding-bottom: 8px;
+    margin-bottom: 6px;
+  }
+  .cp-item, .cp-mp-btn, .cp-mute-btn {
+    padding: 6px 8px;
+  }
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .cp-item,
+  .cp-mp-btn,
+  .cp-mute-btn {
+    min-height: 44px;
+  }
 }
 .pop-enter-active,
 .pop-leave-active {

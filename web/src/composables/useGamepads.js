@@ -194,6 +194,10 @@ export function useGamepads({
   let rafId = null
   function loop() {
     poller.step()
+    if (poller.padCount.value === 0) {
+      rafId = null
+      return
+    }
     rafId = requestAnimationFrame(loop)
   }
   function start() {

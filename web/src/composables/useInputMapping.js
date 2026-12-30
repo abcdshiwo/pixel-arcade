@@ -142,6 +142,11 @@ export function normalizeKeyboardKey(rawKey, code = '', location = 0) {
   const keypadCode = eventCode.match(/^Numpad([0-9])$/)
   if (keypadCode) return `keypad${keypadCode[1]}`
 
+  // Prefer physical key code for letters so Chinese/Japanese IMEs reporting
+  // key='Process' (with code='KeyJ') bind to the real letter instead of 'process'.
+  const letterCode = eventCode.match(/^Key([A-Z])$/)
+  if (letterCode) return letterCode[1].toLowerCase()
+
   if (CODE_TO_RETROARCH_KEY[eventCode]) return CODE_TO_RETROARCH_KEY[eventCode]
 
   if (key === 'Enter') return location === 3 ? 'kp_enter' : 'enter'
@@ -150,6 +155,7 @@ export function normalizeKeyboardKey(rawKey, code = '', location = 0) {
   if (key === 'Alt') return location === 2 ? 'ralt' : 'alt'
 
   const lower = key.toLowerCase()
+  if (lower === 'process' || lower === 'unidentified' || lower === 'dead') return ''
   if (RAW_KEY_TO_RETROARCH_KEY[lower]) return RAW_KEY_TO_RETROARCH_KEY[lower]
   if (RAW_KEY_TO_RETROARCH_KEY[key]) return RAW_KEY_TO_RETROARCH_KEY[key]
   if (/^[0-9]$/.test(lower)) return `num${lower}`
@@ -346,7 +352,7 @@ export const ARCADE_FALLBACK_KEY_POOL = [
   'keypad5', 'keypad6', 'keypad7', 'keypad8', 'keypad9',
 ]
 
-const RESERVED_HOTKEY_TOKENS = new Set([
+export const RESERVED_HOTKEY_TOKENS = new Set([
   'f2', 'f5', 'f8', 'f9', 'f10', 'pause', 'tab', 'escape',
 ])
 

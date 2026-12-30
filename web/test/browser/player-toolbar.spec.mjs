@@ -89,6 +89,7 @@ function browserHarnessPlugin(controlMessages) {
       }
       const rom = { id: 7, title: '拳皇 97', platform: 'arcade', activeBuild: build }
       export const api = {
+        romDetail: async () => rom,
         romsMine: async () => ({ roms: [rom] }),
         romsPublic: async () => ({ roms: [] }),
         romVersions: async () => ({ versions: [rom] }),

@@ -132,7 +132,8 @@ test('buildEmulatorOptions retains emulator configuration and supplied canvas', 
   assert.equal(options.rom, rom)
   assert.equal(options.element, canvas)
   assert.equal(options.retroarchConfig.input_player1_a, 'k')
-  assert.equal(options.retroarchConfig.rewind_enable, true)
+  assert.equal(options.retroarchConfig.rewind_enable, false)
+  assert.equal(options.retroarchConfig.run_ahead_enabled, false)
 })
 
 test('resolveBuildArtifacts starts split builds with the primary archive while retaining its parent', async () => {
@@ -383,7 +384,8 @@ test('save state client and Player scope cloud and local saves to the immutable 
   assert.match(player, /state:\$\{build\.id\}:\$\{build\.core\.artifactFingerprint\}:\$\{build\.contentManifestSha256\}/)
   assert.match(player, /function legacySaveKey\(\)[\s\S]*state:\$\{platformInfo\.value\.core\}:\$\{romMeta\.value\.id\}/)
   assert.match(player, /legacySaveDecisionKey/)
-  assert.match(player, /window\.confirm/)
+  assert.match(player, /dialog\.confirm/)
+  assert.doesNotMatch(player, /window\.confirm/)
 })
 
 test('arcade CRT preference controls both local canvas and guest video without rebooting', async () => {
