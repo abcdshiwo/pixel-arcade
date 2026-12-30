@@ -1,5 +1,5 @@
 <template>
-  <div class="app-shell" :class="{ 'app-shell--gallery': isGallery }">
+  <div class="app-shell">
     <AppHeader v-if="showChrome" />
     <router-view v-slot="{ Component, route: viewRoute }">
       <Transition name="page" mode="out-in">
@@ -44,7 +44,6 @@ const toast = useToast()
 useGamepadUiNav({ route, router })
 
 const showChrome = computed(() => !route.meta?.fullscreen)
-const isGallery = computed(() => route.name === 'Gallery')
 
 function handleAuthExpired(event) {
   const isWrite = Boolean(event?.detail?.isWrite)
@@ -84,18 +83,19 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px 8px;
   font-size: 12px;
-  color: var(--text-tertiary, #78716C);
-  letter-spacing: 0.02em;
+  color: var(--text-tertiary);
+  border-top: 1px solid var(--border);
+  letter-spacing: 0;
   text-align: center;
 }
-.app-footer .dot { color: var(--text-quaternary, #A8A29E); }
+.app-footer .dot { color: var(--text-tertiary); }
 .app-footer .mono {
-  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-  letter-spacing: 0.06em;
-  color: var(--text-tertiary, #78716C);
+  font-family: var(--font-mono);
+  letter-spacing: 0;
+  color: var(--text-tertiary);
 }
 .app-footer .footer-link {
-  color: var(--text-secondary, #57534E);
+  color: var(--text-secondary);
   text-decoration: underline;
   text-underline-offset: 2px;
 }

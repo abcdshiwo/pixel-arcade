@@ -6,16 +6,27 @@
         <p class="page-sub">和朋友一起开房联机，支持多平台家用机和街机 · 公开房间可直接加入 2P 或观战</p>
       </div>
       <div class="page-head-actions">
-        <button
-          type="button"
-          class="btn btn-quick-match"
-          data-testid="rooms-quick-match-btn"
-          :disabled="quickMatching"
-          @click="onQuickMatch"
-        >
-          {{ quickMatching ? '匹配中…' : '⚡ 快速加入缺 2P 房间' }}
-        </button>
-        <button type="button" class="btn" @click="showJoin = true">输入房间码</button>
+        <template v-if="guestBlocked">
+          <router-link
+            to="/auth?redirect=/rooms"
+            class="btn btn-quick-match"
+            data-testid="rooms-quick-match-login"
+          >
+            登录后快速加入
+          </router-link>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            class="btn btn-quick-match"
+            data-testid="rooms-quick-match-btn"
+            :disabled="quickMatching"
+            @click="onQuickMatch"
+          >
+            {{ quickMatching ? '匹配中…' : '⚡ 快速加入缺 2P 房间' }}
+          </button>
+          <button type="button" class="btn" @click="showJoin = true">输入房间码</button>
+        </template>
         <button v-if="isAuthed" type="button" class="btn btn-primary" @click="showCreate = true">创建房间</button>
         <router-link v-else to="/auth?redirect=/rooms" class="btn btn-primary">登录后创建</router-link>
       </div>
@@ -201,6 +212,7 @@ import { useRouter } from 'vue-router'
 import { api } from '../api/client.js'
 import { useAuth } from '../composables/useAuth.js'
 import { useDialog, useToast } from '../composables/useDialog.js'
+import { useSettings } from '../composables/useSettings.js'
 import { getPlatform } from '../constants/platforms.js'
 import { getArcadeTitle } from '../utils/arcadeTitles.js'
 import { hasVersionedThumbnail } from '../utils/format.js'
@@ -212,6 +224,7 @@ import ShareCardDialog from '../components/ShareCardDialog.vue'
 
 const router = useRouter()
 const { isAuthed, user } = useAuth()
+const { settings } = useSettings()
 const dialog = useDialog()
 const toast = useToast()
 
@@ -250,6 +263,11 @@ const shareGameTitleEn = ref('')
 const sharePlatform = ref('arcade')
 const shareThumbnailUrl = ref('')
 const sharePreviewBlob = ref(null)
+
+const guestPlayEnabled = computed(() => (
+  settings?.value?.guestPlayEnabled === true || settings?.value?.guestPlayEnabled === '1'
+))
+const guestBlocked = computed(() => !isAuthed.value && (guestDisabled.value || !guestPlayEnabled.value))
 
 const myOpenRooms = computed(() => myRooms.value.filter((r) => !r.closedAt))
 
@@ -397,8 +415,8 @@ async function onQuickMatch() {
     if (code === 'no_vacant_room' || err?.status === 404) {
       showNotice('当前暂无在线缺 2P 的公开房间，创建一间邀好友一起玩吧')
     } else if (code === 'guest_play_disabled') {
+      guestDisabled.value = true
       showNotice('请先登录后再快速加入房间')
-      toast.info('请先登录后再快速加入房间')
     } else if (code === 'netplay_disabled') {
       showNotice('管理员已关闭联机功能')
     } else if (code === 'rate_limited' || err?.status === 429) {

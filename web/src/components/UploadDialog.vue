@@ -128,8 +128,8 @@
                   @change="onApplyBatchPlatform($event)"
                 >
                   <option value="">统一套用平台…</option>
-                  <option v-for="[id, p] in platformList" :key="id" :value="id">
-                    {{ p.shortLabel }} · {{ p.displayName }}
+                  <option v-for="[id] in platformList" :key="id" :value="id">
+                    {{ platformFilterLabel(id) }}
                   </option>
                 </select>
                 <button
@@ -172,12 +172,13 @@
                       @input="item.titleDirty = true"
                     />
                     <select
+                      v-if="!isUnrecoverable(item)"
                       v-model="item.platform"
                       class="q-plat"
-                      :class="{ 'needs-plat': !item.platform && !isUnrecoverable(item) }"
+                      :class="{ 'needs-plat': !item.platform }"
                       data-testid="queue-item-platform"
                       :aria-label="`${item.file.name} 的所属平台`"
-                      :disabled="uploading || item.status === 'done' || isUnrecoverable(item)"
+                      :disabled="uploading || item.status === 'done'"
                       @change="onItemPlatformChange(item)"
                     >
                       <option value="">选择平台…</option>
@@ -767,6 +768,27 @@ onBeforeUnmount(() => {
     r('skip')
   }
 })
+
+const PLATFORM_FILTER_LABELS = {
+  arcade: '街机',
+  nes: '红白机 (NES)',
+  famicom: '红白机 (FC)',
+  fds: '任天堂磁碟机',
+  sfc: '超任 (SFC)',
+  snes: '超任 (SNES)',
+  gb: 'Game Boy',
+  gbc: 'Game Boy Color',
+  gba: 'GBA',
+  megadrive: '世嘉 MD',
+  genesis: '世嘉 GEN',
+  sms: '世嘉 SMS',
+  gamegear: '世嘉 GG',
+  psx: '索尼 PS1',
+}
+
+function platformFilterLabel(id) {
+  return PLATFORM_FILTER_LABELS[id] || platforms[id]?.displayName || id
+}
 
 const platformList = computed(() => Object.entries(platforms))
 
@@ -1372,7 +1394,7 @@ async function retrySingleItem(item) {
   margin: 0 auto 10px;
   border-radius: var(--r-md);
   background: var(--accent-btn);
-  color: #fff;
+  color: var(--avatar-text, #FFFFFF);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1582,7 +1604,7 @@ async function retrySingleItem(item) {
 .plat-btn.active {
   background: var(--accent-btn);
   border-color: var(--accent-btn);
-  color: #fff;
+  color: var(--avatar-text, #FFFFFF);
   font-weight: 600;
 }
 .plat-btn:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -1629,7 +1651,7 @@ async function retrySingleItem(item) {
   transition: all var(--t) var(--ease-spring);
 }
 .sw input:checked + .track { background: var(--success-text); border-color: var(--success-text); }
-.sw input:checked + .track .thumb { transform: translateX(16px); }
+.sw input:checked + .track .thumb { transform: translateX(16px); background: var(--avatar-text, #FFFFFF); }
 .pr-t { font-size: 14px; font-weight: 600; color: var(--text-primary); }
 .pr-s { font-size: 12px; color: var(--text-secondary); margin-top: 3px; }
 

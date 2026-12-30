@@ -158,6 +158,9 @@ describe('UploadDialog hardening & conflict workflow', () => {
     expect(rows[1].text()).toContain('文件超过单文件上限')
     expect(rows[2].text()).toContain('不支持的文件格式（.txt）')
     expect(rows[3].text()).toContain('文件为空（0 字节）')
+    expect(rows[1].find('[data-testid="queue-item-platform"]').exists()).toBe(false)
+    expect(rows[2].find('[data-testid="queue-item-platform"]').exists()).toBe(false)
+    expect(rows[3].find('[data-testid="queue-item-platform"]').exists()).toBe(false)
     expect(rows[4].get('[data-testid="queue-item-platform"]').element.value).toBe('')
     expect(rows[5].get('[data-testid="queue-item-platform"]').element.value).toBe('')
 
@@ -457,7 +460,32 @@ describe('MyRoms pagination, trash, takedown, saves history, and error handling'
 
     expect(wrapper.get('[data-testid="my-save-row-55"]').text()).toContain('旧版本存档')
     expect(wrapper.get('[data-testid="my-save-row-55"]').text()).toContain('存档槽 #1')
+    expect(wrapper.get('[data-testid="my-save-row-55"]').text()).not.toContain('fbneo')
     expect(wrapper.get('[data-testid="saves-count-badge"]').text()).toBe('1')
+  })
+
+  test('syncs subtitle with allowUserPublicUpload setting and renders Chinese platform filter names', async () => {
+    harness.settings.value = { maxUploadBytes: 2 * MB, allowUserPublicUpload: '0' }
+    const wrapper = mount(MyRoms, {
+      global: { stubs: { UploadDialog: true } },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="my-roms-subtitle"]').text()).toBe(
+      '上传并管理自己的游戏，自己游玩或开房邀好友即可一起玩',
+    )
+    const optionText = wrapper.get('[data-testid="my-roms-platform-filter"]').text()
+    expect(optionText).toContain('红白机 (NES)')
+    expect(optionText).toContain('世嘉 MD')
+    expect(optionText).not.toContain('Nintendo Entertainment System')
+    expect(optionText).not.toContain('Super Famicom')
+    expect(optionText).not.toContain('Mega Drive')
+
+    harness.settings.value = { maxUploadBytes: 2 * MB, allowUserPublicUpload: '1' }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="my-roms-subtitle"]').text()).toBe(
+      '上传并管理自己的游戏，公开后其他玩家也能一起玩',
+    )
   })
 
   test('shows error state with retry button when romsMine fails', async () => {

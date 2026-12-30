@@ -82,7 +82,7 @@
         </template>
       </div>
     </div>
-    <ChangePasswordDialog v-if="showPassword" @close="showPassword = false" />
+    <ChangePasswordDialog v-if="showPassword" @close="onPasswordClosed" />
   </header>
 </template>
 
@@ -218,6 +218,11 @@ function onMenuKeyDown(e) {
 function openPassword() {
   menuOpen.value = false
   showPassword.value = true
+}
+
+function onPasswordClosed() {
+  showPassword.value = false
+  nextTick(() => userChipRef.value?.focus?.())
 }
 
 async function onLogout() {

@@ -107,7 +107,7 @@
 
       <div class="filter-bar">
         <label class="filter-control">
-          <span>平台</span>
+          <span class="filter-label">平台</span>
           <select v-model="platformFilter" data-testid="platform-filter" aria-label="具体平台筛选">
             <option value="all">全部平台</option>
             <option v-for="opt in platformOptions" :key="opt.id" :value="opt.id">
@@ -117,7 +117,7 @@
         </label>
 
         <label class="filter-control">
-          <span>排序</span>
+          <span class="filter-label">排序</span>
           <select v-model="sortOrder" data-testid="sort-filter" aria-label="排序方式">
             <option value="new">最新上架</option>
             <option value="name">按名称</option>
@@ -191,7 +191,7 @@
       <section v-else-if="loadError" class="gallery-empty gallery-error" role="alert" data-testid="gallery-error">
         <span class="empty-code empty-code--error">加载失败</span>
         <h2>{{ loadError }}</h2>
-        <p class="empty-desc">请检查网络连接后重试。</p>
+        <p v-if="loadErrorHint" class="empty-desc">{{ loadErrorHint }}</p>
         <button
           type="button"
           class="library-action"
@@ -424,6 +424,7 @@ const hasLoadedOnce = ref(false)
 const loading = ref(true)
 const loadingMore = ref(false)
 const loadError = ref('')
+const loadErrorCode = ref('')
 const loadMoreError = ref('')
 
 const query = ref('')
@@ -459,10 +460,26 @@ const guestPlayEnabled = computed(() => (
 const registrationOpen = computed(() => (
   settings.value?.registrationEnabled !== false && settings.value?.registrationEnabled !== '0'
 ))
+const DEFAULT_SITE_SUBTITLE = 'Pixel Arcade 在线怀旧游戏厅'
+const NEWBIE_SUBTITLE = '免安装在浏览器里玩老游戏，发个链接就能和朋友一起玩'
+
 const siteSubtitle = computed(() => {
-  const raw = settings.value?.siteSubtitle
-  if (typeof raw === 'string' && raw.trim()) return raw.trim()
-  return '打开浏览器就能和朋友一起玩经典游戏，免下载免安装'
+  const raw = typeof settings.value?.siteSubtitle === 'string'
+    ? settings.value.siteSubtitle.trim()
+    : ''
+  if (!raw || raw === DEFAULT_SITE_SUBTITLE) return NEWBIE_SUBTITLE
+  return raw
+})
+
+const loadErrorHint = computed(() => {
+  if (!loadError.value) return ''
+  const code = loadErrorCode.value
+  if (code === 'network_error') {
+    return /检查网络/.test(loadError.value) ? '' : '请检查网络连接后重试。'
+  }
+  if (code === 'timeout') return '请求响应超时，请稍后重试。'
+  if (code === 'rate_limited') return '请求过于频繁，请稍等片刻再试。'
+  return '服务暂时出了点问题，请稍后点击重试。'
 })
 
 const localizedTitles = computed(() => {
@@ -833,6 +850,7 @@ async function loadFirstPage({ preserveRoms = false } = {}) {
     loading.value = true
   }
   loadError.value = ''
+  loadErrorCode.value = ''
 
   const q = debouncedQuery.value.trim()
   const isUnfilteredQuery = !q
@@ -959,6 +977,7 @@ async function loadFirstPage({ preserveRoms = false } = {}) {
       totalCount.value = 0
       hasMore.value = false
     }
+    loadErrorCode.value = err?.code || ''
     loadError.value = formatApiError(err, '游戏列表加载失败，请稍后重试')
   } finally {
     if (seq === listSeq) {
@@ -1380,10 +1399,10 @@ onBeforeUnmount(() => {
   --arcade-dim: var(--text-tertiary, #8fa3aa);
   --arcade-cyan: var(--accent, #21e6ff);
   --arcade-magenta: var(--sys-pink, #ff3bbd);
-  --arcade-amber: #ffc247;
-  --arcade-amber-text: var(--sys-yellow, #ffc247);
+  --arcade-amber: var(--amber, #ffc247);
+  --arcade-amber-text: var(--amber-text, var(--sys-yellow, #ffc247));
   --arcade-green: var(--sys-green, #4dff88);
-  --arcade-green-text: var(--sys-green, #4dff88);
+  --arcade-green-text: var(--success-text, var(--sys-green, #4dff88));
   --arcade-green-soft: color-mix(in srgb, var(--sys-green, #4dff88) 12%, transparent);
   --arcade-green-border: color-mix(in srgb, var(--sys-green, #4dff88) 42%, transparent);
   --arcade-input-bg: var(--bg-0, #070c11);
@@ -1538,10 +1557,10 @@ onBeforeUnmount(() => {
   gap: 7px;
   min-height: 38px;
   padding: 0 14px;
-  color: #191004;
+  color: var(--amber-ink, #191004);
   background: var(--arcade-amber);
-  border: 1px solid #d97706;
-  border-radius: 6px;
+  border: 1px solid var(--amber-border, #d97706);
+  border-radius: var(--r-sm, 6px);
   font-family: inherit;
   font-size: 13px;
   font-weight: 750;
@@ -1905,8 +1924,8 @@ onBeforeUnmount(() => {
 }
 
 .game-title-en {
-  display: -webkit-box;
-  min-height: 18px;
+  display: block;
+  min-height: 15px;
   margin: 0;
   overflow: hidden;
   color: var(--arcade-dim);
@@ -1915,8 +1934,7 @@ onBeforeUnmount(() => {
   font-weight: 500;
   line-height: 1.35;
   text-overflow: ellipsis;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
+  white-space: nowrap;
 }
 
 .variant-badges {
@@ -2079,23 +2097,149 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 600px) {
-  .gallery-inner { padding: 0 12px 48px; }
-  .gallery-head { padding-top: 18px; }
-  .page-title { font-size: 24px; }
-  .gallery-head-actions {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
+  .gallery-inner { padding: 0 12px 44px; }
+  .gallery-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "title action"
+      "sub sub"
+      "count count"
+      "search search";
+    align-items: center;
+    gap: 5px 10px;
+    padding: 10px 0 9px;
   }
-  .search-box { width: 100%; max-width: none; }
-  .library-tab { padding: 0 11px; }
-  .filter-bar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
-  .advanced-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .gallery-heading,
+  .gallery-head-actions {
+    display: contents;
+  }
+  .gallery-kicker { display: none; }
+  .page-title {
+    grid-area: title;
+    font-size: 21px;
+    line-height: 1.2;
+  }
+  .gallery-subtitle {
+    grid-area: sub;
+    margin: 0;
+    min-height: 0;
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .gallery-count {
+    grid-area: count;
+    margin: 0;
+    min-height: 0;
+    font-size: 11px;
+  }
+  .gallery-count strong { font-size: 12px; }
+  .library-action {
+    grid-area: action;
+    min-height: 36px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+  .search-box {
+    grid-area: search;
+    width: 100%;
+    max-width: none;
+    min-height: 38px;
+    margin-top: 2px;
+  }
+  .search-box input {
+    min-height: 36px;
+    font-size: 16px;
+  }
+  .library-tab {
+    min-height: 38px;
+    padding: 0 9px;
+    gap: 5px;
+    font-size: 12.5px;
+  }
+  .library-tab span {
+    min-width: 18px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .filter-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 0 10px;
+  }
+  .filter-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   .filter-control { min-width: 0; }
-  .advanced-toggle,
-  .clear-filters { width: 100%; }
-  .game-grid { grid-template-columns: 1fr; gap: 12px; }
+  .filter-control select {
+    min-height: 38px;
+    padding: 0 22px 0 8px;
+    font-size: 16px;
+  }
+  .advanced-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px; }
+  .advanced-toggle {
+    width: auto;
+    min-height: 38px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .clear-filters {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-height: 36px;
+  }
+  .game-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .thumbnail-fallback {
+    padding-bottom: 24px;
+    gap: 4px;
+  }
+  .thumbnail-fallback span {
+    font-size: 28px;
+  }
+  .favorite-button {
+    top: 5px;
+    right: 5px;
+    width: 34px;
+    height: 34px;
+  }
+  .coop-quick-button {
+    right: 5px;
+    bottom: 5px;
+    min-height: 28px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .game-card-body {
+    gap: 6px;
+    padding: 8px 9px;
+  }
+  .game-title {
+    min-height: 34px;
+    font-size: 13px;
+    line-height: 1.3;
+  }
+  .game-title-en {
+    font-size: 11px;
+  }
+  .game-metadata {
+    padding-top: 6px;
+    gap: 4px 6px;
+  }
+  .game-metadata dt { font-size: 10px; }
+  .game-metadata dd { font-size: 11px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

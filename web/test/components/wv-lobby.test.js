@@ -338,6 +338,21 @@ describe('Rooms.vue states, tickets, cover URLs, and honest action labels', () =
     }))
     await flushPromises()
     expect(w.find('[data-testid="rooms-guest-disabled"]').exists()).toBe(true)
+    expect(w.find('[data-testid="rooms-quick-match-btn"]').exists()).toBe(false)
+    expect(w.find('[data-testid="rooms-quick-match-login"]').exists()).toBe(true)
+
+    // When quick-match itself returns guest_play_disabled (e.g. setting flipped live), only show inline notice (no duplicate toast)
+    harness.settings.value = { siteTitle: '像素游戏厅', guestPlayEnabled: true }
+    harness.api.roomsPublic.mockResolvedValueOnce({ rooms: [], total: 0, page: 1, limit: 60, hasMore: false })
+    const wLive = track(mount(Rooms, {
+      global: { stubs: { 'router-link': true, CreateRoomDialog: true, JoinRoomDialog: true, EditRoomDialog: true, teleport: true } },
+    }))
+    await flushPromises()
+    harness.api.roomQuickMatch.mockRejectedValueOnce(apiErr(401, 'guest_play_disabled', '请先登录'))
+    await wLive.get('[data-testid="rooms-quick-match-btn"]').trigger('click')
+    await flushPromises()
+    expect(wLive.get('[data-testid="rooms-quick-match-notice"]').text()).toContain('请先登录后再快速加入房间')
+    expect(harness.toastInfo).not.toHaveBeenCalled()
 
     harness.api.roomsPublic.mockRejectedValueOnce(apiErr(500, 'internal', '服务器错误'))
     const w2 = track(mount(Rooms, {
