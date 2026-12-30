@@ -140,7 +140,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api/client.js'
 import { getPlatform } from '../constants/platforms.js'
 import { useFocusTrap } from '../composables/useFocusTrap.js'
-import { safeSetItem } from '../utils/safeStorage.js'
+import { writeRoomPassword } from '../utils/roomTicket.js'
 
 const emit = defineEmits(['close', 'created'])
 
@@ -291,7 +291,7 @@ async function submit() {
       password: password.value || undefined,
     })
     if (password.value && room?.code) {
-      safeSetItem('session', `room:${String(room.code).trim().toUpperCase()}:pw`, password.value)
+      writeRoomPassword(room.code, password.value)
     }
     emit('created', room)
   } catch (err) {

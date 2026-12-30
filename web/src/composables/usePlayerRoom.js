@@ -1,13 +1,30 @@
 import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
-import { api } from '../api/client.js'
+import { api, formatApiError } from '../api/client.js'
 import { useRoomSignal } from './useRoomSignal.js'
 import { useWebRTC } from './useWebRTC.js'
 import { useDialog, useToast } from './useDialog.js'
 import { normalizeKeyboardKey } from './useInputMapping.js'
 import { isEditableEventTarget } from '../utils/editableTarget.js'
-import { safeGetItem, safeGetJson, safeRemoveItem, safeSetItem } from '../utils/safeStorage.js'
+import { hasVersionedThumbnail } from '../utils/format.js'
+import {
+  normalizeRoomCode,
+  roomTicketStorageKey,
+  roomJoinCacheStorageKey,
+  roomPasswordStorageKey,
+  roomReserveStorageKey,
+  readRoomTicket,
+  writeRoomTicket,
+  clearRoomTicket,
+  readRoomJoinCache,
+  clearRoomJoinCache,
+  readRoomPassword,
+  writeRoomPassword,
+  clearRoomPassword,
+  readRoomReserveToken,
+  clearRoomReserveToken,
+  clearRoomSessionData,
+} from '../utils/roomTicket.js'
 
-const ROOM_JOIN_CACHE_TTL_MS = 60_000
 const MAX_PENDING_GUESTS = 256
 const MAX_GUEST_RECONNECT_ATTEMPTS = 5
 const GUEST_RECONNECT_BASE_MS = 250
@@ -17,118 +34,31 @@ const INPUT_STATE_HEARTBEAT_MS = 300
 
 let pendingSoloShareHandoff = null
 
-function normalizeRoomCode(code) {
-  return String(code || '').trim().toUpperCase()
+export {
+  roomTicketStorageKey,
+  roomJoinCacheStorageKey,
+  roomPasswordStorageKey,
+  roomReserveStorageKey,
+  readRoomTicket,
+  writeRoomTicket,
+  clearRoomTicket,
+  readRoomJoinCache,
+  clearRoomJoinCache,
+  readRoomPassword,
+  writeRoomPassword,
+  clearRoomPassword,
+  readRoomReserveToken,
+  clearRoomReserveToken,
 }
 
-export function roomTicketStorageKey(code) {
-  return `room:${normalizeRoomCode(code)}:ticket`
-}
-
-export function roomJoinCacheStorageKey(code) {
-  return `room:${normalizeRoomCode(code)}:join-cache`
-}
-
-export function roomPasswordStorageKey(code) {
-  return `room:${normalizeRoomCode(code)}:pw`
-}
-
-export function readRoomTicket(code) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return ''
-  const raw = safeGetItem('session', roomTicketStorageKey(normalized), '')
-  if (!raw) return ''
-  if (raw.trim().startsWith('{')) {
-    try {
-      const parsed = JSON.parse(raw)
-      return typeof parsed?.ticket === 'string' ? parsed.ticket.trim() : ''
-    } catch {
-      return ''
-    }
-  }
-  return raw.trim()
-}
-
-export function writeRoomTicket(code, ticket) {
-  const normalized = normalizeRoomCode(code)
-  const clean = typeof ticket === 'string' ? ticket.trim() : ''
-  if (!normalized || !clean) return false
-  return safeSetItem('session', roomTicketStorageKey(normalized), clean)
-}
-
-export function clearRoomTicket(code) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return false
-  return safeRemoveItem('session', roomTicketStorageKey(normalized))
-}
-
-export function readRoomJoinCache(code) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return null
-  const cached = safeGetJson('session', roomJoinCacheStorageKey(normalized), null)
-  if (!cached || typeof cached !== 'object') return null
-  const savedAt = Number(cached.savedAt || 0)
-  if (!savedAt || Date.now() - savedAt > ROOM_JOIN_CACHE_TTL_MS) {
-    safeRemoveItem('session', roomJoinCacheStorageKey(normalized))
-    return null
-  }
-  return cached
-}
-
-export function clearRoomJoinCache(code) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return false
-  return safeRemoveItem('session', roomJoinCacheStorageKey(normalized))
-}
-
-export function readRoomPassword(code) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return ''
-  return safeGetItem('session', roomPasswordStorageKey(normalized), '') || ''
-}
-
-export function writeRoomPassword(code, pw) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return false
-  return safeSetItem('session', roomPasswordStorageKey(normalized), pw)
-}
-
-export function clearRoomPassword(code) {
-  const normalized = normalizeRoomCode(code)
-  if (!normalized) return false
-  return safeRemoveItem('session', roomPasswordStorageKey(normalized))
+const ROOM_ERROR_OVERRIDES = {
+  guest_play_disabled: '管理员已关闭游客联机，请先登录',
+  room_not_found: '房间不存在或已关闭',
+  rate_limited: '尝试过于频繁，请稍后再试',
 }
 
 export function formatRoomApiError(err, fallback = '加入房间失败，请稍后重试') {
-  const code = err?.code
-  switch (code) {
-    case 'guest_play_disabled':
-      return '管理员已关闭游客联机，请先登录'
-    case 'netplay_disabled':
-      return '管理员已关闭联机功能'
-    case 'room_not_found':
-      return '房间不存在或已关闭'
-    case 'room_closed':
-      return '这个房间已经结束啦'
-    case 'rate_limited':
-      return '尝试过于频繁，请稍后再试'
-    case 'timeout':
-      return '请求超时，请检查网络后重试'
-    case 'network_error':
-      return '网络连接失败，请检查网络后重试'
-    case 'room_password_required':
-      return '此房间需要密码'
-    case 'bad_room_password':
-      return '房间密码不正确，请重试'
-    case 'too_many_rooms':
-      return '你创建的房间已达上限，请先关闭旧房间'
-    case 'too_many_connections':
-      return '当前连接数已达上限，请稍后再试'
-    case 'private_rom_public_room':
-      return '私密游戏不能创建公开房间'
-    default:
-      return err?.message || fallback
-  }
+  return formatApiError(err, fallback, ROOM_ERROR_OVERRIDES)
 }
 
 export function mapSignalErrorReason(reason) {
@@ -404,6 +334,7 @@ export function usePlayerRoom({
     fatalError.value = null
     roomClosed.value = false
     clearRoomTicket(roomCode.value)
+    clearRoomReserveToken(roomCode.value)
     clearRoomJoinCache(roomCode.value)
     releaseAllGuestHeldButtons({ forceSend: false })
     teardownActiveSignalAndRtc()
@@ -856,6 +787,7 @@ export function usePlayerRoom({
     if (roomClosed.value) return
     roomClosed.value = true
     clearRoomTicket(roomCode.value)
+    clearRoomReserveToken(roomCode.value)
     clearRoomJoinCache(roomCode.value)
     releaseAllGuestHeldButtons({ forceSend: false })
     clearGuestControlLocks()
@@ -1213,11 +1145,14 @@ export function usePlayerRoom({
       id: room.romId,
       userId: room.romUserId ?? null,
       title: room.romTitle,
+      localizedTitle: room.localizedTitle ?? room.romLocalizedTitle ?? null,
+      isPublic: room.romIsPublic,
       platform: room.romPlatform,
       setName: room.romSetName,
       setNameNormalized: room.romSetName,
       versionLabel: room.romVersionLabel,
       variantKind: room.romVariantKind,
+      thumbnailUrl: hasVersionedThumbnail(room.thumbnailUrl) ? room.thumbnailUrl : undefined,
       buildId: room.romBuildId,
       coreName: room.coreName,
       coreVersion: room.coreVersion,
@@ -1233,11 +1168,16 @@ export function usePlayerRoom({
     const cachedTicket = cached?.ticket || readRoomTicket(code)
     if (cached?.room && cachedTicket) {
       clearRoomJoinCache(code)
+      clearRoomReserveToken(code)
       return applyJoinedRoom(cached.room, cachedTicket)
     }
 
     const pw = readRoomPassword(code)
-    const res = await api.roomJoin(code, pw)
+    const reserveToken = readRoomReserveToken(code)
+    const res = reserveToken
+      ? await api.roomJoin(code, pw, { reserveToken })
+      : await api.roomJoin(code, pw)
+    if (reserveToken) clearRoomReserveToken(code)
     const room = res?.room || res
     const ticket = res?.ticket || ''
     return applyJoinedRoom(room, ticket)
@@ -1386,9 +1326,7 @@ export function usePlayerRoom({
 
   function leaveRoom() {
     clearRoomClosedTimer()
-    clearRoomPassword(roomCode.value)
-    clearRoomTicket(roomCode.value)
-    clearRoomJoinCache(roomCode.value)
+    clearRoomSessionData(roomCode.value)
     releaseAllGuestHeldButtons({ forceSend: true })
     teardownActiveSignalAndRtc({ sendLeave: true })
   }

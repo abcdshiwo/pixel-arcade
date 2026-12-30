@@ -369,7 +369,7 @@ import {
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api } from '../api/client.js'
+import { api, formatApiError } from '../api/client.js'
 import { useAuth } from '../composables/useAuth.js'
 import { useDialog, useToast } from '../composables/useDialog.js'
 import { useSettings } from '../composables/useSettings.js'
@@ -604,32 +604,6 @@ function tabCount(key) {
   return roms.value.filter((rom) => set.has(rom.platform)).length
 }
 
-function formatApiError(err, fallback) {
-  switch (err?.code) {
-    case 'network_error':
-      return '网络连接失败，请检查网络后重试'
-    case 'timeout':
-      return '请求超时，请稍后重试'
-    case 'rate_limited':
-      return '请求过于频繁，请稍后再试'
-    case 'unauthorized':
-    case 'guest_play_disabled':
-      return '请先登录后再继续操作'
-    case 'forbidden':
-      return '当前无权执行此操作'
-    case 'netplay_disabled':
-      return '管理员已关闭联机功能'
-    case 'private_rom_public_room':
-      return '私密游戏不能创建公开房间'
-    case 'unavailable':
-      return '服务暂时不可用，请稍后重试'
-    case 'internal':
-      return '服务器出了点问题，请稍后重试'
-    default:
-      return err?.message || fallback
-  }
-}
-
 function readFiltersFromRoute() {
   const q = route?.query
   if (!q || typeof q !== 'object') return
@@ -687,7 +661,7 @@ function syncRouteQuery() {
     nextKeys.every((k) => String(current[k] ?? '') === String(nextQuery[k] ?? ''))
   if (same) return
 
-  router.replace({ query: nextQuery }).catch?.(() => {})
+  router.replace({ query: nextQuery })?.catch?.(() => {})
 }
 
 function mergeFacetsFromResponse(res, { isUnfilteredQuery }) {

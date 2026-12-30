@@ -103,11 +103,11 @@ export function buildEmulatorOptions({
     // Backend already fetches once from jsdelivr and caches to disk
     // (server/routes/cores.js); IDB is the client-side tier on top.
     resolveCoreJs: () => {
-      if (!coreJsUrl) throw new Error('缺少模拟器核心 JS 地址')
+      if (!coreJsUrl) throw new Error('缺少模拟器 JS 地址')
       return makeFetcher('core-js')(coreJsUrl)
     },
     resolveCoreWasm: () => {
-      if (!coreWasmUrl) throw new Error('缺少模拟器核心 WASM 地址')
+      if (!coreWasmUrl) throw new Error('缺少模拟器 WASM 地址')
       return makeFetcher('core-wasm')(coreWasmUrl)
     },
   }

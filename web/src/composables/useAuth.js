@@ -1,6 +1,7 @@
 import { ref, computed } from 'vue'
 import { api, onAuthExpired } from '../api/client.js'
 import { safeSetItem } from '../utils/safeStorage.js'
+import { clearAllRoomSessionData } from '../utils/roomTicket.js'
 
 /**
  * 全局唯一登录态来源（符合 CONTRACT §9）。
@@ -42,6 +43,7 @@ function handleExternalAuthSync(payload) {
     user.value = null
     loading.value = false
     inFlightRefresh = null
+    clearAllRoomSessionData()
     return
   }
   refresh({ broadcast: false })
@@ -78,8 +80,10 @@ function initSyncOnce() {
         authVersion++
         user.value = null
         loading.value = false
+        clearAllRoomSessionData()
         broadcastAuthChange('expired', null)
       } else {
+        clearAllRoomSessionData()
         loading.value = false
       }
     })
@@ -122,8 +126,10 @@ export function useAuth() {
   }
 
   async function login(username, password) {
+    const prevId = user.value?.id ?? null
     const res = await api.login(username, password)
     const u = res?.user ?? res ?? null
+    if (prevId !== null && u?.id !== prevId) clearAllRoomSessionData()
     authVersion++
     inFlightRefresh = null
     user.value = u
@@ -133,8 +139,10 @@ export function useAuth() {
   }
 
   async function register(username, password) {
+    const prevId = user.value?.id ?? null
     const res = await api.register(username, password)
     const u = res?.user ?? res ?? null
+    if (prevId !== null && u?.id !== prevId) clearAllRoomSessionData()
     authVersion++
     inFlightRefresh = null
     user.value = u
@@ -151,6 +159,7 @@ export function useAuth() {
       inFlightRefresh = null
       user.value = null
       loading.value = false
+      clearAllRoomSessionData()
       broadcastAuthChange('logout', null)
     }
   }

@@ -181,6 +181,7 @@
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useToast } from '../../composables/useDialog.js'
+import { writeClipboardText } from '../../utils/clipboard.js'
 
 const QUICK_PHRASES = Object.freeze([
   '🪙 投币开打！',
@@ -267,32 +268,6 @@ function syncVisualViewport() {
 watch(isUltraCompactHeight, (ultra) => {
   if (!ultra) membersExpandedInCompact.value = false
 })
-
-async function writeClipboardText(text) {
-  try {
-    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {}
-  try {
-    if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
-      const ta = document.createElement('textarea')
-      ta.value = text
-      ta.setAttribute('readonly', '')
-      ta.style.position = 'fixed'
-      ta.style.top = '-9999px'
-      ta.style.opacity = '0'
-      document.body.appendChild(ta)
-      ta.select()
-      ta.setSelectionRange?.(0, text.length)
-      const ok = Boolean(document.execCommand('copy'))
-      document.body.removeChild(ta)
-      return ok
-    }
-  } catch {}
-  return false
-}
 
 async function copyInvite() {
   const cleanCode = String(props.code || '').trim()

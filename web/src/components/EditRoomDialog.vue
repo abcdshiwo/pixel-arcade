@@ -114,7 +114,7 @@
 import { computed, ref } from 'vue'
 import { api } from '../api/client.js'
 import { useFocusTrap } from '../composables/useFocusTrap.js'
-import { safeRemoveItem, safeSetItem } from '../utils/safeStorage.js'
+import { clearRoomPassword, writeRoomPassword } from '../utils/roomTicket.js'
 
 const props = defineProps({
   room: { type: Object, required: true },
@@ -194,11 +194,10 @@ async function submit() {
   busy.value = true
   try {
     const updated = await api.roomUpdate(props.room.code, patch)
-    const codeKey = String(props.room.code || '').trim().toUpperCase()
     if (patch.password === null) {
-      safeRemoveItem('session', `room:${codeKey}:pw`)
+      clearRoomPassword(props.room.code)
     } else if (patch.password) {
-      safeSetItem('session', `room:${codeKey}:pw`, patch.password)
+      writeRoomPassword(props.room.code, patch.password)
     }
     emit('updated', updated)
   } catch (err) {

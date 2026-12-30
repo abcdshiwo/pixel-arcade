@@ -3,7 +3,7 @@
     <header class="page-head">
       <div>
         <h1 class="page-title">联机大厅</h1>
-        <p class="page-sub">和朋友一起开房联机，支持全平台主机和街机 · 公开房间可直接加入 2P 或观战</p>
+        <p class="page-sub">和朋友一起开房联机，支持多平台家用机和街机 · 公开房间可直接加入 2P 或观战</p>
       </div>
       <div class="page-head-actions">
         <button
@@ -203,7 +203,8 @@ import { useAuth } from '../composables/useAuth.js'
 import { useDialog, useToast } from '../composables/useDialog.js'
 import { getPlatform } from '../constants/platforms.js'
 import { getArcadeTitle } from '../utils/arcadeTitles.js'
-import { safeSetItem } from '../utils/safeStorage.js'
+import { hasVersionedThumbnail } from '../utils/format.js'
+import { persistRoomJoinHandoff } from '../utils/roomTicket.js'
 import CreateRoomDialog from '../components/CreateRoomDialog.vue'
 import JoinRoomDialog from '../components/JoinRoomDialog.vue'
 import EditRoomDialog from '../components/EditRoomDialog.vue'
@@ -380,10 +381,11 @@ async function onQuickMatch() {
     const matched = res?.room || res
     const matchedCode = String(matched?.code || '').trim().toUpperCase()
     if (matched?.romId != null && matchedCode && res?.ticket) {
-      safeSetItem('session', `room:${matchedCode}:ticket`, res.ticket)
-      if (res?.reserveToken) {
-        safeSetItem('session', `room:${matchedCode}:reserve`, res.reserveToken)
-      }
+      persistRoomJoinHandoff(matchedCode, {
+        room: matched,
+        ticket: res.ticket,
+        reserveToken: res.reserveToken || '',
+      })
       router.push(`/play/${matched.romId}?room=${encodeURIComponent(matchedCode)}`)
     } else if (matchedCode) {
       router.push(`/join/${encodeURIComponent(matchedCode)}`)
@@ -413,11 +415,6 @@ async function onQuickMatch() {
   }
 }
 
-function hasVersionedThumbnail(url) {
-  const s = String(url || '').trim()
-  if (!s) return false
-  return /[?&]v=[^&]+/.test(s) || /\/thumbnail\/[^/?#]+/.test(s)
-}
 
 function openRoomShare(r) {
   if (!r) return

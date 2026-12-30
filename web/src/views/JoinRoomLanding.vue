@@ -157,7 +157,13 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client.js'
-import { safeSetItem } from '../utils/safeStorage.js'
+import {
+  clearRoomReserveToken,
+  consumeRoomJoinCache,
+  persistRoomJoinHandoff,
+  readRoomReserveToken,
+  readRoomTicket,
+} from '../utils/roomTicket.js'
 
 const props = defineProps({
   code: { type: String, default: '' },
@@ -190,12 +196,8 @@ const matching = ref(false)
 let joinEpoch = 0
 let matchEpoch = 0
 
-function persistRoomCredentials(roomCode, { ticket = '', pw = '', reserveToken = '' } = {}) {
-  const keyCode = String(roomCode || '').trim().toUpperCase()
-  if (!keyCode) return
-  if (ticket) safeSetItem('session', `room:${keyCode}:ticket`, ticket)
-  if (pw) safeSetItem('session', `room:${keyCode}:pw`, pw)
-  if (reserveToken) safeSetItem('session', `room:${keyCode}:reserve`, reserveToken)
+function persistRoomCredentials(roomCode, { room = null, ticket = '', pw = '', reserveToken = '' } = {}) {
+  persistRoomJoinHandoff(roomCode, { room, ticket, pw, reserveToken })
 }
 
 async function navigateReplace(target) {
@@ -256,6 +258,18 @@ async function attemptJoin(pw = '') {
   }
 
   const isPasswordRetry = phase.value === 'password'
+  if (!isPasswordRetry && !pw) {
+    const cached = consumeRoomJoinCache(code)
+    const cachedTicket = cached?.ticket || readRoomTicket(code)
+    if (cached?.room?.romId != null && cachedTicket) {
+      persistRoomCredentials(cached.room.code || code, { room: cached.room, ticket: cachedTicket })
+      await navigateReplace({
+        path: `/play/${cached.room.romId}`,
+        query: { room: String(cached.room.code || code).trim().toUpperCase() },
+      })
+      return
+    }
+  }
   if (isPasswordRetry) {
     submitting.value = true
     passwordError.value = ''
@@ -265,12 +279,16 @@ async function attemptJoin(pw = '') {
   }
 
   try {
-    const res = pw ? await api.roomJoin(code, pw) : await api.roomJoin(code)
+    const reserveToken = readRoomReserveToken(code)
+    const res = reserveToken
+      ? await api.roomJoin(code, pw || '', { reserveToken })
+      : (pw ? await api.roomJoin(code, pw) : await api.roomJoin(code))
     if (epoch !== joinEpoch) return
+    if (reserveToken) clearRoomReserveToken(code)
     const room = res?.room || res
     const ticket = res?.ticket || ''
     const targetCode = String(room?.code || code).trim().toUpperCase()
-    persistRoomCredentials(targetCode, { ticket, pw })
+    persistRoomCredentials(targetCode, { room, ticket, pw })
     await navigateReplace({
       path: `/play/${room.romId}`,
       query: { room: targetCode },
@@ -326,6 +344,7 @@ async function onQuickMatch() {
     const targetCode = String(matched?.code || '').trim().toUpperCase()
     if (matched?.romId != null && targetCode) {
       persistRoomCredentials(targetCode, {
+        room: matched,
         ticket: res?.ticket || '',
         reserveToken: res?.reserveToken || '',
       })

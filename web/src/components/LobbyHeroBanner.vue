@@ -108,7 +108,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client.js'
 import { getArcadeTitle } from '../utils/arcadeTitles.js'
-import { safeSetItem } from '../utils/safeStorage.js'
+import { persistRoomJoinHandoff } from '../utils/roomTicket.js'
 
 const POLL_INTERVAL_MS = 30_000
 
@@ -200,14 +200,11 @@ function formatQuickMatchError(err) {
 }
 
 function persistJoinHandoff(code, res) {
-  const normalized = String(code || '').trim().toUpperCase()
-  if (!normalized) return
-  if (typeof res?.ticket === 'string' && res.ticket) {
-    safeSetItem('session', `room:${normalized}:ticket`, res.ticket)
-  }
-  if (typeof res?.reserveToken === 'string' && res.reserveToken) {
-    safeSetItem('session', `room:${normalized}:reserveToken`, res.reserveToken)
-  }
+  persistRoomJoinHandoff(code, {
+    room: res?.room && typeof res.room === 'object' ? res.room : null,
+    ticket: res?.ticket || '',
+    reserveToken: res?.reserveToken || '',
+  })
 }
 
 async function loadPublicRooms() {

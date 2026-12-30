@@ -18,6 +18,7 @@ use pa_core::fingerprint::compute_compatibility_status;
 use pa_core::policy::{
     PublicationInputs, generate_room_code, is_manual_build_details, publication_mode,
 };
+use pa_core::titles::{LocalizedTitle, lookup_localized_title};
 use pa_netplay::{
     AddPeerError, AddPeerOptions, HandleMessageOutcome, IpConnGuard, MAX_WS_MESSAGE_BYTES,
     OutboundWs, PeerUser, RoomLiveSnapshot, TicketError, TokenBucket, WS_PING_INTERVAL,
@@ -335,11 +336,12 @@ pub(crate) struct RomForRoomRow {
     pub user_id: i64,
     pub title: String,
     pub platform: String,
-    pub is_public: bool,
+    pub rom_is_public: bool,
     pub set_name_normalized: String,
     pub variant_kind: Option<String>,
     pub version_label: Option<String>,
     pub active_build_id: Option<i64>,
+    pub thumbnail_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -424,7 +426,7 @@ pub(crate) async fn ready_active_build(
     let is_manual_build = is_manual_build_details(build.static_failure_details_json.as_ref());
 
     let Some(mode) = publication_mode(PublicationInputs {
-        rom_is_public: rom.is_public,
+        rom_is_public: rom.rom_is_public,
         static_status: "complete",
         compat_status,
         has_batch_reference,
@@ -481,7 +483,9 @@ struct JoinedRoomRow {
     rom_set_name: String,
     rom_version_label: Option<String>,
     rom_variant_kind: Option<String>,
+    rom_is_public: bool,
     rom_status: i16,
+    rom_thumbnail_sha256: Option<String>,
     build_fingerprint: String,
     content_manifest_sha256: String,
     archive_layout: String,
@@ -551,6 +555,10 @@ struct RoomResponse {
     rom_set_name: String,
     rom_version_label: Option<String>,
     rom_variant_kind: Option<String>,
+    rom_is_public: bool,
+    localized_title: Option<LocalizedTitle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_url: Option<String>,
     build_fingerprint: String,
     content_manifest_sha256: String,
     archive_layout: String,
@@ -568,12 +576,27 @@ struct RoomResponse {
     has_vacant_p2: Option<bool>,
 }
 
+fn format_thumbnail_url(rom_id: i64, sha: Option<&str>) -> Option<String> {
+    sha.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("/api/roms/{rom_id}/thumbnail?v={s}"))
+}
+
 impl JoinedRoomRow {
     fn into_response(
         self,
         publication_mode: Option<&'static str>,
         snapshot: RoomLiveSnapshot,
+        allow_private_rom_details: bool,
     ) -> RoomResponse {
+        let can_show_rom_details =
+            self.rom_status == 1 && (self.rom_is_public || allow_private_rom_details);
+        let localized_title = can_show_rom_details
+            .then(|| lookup_localized_title(Some(&self.core_name), &self.rom_set_name))
+            .flatten();
+        let thumbnail_url = can_show_rom_details
+            .then(|| format_thumbnail_url(self.rom_id, self.rom_thumbnail_sha256.as_deref()))
+            .flatten();
         RoomResponse {
             id: self.id,
             code: self.code,
@@ -592,6 +615,9 @@ impl JoinedRoomRow {
             rom_set_name: self.rom_set_name,
             rom_version_label: self.rom_version_label,
             rom_variant_kind: self.rom_variant_kind,
+            rom_is_public: self.rom_is_public,
+            localized_title,
+            thumbnail_url,
             build_fingerprint: self.build_fingerprint.trim().to_string(),
             content_manifest_sha256: self.content_manifest_sha256.trim().to_string(),
             archive_layout: self.archive_layout,
@@ -630,7 +656,9 @@ SELECT
     rom.set_name_normalized AS rom_set_name,
     rom.version_label AS rom_version_label,
     rom.variant_kind AS rom_variant_kind,
+    rom.is_public AS rom_is_public,
     rom.status AS rom_status,
+    ta.sha256 AS rom_thumbnail_sha256,
     b.build_fingerprint,
     b.content_manifest_sha256,
     b.archive_layout,
@@ -642,6 +670,8 @@ INNER JOIN users u ON u.id = r.host_user_id
 INNER JOIN roms rom ON rom.id = r.rom_id
 INNER JOIN rom_builds b ON b.id = r.rom_build_id AND b.rom_id = r.rom_id
 INNER JOIN core_artifacts c ON c.id = b.core_artifact_id
+LEFT JOIN rom_asset_refs rar ON rar.id = rom.active_thumbnail_ref_id AND rar.rom_id = rom.id
+LEFT JOIN assets ta ON ta.id = rar.asset_id AND ta.kind = 'thumbnail'
 "#;
 
 #[derive(Debug, Default, Deserialize)]
@@ -734,7 +764,7 @@ async fn list_public_rooms(
         .into_iter()
         .map(|row| {
             let snapshot = hub.room_snapshot(&row.code, row.allow_play);
-            row.into_response(None, snapshot)
+            row.into_response(None, snapshot, false)
         })
         .collect();
     let has_more = offset.saturating_add(rooms.len() as i64) < total;
@@ -785,7 +815,7 @@ async fn list_my_rooms(
         .into_iter()
         .map(|row| {
             let snapshot = hub.room_snapshot(&row.code, row.allow_play);
-            row.into_response(None, snapshot)
+            row.into_response(None, snapshot, true)
         })
         .collect();
     let has_more = offset.saturating_add(rooms.len() as i64) < total;
@@ -958,7 +988,7 @@ async fn quick_match_room(
                 Utc::now().timestamp(),
             );
             return Ok(Json(QuickMatchResponse {
-                room: row.into_response(None, snapshot_before),
+                room: row.into_response(None, snapshot_before, false),
                 ticket,
                 reserve_token,
             }));
@@ -1099,10 +1129,13 @@ async fn create_room(
 
     let rom: Option<RomForRoomRow> = sqlx::query_as(
         r#"
-        SELECT id, user_id, title, platform, is_public, set_name_normalized,
-               variant_kind, version_label, active_build_id
-        FROM roms
-        WHERE id = $1 AND status = 1
+        SELECT rom.id, rom.user_id, rom.title, rom.platform, rom.is_public AS rom_is_public,
+               rom.set_name_normalized, rom.variant_kind, rom.version_label,
+               rom.active_build_id, ta.sha256 AS thumbnail_sha256
+        FROM roms rom
+        LEFT JOIN rom_asset_refs rar ON rar.id = rom.active_thumbnail_ref_id AND rar.rom_id = rom.id
+        LEFT JOIN assets ta ON ta.id = rar.asset_id AND ta.kind = 'thumbnail'
+        WHERE rom.id = $1 AND rom.status = 1
         LIMIT 1
         "#,
     )
@@ -1119,7 +1152,7 @@ async fn create_room(
         ));
     };
 
-    if rom.user_id != me.id && !rom.is_public && me.role != "admin" {
+    if rom.user_id != me.id && !rom.rom_is_public && me.role != "admin" {
         return Err(RoomApiError::coded(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -1127,7 +1160,7 @@ async fn create_room(
         ));
     }
 
-    if !rom.is_public && input.is_public {
+    if !rom.rom_is_public && input.is_public {
         return Err(RoomApiError::coded(
             StatusCode::BAD_REQUEST,
             "private_rom_public_room",
@@ -1194,6 +1227,10 @@ async fn create_room(
     let inserted = inserted_opt
         .ok_or_else(|| AppError::Internal("failed to allocate unique room code".into()))?;
 
+    let localized_title =
+        lookup_localized_title(Some(&ready.core.core_name), &rom.set_name_normalized);
+    let thumbnail_url = format_thumbnail_url(inserted.rom_id, rom.thumbnail_sha256.as_deref());
+
     // Do NOT pre-insert empty RoomState into RoomHub here; add_peer creates it on demand
     // when the first WebSocket connects, preventing empty-room memory leaks.
     Ok(Json(RoomResponse {
@@ -1214,6 +1251,9 @@ async fn create_room(
         rom_set_name: rom.set_name_normalized,
         rom_version_label: rom.version_label,
         rom_variant_kind: rom.variant_kind,
+        rom_is_public: rom.rom_is_public,
+        localized_title,
+        thumbnail_url,
         build_fingerprint: ready.build.build_fingerprint.trim().to_string(),
         content_manifest_sha256: ready.build.content_manifest_sha256.trim().to_string(),
         archive_layout: ready.build.archive_layout,
@@ -1337,7 +1377,7 @@ async fn join_room(
     let snapshot = state.room_hub().room_snapshot(&code, row.allow_play);
 
     Ok(Json(JoinRoomResponse {
-        room: row.into_response(None, snapshot),
+        room: row.into_response(None, snapshot, is_host_or_admin),
         ticket,
     }))
 }
@@ -1555,7 +1595,7 @@ async fn update_room(
         .map_err(map_sqlx_error)?;
 
     let snapshot = state.room_hub().room_snapshot(&code, joined.allow_play);
-    Ok(Json(joined.into_response(None, snapshot)))
+    Ok(Json(joined.into_response(None, snapshot, true)))
 }
 
 async fn close_room(

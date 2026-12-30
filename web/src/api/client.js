@@ -70,9 +70,18 @@ const CODE_FALLBACK_MESSAGES = {
   no_vacant_room: '暂无空位公开房间',
   room_not_found: '未找到该房间，请核对房间码',
   room_closed: '这个房间已经结束啦',
+  room_password_required: '此房间需要密码',
+  bad_room_password: '房间密码不正确，请重试',
+  too_many_rooms: '你创建的房间已达上限，请先关闭旧房间',
+  too_many_connections: '当前连接数已达上限，请稍后再试',
+  room_full: '房间已满（最多 8 人），请稍后再试',
   private_rom_public_room: '私密游戏不能创建公开房间',
+  rom_exists: '已存在同名在架游戏',
   removed_by_admin: '该游戏已被管理员下架，无法恢复',
+  save_conflict: '存档在云端有更新版本，请先选择保留哪一份',
 }
+
+export const API_ERROR_MESSAGES = CODE_FALLBACK_MESSAGES
 
 const EXACT_ENGLISH_MESSAGES = {
   unauthorized: '请先登录',
@@ -88,18 +97,42 @@ const EXACT_ENGLISH_MESSAGES = {
   'invalid utf-8': '表单内容编码无效',
 }
 
+const CJK_RE = /[\u4e00-\u9fff]/
+const INTERNAL_ERROR_RE = /^expected .+ got |^fetch\s+\S+|sqlx|database error|postgres|panicked/i
+const GENERIC_MSG_RE = /^(?:操作失败|请求失败(?:\s*\(\d+\))?)$/
+
 export function localizeApiError(status, rawMessage, code) {
   const msg = typeof rawMessage === 'string' ? rawMessage.trim() : ''
   if (msg) {
     const mapped = EXACT_ENGLISH_MESSAGES[msg.toLowerCase()]
     if (mapped) return mapped
-    if (/^expected .+ got /i.test(msg) || /sqlx|database error|postgres|panicked/i.test(msg)) {
+    if (INTERNAL_ERROR_RE.test(msg)) {
+      return CODE_FALLBACK_MESSAGES[code] || CODE_FALLBACK_MESSAGES[defaultCodeForStatus(status)] || `请求失败 (${status})`
+    }
+    if (!CJK_RE.test(msg)) {
       return CODE_FALLBACK_MESSAGES[code] || CODE_FALLBACK_MESSAGES[defaultCodeForStatus(status)] || `请求失败 (${status})`
     }
     return msg
   }
   const resolvedCode = code || defaultCodeForStatus(status)
   return CODE_FALLBACK_MESSAGES[resolvedCode] || `请求失败 (${status})`
+}
+
+/**
+ * 统一的业务错误文案格式化：按 err.code 匹配中文提示，保留后端中文报错，
+ * 过滤英文内部错误、fetch URL 与堆栈信息。
+ */
+export function formatApiError(err, fallback = '操作失败，请稍后重试', overrides = null) {
+  if (!err) return fallback
+  const code = err.code || err.data?.code || ''
+  const msg = typeof err.message === 'string' ? err.message.trim() : ''
+  const hasSpecificChinese = CJK_RE.test(msg) && !INTERNAL_ERROR_RE.test(msg) && !GENERIC_MSG_RE.test(msg)
+  if (hasSpecificChinese) return msg
+  const overrideMsg = code && overrides ? overrides[code] : ''
+  if (overrideMsg) return overrideMsg
+  if (code && CODE_FALLBACK_MESSAGES[code]) return CODE_FALLBACK_MESSAGES[code]
+  if (Number(err.status) > 0) return localizeApiError(Number(err.status), null, code)
+  return fallback
 }
 
 function createApiError({ message, status = 0, code, data = null, aborted = false, cause } = {}) {

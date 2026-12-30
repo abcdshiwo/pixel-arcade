@@ -57,3 +57,12 @@ export function fmtTime(ts, { withSeconds = false, showYear = 'auto' } = {}) {
     : `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
   return `${datePart} ${timePart}`
 }
+
+/**
+ * 判断游戏封面地址是否带有内容哈希或版本号，避免盲拼无参 URL 产生 404。
+ */
+export function hasVersionedThumbnail(url) {
+  const s = String(url || '').trim()
+  if (!s) return false
+  return /[?&]v=[^&]+/.test(s) || /\/thumbnail\/[^/?#]+/.test(s)
+}

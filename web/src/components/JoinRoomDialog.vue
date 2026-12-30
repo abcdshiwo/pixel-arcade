@@ -84,7 +84,7 @@
 import { computed, nextTick, ref } from 'vue'
 import { api } from '../api/client.js'
 import { useFocusTrap } from '../composables/useFocusTrap.js'
-import { safeSetItem } from '../utils/safeStorage.js'
+import { persistRoomJoinHandoff } from '../utils/roomTicket.js'
 
 const props = defineProps({
   room: { type: Object, default: null },
@@ -186,12 +186,7 @@ async function submit() {
     const room = res?.room || res
     const ticket = res?.ticket || ''
     const targetCode = String(room?.code || roomCode).trim().toUpperCase()
-    if (ticket) {
-      safeSetItem('session', `room:${targetCode}:ticket`, ticket)
-    }
-    if (submittedPw) {
-      safeSetItem('session', `room:${targetCode}:pw`, submittedPw)
-    }
+    persistRoomJoinHandoff(targetCode, { room, ticket, pw: submittedPw })
     emit('joined', { ...room, code: targetCode }, { ticket })
   } catch (err) {
     const mapped = mapJoinError(err, submittedPw)

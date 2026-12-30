@@ -30,7 +30,10 @@ vi.mock('vue-router', () => ({
   }),
 }))
 
-vi.mock('../../src/api/client.js', () => ({ api: harness.api }))
+vi.mock('../../src/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal()
+  return { ...actual, api: harness.api }
+})
 
 vi.mock('../../src/composables/useAuth.js', () => ({
   useAuth: () => harness.auth,

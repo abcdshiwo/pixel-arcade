@@ -190,8 +190,8 @@
           ></video>
           <!-- Waiting overlay: connecting / no stream yet -->
           <div v-if="!remoteStreamActive" class="guest-waiting">
-            <div class="spinner"></div>
-            <p>{{ !signalMe ? '正在进入房间…' : (hasHostInRoom ? '等待主机画面…' : '等待房主进入房间…') }}</p>
+            <div v-if="!roomClosed && !(!hasHostInRoom && connectionStatus === '房主已离开，房间暂空')" class="spinner"></div>
+            <p>{{ !signalMe ? '正在进入房间…' : (hasHostInRoom ? '等待房主画面…' : '等待房主进入房间…') }}</p>
             <p class="muted">{{ connectionStatus }}</p>
           </div>
           <!-- Mute badge: auto-start is always muted to bypass browser autoplay
@@ -428,7 +428,7 @@ import { getArcadeTitle } from '../utils/arcadeTitles.js'
 import { isEditableEventTarget } from '../utils/editableTarget.js'
 import { resolvePlayerHotkey } from '../utils/playerHotkeys.js'
 import { usePlayerSaves } from '../composables/usePlayerSaves.js'
-import { fmtTime } from '../utils/format.js'
+import { fmtTime, hasVersionedThumbnail } from '../utils/format.js'
 import {
   createArtifactGenerationGuard,
   resolveBuildArtifacts,
@@ -658,7 +658,7 @@ const {
   startMappedPulse,
   releaseMappedPulses,
   clearGuestControlLocks,
-  flushProgressBeforeExit,
+  flushProgressBeforeExit: (...args) => flushProgressBeforeExit(...args),
   openShareCard,
   showLocalToast: showToast,
   isUnmounted: () => instanceUnmounted,
@@ -781,7 +781,7 @@ const emulatorPaused = computed(() => Boolean(portalRef.value?.isPaused))
 const emulatorFastForward = computed(() => Boolean(portalRef.value?.isFastForward))
 const effectiveMuted = computed(() => (isGuestMode.value ? isMuted.value : audioMuted.value))
 const playerStatus = computed(() => {
-  if (fatalError.value) return 'error'
+  if (fatalError.value || roomClosed.value) return 'error'
   if (isRoomMode.value && roomPasswordRequired.value) return 'paused'
   if (isRoomMode.value && !isHostMode.value) return remoteStreamActive.value ? 'playing' : 'loading'
   if (!booted.value) return 'loading'
@@ -1066,7 +1066,7 @@ const shareGameTitle = computed(() => displayName.value || romMeta.value?.title 
 const shareGameTitleEn = computed(() => displayNameEn.value || '')
 const sharePlatform = computed(() => romMeta.value?.platform || 'arcade')
 const shareThumbnailUrl = computed(() => (
-  romMeta.value?.thumbnailUrl || (romMeta.value?.id ? `/api/roms/${romMeta.value.id}/thumbnail` : '')
+  hasVersionedThumbnail(romMeta.value?.thumbnailUrl) ? romMeta.value.thumbnailUrl : ''
 ))
 
 function openShareCard(opts = {}) {

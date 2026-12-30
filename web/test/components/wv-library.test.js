@@ -481,4 +481,55 @@ describe('MyRoms pagination, trash, takedown, saves history, and error handling'
     await flushPromises()
     expect(wrapper.text()).toContain('还没有上传过游戏')
   })
+
+  test('allows unpublishing a public build even when compatibility regressed while blocking publish of unverified private build', async () => {
+    harness.api.romsMine.mockResolvedValueOnce({
+      roms: [
+        {
+          id: 31,
+          title: 'Regressed Public Game',
+          fileName: 'regressed.zip',
+          platform: 'arcade',
+          fileSize: 1024,
+          isPublic: true,
+          compatStatus: 'broken',
+          publicationMode: 'verified',
+          createdAt: '2026-12-01T10:00:00Z',
+        },
+        {
+          id: 32,
+          title: 'Broken Private Game',
+          fileName: 'private.zip',
+          platform: 'arcade',
+          fileSize: 1024,
+          isPublic: false,
+          compatStatus: 'broken',
+          publicationMode: 'verified',
+          createdAt: '2026-12-01T10:00:00Z',
+        },
+      ],
+      total: 2,
+      page: 1,
+      limit: 20,
+      hasMore: false,
+      usedBytes: 2048,
+      quotaBytes: 10 * MB,
+      trashCount: 0,
+    })
+    harness.api.romUpdate.mockResolvedValueOnce({ id: 31, isPublic: false })
+
+    const wrapper = mount(MyRoms, {
+      global: { stubs: { UploadDialog: true } },
+    })
+    await flushPromises()
+
+    const pubToggle = wrapper.get('[data-testid="public-toggle-31"]')
+    const privToggle = wrapper.get('[data-testid="public-toggle-32"]')
+    expect(pubToggle.attributes('disabled')).toBeUndefined()
+    expect(privToggle.attributes('disabled')).toBeDefined()
+
+    await pubToggle.setValue(false)
+    await flushPromises()
+    expect(harness.api.romUpdate).toHaveBeenCalledWith(31, { isPublic: false })
+  })
 })

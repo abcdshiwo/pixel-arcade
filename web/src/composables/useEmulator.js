@@ -155,6 +155,7 @@ export function useEmulator({
   let lifecycleEpoch = 0
   let activeBoots = 0
   let audioController = null
+  let audioCloseAll = null
   let currentVolume = 1
   let currentMuted = false
   let lastBootOptions = null
@@ -222,6 +223,7 @@ export function useEmulator({
     isPaused.value = false
     isFastForward.value = false
     audioController = null
+    audioCloseAll = null
     activeBoots += 1
     booting.value = true
     error.value = null
@@ -230,6 +232,7 @@ export function useEmulator({
     let emulatorCanvas = null
     let emu = null
     let localAudioController = null
+    let localAudioCloseAll = null
     let listenerTracker = { restoreTargets: () => {}, removeAll: () => {} }
     try {
       // Accept either a unified `rom` (object | array | url) or the legacy
@@ -293,7 +296,9 @@ export function useEmulator({
         } finally {
           listenerTracker.restoreTargets()
           localAudioController = audioCapture.controller
+          localAudioCloseAll = audioCapture.closeAll
           audioController = localAudioController
+          audioCloseAll = localAudioCloseAll
           audioCapture.restoreConstructor()
           try {
             if (mediaDevices && hadGetUserMedia) mediaDevices.getUserMedia = savedGetUserMedia
@@ -315,8 +320,13 @@ export function useEmulator({
         || !wrapperRef.value
         || instance.value !== emu
       ) {
-        closeAudioController(localAudioController)
+        if (localAudioCloseAll) {
+          try { localAudioCloseAll() } catch {}
+        } else {
+          closeAudioController(localAudioController)
+        }
         if (audioController === localAudioController) audioController = null
+        if (audioCloseAll === localAudioCloseAll) audioCloseAll = null
         await cleanupBoot(
           emu,
           canvasElement,
@@ -339,8 +349,13 @@ export function useEmulator({
         || !wrapperRef.value
         || instance.value !== emu
       ) {
-        closeAudioController(localAudioController)
+        if (localAudioCloseAll) {
+          try { localAudioCloseAll() } catch {}
+        } else {
+          closeAudioController(localAudioController)
+        }
         if (audioController === localAudioController) audioController = null
+        if (audioCloseAll === localAudioCloseAll) audioCloseAll = null
         try { await acquiredWakeLock?.release?.() } catch {}
         await cleanupBoot(
           emu,
@@ -354,8 +369,13 @@ export function useEmulator({
 
       return emu
     } catch (err) {
-      closeAudioController(localAudioController || audioController)
+      if (localAudioCloseAll || audioCloseAll) {
+        try { (localAudioCloseAll || audioCloseAll)() } catch {}
+      } else {
+        closeAudioController(localAudioController || audioController)
+      }
       audioController = null
+      audioCloseAll = null
       const staleBoot = bootEpoch !== lifecycleEpoch || !wrapperRef.value
         || (emu !== null && instance.value !== emu)
       await cleanupBoot(
@@ -587,16 +607,22 @@ export function useEmulator({
     lifecycleEpoch += 1
     const inst = instance.value
     const ctrl = audioController
+    const closeAllAudio = audioCloseAll
     const cleanupListeners = currentListenerCleanup
     const canvasEl = currentCanvas
     instance.value = null
     currentCanvas = null
     audioController = null
+    audioCloseAll = null
     currentListenerCleanup = null
     if (!keepBootOptions) lastBootOptions = null
     isPaused.value = false
     isFastForward.value = false
-    closeAudioController(ctrl)
+    if (closeAllAudio) {
+      try { closeAllAudio() } catch {}
+    } else {
+      closeAudioController(ctrl)
+    }
     try { await wakeLock?.release() } catch {}
     wakeLock = null
     if (inst) {

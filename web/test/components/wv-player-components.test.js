@@ -53,6 +53,7 @@ describe('wv-player component improvements', () => {
     try {
       const dialog = wrapper.get('[role="dialog"]')
       expect(dialog.attributes('aria-modal')).toBe('true')
+      expect(dialog.text()).toContain('键位保存在当前浏览器，重新进入游戏后生效。')
       expect(wrapper.findAll('[role="tablist"]').length).toBe(2)
 
       // Chinese IME reports key='Process' with physical code='KeyL'

@@ -271,7 +271,7 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
     await flushPromises()
     expect(harness.api.roomQuickMatch).toHaveBeenCalledTimes(1)
     expect(harness.storage.getItem('room:QM7788:ticket')).toBe('hmac-ticket-123')
-    expect(harness.storage.getItem('room:QM7788:reserveToken')).toBe('resv-456')
+    expect(harness.storage.getItem('room:QM7788:reserve')).toBe('resv-456')
     expect(harness.routerPush).toHaveBeenLastCalledWith('/join/QM7788')
 
     // Quick-match no_vacant_room displays friendly hint

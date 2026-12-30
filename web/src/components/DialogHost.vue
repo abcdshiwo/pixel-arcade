@@ -141,7 +141,7 @@ useFocusTrap(panelRef, {
 .pa-dialog-mask {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.45);
+  background: rgba(12, 10, 9, 0.62);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   z-index: 900;
@@ -155,11 +155,46 @@ useFocusTrap(panelRef, {
   width: 100%;
   max-width: 420px;
   padding: 22px 24px;
-  background: var(--bg-1);
-  color: var(--text-primary);
-  border: 1px solid var(--border-strong);
+  background: var(--bg-1, #FFFFFF);
+  color: var(--text-primary, #1C1917);
+  border: 1px solid var(--border-strong, #D6D3D1);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
+  opacity: 1;
+}
+
+:global(html[data-theme="dark"]) .pa-dialog-mask,
+:global(body:has(.player-page)) .pa-dialog-mask {
+  background: rgba(0, 0, 0, 0.78);
+}
+
+:global(body:has(.player-page)) .pa-dialog-panel {
+  --bg-1: #1C1917;
+  --bg-2: #292524;
+  --bg-3: #44403C;
+  --text-primary: #FAFAF9;
+  --text-secondary: #D6D3D1;
+  --text-tertiary: #A8A29E;
+  --border: #292524;
+  --border-strong: #44403C;
+  --fill-1: rgba(250, 250, 249, 0.08);
+  --fill-2: rgba(250, 250, 249, 0.14);
+  --accent-btn: #4F46E5;
+  --error-text: #FCA5A5;
+  --error-btn: #DC2626;
+  background: #1C1917;
+  color: #FAFAF9;
+  border-color: #44403C;
+}
+
+:global(body:has(.player-page)) .pa-dialog-panel .btn:not(.btn-primary):not(.btn-danger-solid):not(.btn-ghost) {
+  background: #292524;
+  border-color: #44403C;
+  color: #FAFAF9;
+}
+
+:global(body:has(.player-page)) .pa-dialog-panel .btn:not(.btn-primary):not(.btn-danger-solid):not(.btn-ghost):hover {
+  background: #44403C;
 }
 
 .pa-dialog-head {

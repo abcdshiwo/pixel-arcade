@@ -65,6 +65,7 @@
 <script setup>
 import { ref } from 'vue'
 import { useFocusTrap } from '../../composables/useFocusTrap.js'
+import { writeClipboardText } from '../../utils/clipboard.js'
 
 const props = defineProps({
   username: { type: String, default: '' },
@@ -86,14 +87,10 @@ useFocusTrap(panelRef, {
 async function copyPassword() {
   copied.value = false
   copyFallbackHint.value = ''
-  try {
-    if (navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(props.password)
-      copied.value = true
-      return
-    }
-  } catch {
-    // 浏览器拒绝剪贴板权限或非安全上下文，降级为选中输入框供手动复制
+  const ok = await writeClipboardText(props.password)
+  if (ok) {
+    copied.value = true
+    return
   }
   inputRef.value?.focus()
   inputRef.value?.select()

@@ -27,7 +27,10 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: h.routerPush }),
 }))
 
-vi.mock('../../src/api/client.js', () => ({ api: h.api }))
+vi.mock('../../src/api/client.js', async (importOriginal) => {
+  const actual = await importOriginal()
+  return { ...actual, api: h.api }
+})
 
 vi.mock('../../src/composables/useAuth.js', () => ({
   useAuth: () => h.auth,

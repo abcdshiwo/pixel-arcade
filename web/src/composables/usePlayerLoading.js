@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { localizeApiError } from '../api/client.js'
+import { formatApiError, localizeApiError } from '../api/client.js'
 import { fmtSize } from '../utils/format.js'
 
 const STAGE_LABELS = {
@@ -7,7 +7,7 @@ const STAGE_LABELS = {
   rom: '正在下载游戏文件…',
   bios: '正在下载运行依赖…',
   'core-js': '正在下载模拟器组件…',
-  'core-wasm': '正在下载模拟器核心…',
+  'core-wasm': '正在下载模拟器…',
   boot: '正在启动游戏…',
 }
 
@@ -87,19 +87,12 @@ export function formatPlayerError(err, { isRoomMode = false } = {}) {
   }
 
   const rawMsg = typeof err?.message === 'string' ? err.message.trim() : ''
-  // Never show raw `fetch /api/... → 500` strings to players.
-  if (!rawMsg || /^fetch\s+\S+/i.test(rawMsg)) {
-    return {
-      message: localizeApiError(status, null, code),
-      code: code || 'request_failed',
-      status,
-      needsLogin: false,
-      canRetry: true,
-    }
-  }
-
+  // Never show raw `fetch /api/... → 500` or English internal errors to players.
+  const message = (!rawMsg || /^fetch\s+\S+/i.test(rawMsg))
+    ? localizeApiError(status, null, code)
+    : formatApiError(err, localizeApiError(status, null, code))
   return {
-    message: rawMsg,
+    message,
     code: code || 'request_failed',
     status,
     needsLogin: false,

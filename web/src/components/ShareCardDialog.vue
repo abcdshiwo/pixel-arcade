@@ -176,6 +176,7 @@ import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { getPlatform } from '../constants/platforms.js'
 import { useSettings } from '../composables/useSettings.js'
 import { useFocusTrap } from '../composables/useFocusTrap.js'
+import { writeClipboardText } from '../utils/clipboard.js'
 import {
   buildShareUrl,
   buildShareSlogan,
@@ -345,40 +346,6 @@ function showFeedback(msg, kind = 'success') {
     feedbackText.value = ''
     feedbackTimer = null
   }, kind === 'error' ? 5000 : 3200)
-}
-
-async function writeClipboardText(text) {
-  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // Fallback to execCommand below when clipboard API permission is denied
-    }
-  }
-  if (typeof document !== 'undefined') {
-    let ta = null
-    try {
-      ta = document.createElement('textarea')
-      ta.value = text
-      ta.setAttribute('readonly', '')
-      ta.style.position = 'fixed'
-      ta.style.opacity = '0'
-      ta.style.left = '-9999px'
-      document.body.appendChild(ta)
-      ta.select()
-      if (typeof ta.setSelectionRange === 'function') {
-        ta.setSelectionRange(0, text.length)
-      }
-      const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
-      return Boolean(ok)
-    } catch {
-      return false
-    } finally {
-      if (ta && ta.parentNode) ta.parentNode.removeChild(ta)
-    }
-  }
-  return false
 }
 
 async function openManualCopy(text, label, feedbackMsg) {
