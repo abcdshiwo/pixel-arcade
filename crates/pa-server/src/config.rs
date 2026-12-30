@@ -19,7 +19,7 @@ pub const DEFAULT_RATE_LIMIT_AUTH_PER_MIN: u32 = 30;
 pub const DEFAULT_RATE_LIMIT_UPLOAD_PER_MIN: u32 = 60;
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 536_870_912; // 512 MiB
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 16_777_216; // 16 MiB
-pub const DEFAULT_USER_QUOTA_BYTES: i64 = 0;
+pub const DEFAULT_USER_QUOTA_BYTES: i64 = 2 * 1024 * 1024 * 1024; // 2 GiB (0 = unlimited)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CookieSecureMode {
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(cfg.rate_limit_upload_per_min, 60);
         assert_eq!(cfg.max_upload_bytes, 536_870_912);
         assert_eq!(cfg.max_state_bytes, 16_777_216);
-        assert_eq!(cfg.default_user_quota_bytes, 0);
+        assert_eq!(cfg.default_user_quota_bytes, DEFAULT_USER_QUOTA_BYTES);
         assert!(cfg.registration_enabled_default);
         assert!(!cfg.experimental_unverified_enabled);
         assert!(cfg.turn.is_none());
@@ -356,7 +356,7 @@ mod tests {
         ]);
         let cfg = ServerConfig::from_map(&zero_upload).unwrap();
         assert_eq!(cfg.max_upload_bytes, DEFAULT_MAX_UPLOAD_BYTES);
-        assert_eq!(cfg.default_user_quota_bytes, 0);
+        assert_eq!(cfg.default_user_quota_bytes, DEFAULT_USER_QUOTA_BYTES);
         assert!(!cfg.experimental_unverified_enabled);
 
         let invalid_upload = HashMap::from([("MAX_UPLOAD_BYTES".into(), "not-a-number".into())]);
