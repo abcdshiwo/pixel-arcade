@@ -1874,3 +1874,265 @@ async fn bios_and_private_blobs_never_use_public_cdn_redirect() {
     task.abort();
     h.cleanup().await;
 }
+
+#[tokio::test]
+async fn error_messages_are_user_friendly_chinese_without_internal_terms() {
+    let h = TestHarness::spawn_with_config(|cfg| {
+        cfg.rate_limit_auth_per_min = 0;
+    })
+    .await;
+    let base = h.base_url.clone();
+    let admin_username = h.state.config().admin_username.clone();
+    let admin_password = h.state.config().admin_password.clone();
+
+    let admin_client = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        admin_client
+            .post(format!("{base}/api/auth/login"))
+            .json(&json!({ "username": admin_username, "password": admin_password }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let user_client = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let reg = user_client
+        .post(format!("{base}/api/auth/register"))
+        .json(&json!({ "username": "err_tester", "password": "UserPassword123!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+    let user_id = reg.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+
+    // Seed a game owned by admin so stranger thumbnail upload hits 403
+    let (admin_rom_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, is_public, set_name_normalized, status)
+         VALUES ((SELECT id FROM users WHERE username = 'admin'), 'Admin Game', 'nes', 'ag.nes', 'cas/ag', 16, FALSE, 'ag', 1)
+         RETURNING id",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+
+    let anon = reqwest::Client::new();
+    let forbidden_terms = [
+        "buildId",
+        "baseRevision",
+        "onConflict",
+        "forbidden",
+        "unauthorized",
+        "not found",
+        "sqlx",
+        "database",
+        "postgres",
+        "sha256/",
+        "disabled",
+        "status ",
+        "GiB",
+        "MiB",
+        "KiB",
+    ];
+    let assert_clean_error = |label: &str, body: &Value| {
+        let msg = body["error"].as_str().unwrap_or("");
+        assert!(
+            msg.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "{label}: error must be Chinese, got {body}"
+        );
+        let lower = msg.to_ascii_lowercase();
+        for term in forbidden_terms {
+            assert!(
+                !msg.contains(term) && !lower.contains(&term.to_ascii_lowercase()),
+                "{label}: error leaked internal term '{term}': {msg}"
+            );
+        }
+    };
+
+    // 401 unauthorized
+    let r = anon
+        .post(format!("{base}/api/auth/password"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert_clean_error("unauth password", &r.json::<Value>().await.unwrap());
+
+    let r = anon
+        .get(format!("{base}/api/admin/roms"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert_clean_error("unauth admin roms", &r.json::<Value>().await.unwrap());
+
+    // 403 forbidden
+    let r = user_client
+        .get(format!("{base}/api/admin/roms"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_clean_error("forbidden admin roms", &r.json::<Value>().await.unwrap());
+
+    let r = user_client
+        .post(format!("{base}/api/roms/{admin_rom_id}/thumbnail"))
+        .header("Content-Type", "image/png")
+        .body(vec![137u8, 80, 78, 71])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_clean_error("forbidden thumbnail", &r.json::<Value>().await.unwrap());
+
+    // 404 not found
+    let r = admin_client
+        .delete(format!("{base}/api/admin/users/999999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_clean_error("missing user", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .get(format!("{base}/api/roms/999999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_clean_error("missing rom", &r.json::<Value>().await.unwrap());
+
+    // 400 bad request (saves, admin filters, admin user patch, settings)
+    let r = admin_client
+        .get(format!(
+            "{base}/api/saves/{admin_rom_id}?buildId=abc&slot=1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("bad buildId", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .delete(format!(
+            "{base}/api/saves/{admin_rom_id}?buildId=1&slot=1&baseRevision=abc"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("bad baseRevision", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .delete(format!("{base}/api/saves/{admin_rom_id}?buildId=1&slot=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("missing baseRevision", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .get(format!("{base}/api/admin/users?status=bogus"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("bad user status", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .get(format!("{base}/api/admin/rooms?status=bogus"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("bad room status", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .get(format!("{base}/api/admin/roms?status=bogus"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("bad rom status", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .patch(format!("{base}/api/admin/users/{user_id}"))
+        .json(&json!({ "disabled": "yes" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("bad disabled type", &r.json::<Value>().await.unwrap());
+
+    let r = admin_client
+        .patch(format!("{base}/api/admin/users/{user_id}"))
+        .json(&json!({ "status": 1, "disabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error(
+        "conflicting status/disabled",
+        &r.json::<Value>().await.unwrap(),
+    );
+
+    let r = admin_client
+        .patch(format!("{base}/api/admin/settings"))
+        .json(&json!({ "unknownInternalKey": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_clean_error("unknown setting", &r.json::<Value>().await.unwrap());
+
+    // Public settings quota note must use GB (not GiB)
+    let settings: Value = anon
+        .get(format!("{base}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let note = settings["defaultUserQuotaNote"].as_str().unwrap_or("");
+    assert!(note.contains("GB") && !note.contains("GiB"), "got {note}");
+
+    // StorageError::NotFound containing object key must be masked by AppError
+    let nf_err = pa_server::blob_http::serve_blob_asset(
+        h.blob_store.as_ref(),
+        &http::HeaderMap::new(),
+        pa_server::blob_http::ServeBlobOptions {
+            key: "objects/aa/secret_key_should_not_leak",
+            content_type: "application/octet-stream",
+            etag_sha256: None,
+            cache_control: "private, no-store",
+            inline_filename: None,
+            attachment: false,
+            allow_public_cdn: false,
+            nosniff: true,
+            extra_headers: vec![],
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    let resp = axum::response::IntoResponse::into_response(nf_err);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let nf_json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_clean_error("storage not found", &nf_json);
+    assert!(!nf_json["error"].as_str().unwrap().contains("secret_key"));
+
+    h.cleanup().await;
+}

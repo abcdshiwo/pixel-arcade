@@ -48,7 +48,32 @@
 
     <div v-else-if="loadError" class="error-box" role="alert" data-testid="admin-users-error">
       <p class="error-msg">用户列表加载失败：{{ loadError }}</p>
-      <button type="button" class="btn btn-primary touch-btn" @click="loadUsers">重试</button>
+      <div class="error-actions">
+        <button
+          v-if="loadErrorKind === 'unauthorized'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goLogin"
+        >
+          重新登录
+        </button>
+        <button
+          v-else-if="loadErrorKind === 'forbidden'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goHome"
+        >
+          返回游戏库
+        </button>
+        <button
+          type="button"
+          class="btn touch-btn"
+          :class="{ 'btn-primary': loadErrorKind !== 'unauthorized' && loadErrorKind !== 'forbidden' }"
+          @click="loadUsers"
+        >
+          重试
+        </button>
+      </div>
     </div>
 
     <div v-else-if="users.length === 0" class="empty-state">
@@ -222,10 +247,11 @@
 
 <script setup>
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { api } from '../../api/client.js'
 import { useDialog, useToast } from '../../composables/useDialog.js'
 import { fmtSize, fmtTime } from '../../utils/format.js'
-import { formatAdminError } from './adminErrors.js'
+import { classifyAdminError, formatAdminError } from './adminErrors.js'
 import { bytesToQuotaDraft, convertQuotaUnit, parseQuotaDraft, QUOTA_UNITS } from './adminQuota.js'
 import AdminPagination from './AdminPagination.vue'
 import OneTimePasswordDialog from './OneTimePasswordDialog.vue'
@@ -236,8 +262,9 @@ const props = defineProps({
   activeAdminCount: { type: Number, default: null },
 })
 
-const emit = defineEmits(['mutated'])
+const emit = defineEmits(['mutated', 'load-error', 'load-ok'])
 
+const router = useRouter()
 const dialog = useDialog()
 const toast = useToast()
 
@@ -250,11 +277,12 @@ const hasMore = ref(false)
 const users = ref([])
 const loading = ref(false)
 const loadError = ref('')
+const loadErrorKind = ref('other')
 
 const busyId = ref(null)
 const editingQuotaId = ref(null)
 const quotaDraftValue = ref('')
-const quotaDraftUnit = ref('MiB')
+const quotaDraftUnit = ref('MB')
 const quotaOriginalBytes = ref(null)
 const quotaError = ref('')
 
@@ -292,6 +320,7 @@ async function loadUsers() {
   const epoch = ++listEpoch
   loading.value = true
   loadError.value = ''
+  loadErrorKind.value = 'other'
   try {
     const res = await api.adminUsers(
       { q: query.value.trim(), status: statusFilter.value, page: page.value, limit },
@@ -302,12 +331,25 @@ async function loadUsers() {
     total.value = typeof res?.total === 'number' ? res.total : users.value.length
     hasMore.value = Boolean(res?.hasMore)
     if (typeof res?.page === 'number' && res.page >= 1) page.value = res.page
+    emit('load-ok', 'users')
   } catch (err) {
     if (epoch !== listEpoch || err?.aborted) return
-    loadError.value = formatAdminError(err, '无法加载用户列表，请重试')
+    const kind = classifyAdminError(err)
+    const msg = formatAdminError(err, '无法加载用户列表，请重试')
+    loadErrorKind.value = kind
+    loadError.value = msg
+    emit('load-error', { source: 'users', kind, message: msg })
   } finally {
     if (epoch === listEpoch) loading.value = false
   }
+}
+
+function goLogin() {
+  router?.push?.({ path: '/auth', query: { redirect: '/admin' } })
+}
+
+function goHome() {
+  router?.push?.('/')
 }
 
 function scheduleSearch() {
@@ -346,7 +388,7 @@ function startEditQuota(u) {
   quotaError.value = ''
   const orig = u.quotaBytes === null || u.quotaBytes === undefined ? null : Math.round(Number(u.quotaBytes))
   quotaOriginalBytes.value = Number.isFinite(orig) ? orig : null
-  const draft = bytesToQuotaDraft(u.quotaBytes, { defaultUnit: 'MiB', allowNull: true })
+  const draft = bytesToQuotaDraft(u.quotaBytes, { defaultUnit: 'MB', allowNull: true })
   quotaDraftValue.value = draft.value
   quotaDraftUnit.value = draft.unit
 }
@@ -354,7 +396,7 @@ function startEditQuota(u) {
 function cancelEditQuota() {
   editingQuotaId.value = null
   quotaDraftValue.value = ''
-  quotaDraftUnit.value = 'MiB'
+  quotaDraftUnit.value = 'MB'
   quotaOriginalBytes.value = null
   quotaError.value = ''
 }
@@ -486,6 +528,8 @@ async function resetPassword(u) {
   }
 }
 
+defineExpose({ reload: loadUsers })
+
 onMounted(loadUsers)
 
 onBeforeUnmount(() => {
@@ -531,6 +575,7 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--error) 8%, var(--bg-1));
 }
 .error-msg { margin: 0 0 12px; font-size: 14px; font-weight: 500; color: var(--error-text); }
+.error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .tbl { display: flex; flex-direction: column; gap: 4px; }
 .trow {

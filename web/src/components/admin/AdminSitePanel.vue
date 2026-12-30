@@ -16,8 +16,33 @@
 
     <div v-else-if="loadError && !loaded" class="error-box" role="alert" data-testid="admin-site-load-error">
       <p class="error-msg">站点设置加载失败：{{ loadError }}</p>
-      <p class="error-sub">为避免误用默认值覆盖线上配置，保存按钮已暂时禁用。</p>
-      <button type="button" class="btn btn-primary touch-btn" @click="loadSettings">重试</button>
+      <p class="error-sub">{{ loadErrorSub }}</p>
+      <div class="error-actions">
+        <button
+          v-if="loadErrorKind === 'unauthorized'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goLogin"
+        >
+          重新登录
+        </button>
+        <button
+          v-else-if="loadErrorKind === 'forbidden'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goHome"
+        >
+          返回游戏库
+        </button>
+        <button
+          type="button"
+          class="btn touch-btn"
+          :class="{ 'btn-primary': loadErrorKind !== 'unauthorized' && loadErrorKind !== 'forbidden' }"
+          @click="loadSettings"
+        >
+          重试
+        </button>
+      </div>
     </div>
 
     <form v-else novalidate @submit.prevent="saveSite">
@@ -207,15 +232,17 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { api } from '../../api/client.js'
 import { useDialog, useToast } from '../../composables/useDialog.js'
 import { useSettings } from '../../composables/useSettings.js'
 import { fmtSize } from '../../utils/format.js'
-import { formatAdminError } from './adminErrors.js'
+import { classifyAdminError, formatAdminError } from './adminErrors.js'
 import { bytesToQuotaDraft, convertQuotaUnit, parseQuotaDraft, QUOTA_UNITS } from './adminQuota.js'
 
-const emit = defineEmits(['saved-quota', 'dirty-change'])
+const emit = defineEmits(['saved-quota', 'dirty-change', 'load-error', 'load-ok'])
 
+const router = useRouter()
 const dialog = useDialog()
 const toast = useToast()
 const { updateLocal } = useSettings()
@@ -227,8 +254,24 @@ const defaultQuotaRef = ref(null)
 const loading = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
+const loadErrorKind = ref('other')
 const saving = ref(false)
 const siteSaved = ref(false)
+
+const loadErrorSub = computed(() => {
+  if (loadErrorKind.value === 'unauthorized') return '请重新登录管理员账号后重试，为避免覆盖配置已禁用保存。'
+  if (loadErrorKind.value === 'forbidden') return '当前账号无管理员权限，无法查看或修改站点设置。'
+  if (loadErrorKind.value === 'network') return '网络连接失败，请检查网络后点击重试；恢复前保存已禁用。'
+  return '为避免误用默认值覆盖线上配置，保存按钮已暂时禁用。'
+})
+
+function goLogin() {
+  router?.push?.({ path: '/auth', query: { redirect: '/admin' } })
+}
+
+function goHome() {
+  router?.push?.('/')
+}
 
 let savedTimer = null
 let loadAbort = null
@@ -249,7 +292,7 @@ const form = reactive({
   siteSubtitle: '',
   registrationEnabled: true,
   defaultQuotaValue: '0',
-  defaultQuotaUnit: 'MiB',
+  defaultQuotaUnit: 'MB',
   netplayEnabled: true,
   guestPlayEnabled: false,
   allowUserPublicUpload: false,
@@ -305,7 +348,7 @@ function resetFormToSaved() {
   form.siteTitle = savedSnapshot.siteTitle
   form.siteSubtitle = savedSnapshot.siteSubtitle
   form.registrationEnabled = savedSnapshot.registrationEnabled
-  const draft = bytesToQuotaDraft(savedSnapshot.defaultUserQuotaBytes, { defaultUnit: 'MiB' })
+  const draft = bytesToQuotaDraft(savedSnapshot.defaultUserQuotaBytes, { defaultUnit: 'MB' })
   form.defaultQuotaValue = draft.value
   form.defaultQuotaUnit = draft.unit
   form.netplayEnabled = savedSnapshot.netplayEnabled
@@ -347,6 +390,7 @@ async function loadSettings() {
   const epoch = ++loadEpoch
   loading.value = true
   loadError.value = ''
+  loadErrorKind.value = 'other'
   try {
     const s = await api.adminSettings({ signal: controller.signal })
     if (epoch !== loadEpoch) return
@@ -355,9 +399,14 @@ async function loadSettings() {
     }
     applyServerSettings(s)
     loaded.value = true
+    emit('load-ok', 'site')
   } catch (err) {
     if (epoch !== loadEpoch || err?.aborted) return
-    loadError.value = formatAdminError(err, '无法加载站点设置，请重试')
+    const kind = classifyAdminError(err)
+    const msg = formatAdminError(err, '无法加载站点设置，请重试')
+    loadErrorKind.value = kind
+    loadError.value = msg
+    emit('load-error', { source: 'site', kind, message: msg })
   } finally {
     if (epoch === loadEpoch) loading.value = false
   }
@@ -464,6 +513,8 @@ async function saveSite() {
   }
 }
 
+defineExpose({ reload: loadSettings })
+
 onMounted(loadSettings)
 
 onBeforeUnmount(() => {
@@ -513,6 +564,7 @@ onBeforeUnmount(() => {
 }
 .error-msg { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--error-text); }
 .error-sub { margin: 0 0 14px; font-size: 13px; color: var(--text-secondary); }
+.error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .inline-banner {
   padding: 10px 14px;

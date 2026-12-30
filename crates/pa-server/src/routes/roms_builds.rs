@@ -1200,11 +1200,10 @@ async fn read_bounded_text_field(
     max_bytes: usize,
 ) -> Result<String, AppError> {
     let mut buf = Vec::new();
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("无效的上传字段: {e}")))?
-    {
+    while let Some(chunk) = field.chunk().await.map_err(|e| {
+        tracing::warn!(error = %e, "invalid multipart text field");
+        AppError::BadRequest("读取表单字段失败，请重试".into())
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(AppError::BadRequest("表单文本字段过长".into()));
         }
@@ -1339,7 +1338,10 @@ async fn stream_multipart_file_to_cas(
                         max_upload_bytes,
                     )));
                 }
-                return Err(AppError::BadRequest(format!("无效的上传请求: {m_err}")));
+                tracing::warn!(error = %m_err, "invalid rom upload multipart stream");
+                return Err(AppError::BadRequest(
+                    "无效的上传请求，请检查文件后重试".into(),
+                ));
             }
             Err(AppError::from(other_err))
         }
@@ -1385,9 +1387,10 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Re
     let default_quota = state.effective_default_user_quota_bytes().await?;
     let effective_quota = effective_user_quota_bytes(&fresh_role, fresh_quota, default_quota);
 
-    let mut multipart = Multipart::from_request(req, &state)
-        .await
-        .map_err(|e| AppError::BadRequest(format!("无效的上传请求: {e}")))?;
+    let mut multipart = Multipart::from_request(req, &state).await.map_err(|e| {
+        tracing::warn!(error = %e, "invalid rom upload multipart request");
+        AppError::BadRequest("无效的上传请求，请检查文件后重试".into())
+    })?;
 
     let mut platform_raw: Option<String> = None;
     let mut title_raw: Option<String> = None;
@@ -1416,7 +1419,10 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Re
                         max_upload_bytes,
                     )));
                 }
-                return Err(AppError::BadRequest(format!("无效的上传请求: {m_err}")));
+                tracing::warn!(error = %m_err, "invalid rom upload multipart stream");
+                return Err(AppError::BadRequest(
+                    "无效的上传请求，请检查文件后重试".into(),
+                ));
             }
         };
 
@@ -1456,9 +1462,7 @@ async fn upload_rom(State(state): State<AppState>, req: Request) -> AppResult<Re
             }
             "onConflict" => {
                 if uploaded_file.is_some() {
-                    return Err(AppError::BadRequest(
-                        "onConflict 字段必须排在 file 字段之前".into(),
-                    ));
+                    return Err(AppError::BadRequest("冲突处理参数必须排在文件之前".into()));
                 }
                 let v = read_bounded_text_field(&mut field, MAX_TEXT_FIELD_BYTES).await?;
                 on_conflict = ConflictPolicy::parse(&v)
@@ -2194,15 +2198,17 @@ async fn read_thumbnail_body(state: &AppState, req: Request) -> AppResult<Bytes>
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"));
 
     if is_multipart {
-        let mut multipart = Multipart::from_request(req, state)
-            .await
-            .map_err(|e| AppError::BadRequest(format!("无效的上传请求: {e}")))?;
+        let mut multipart = Multipart::from_request(req, state).await.map_err(|e| {
+            tracing::warn!(error = %e, "invalid thumbnail multipart request");
+            AppError::BadRequest("无效的封面上传请求，请检查图片后重试".into())
+        })?;
 
         while let Some(mut field) = multipart.next_field().await.map_err(|e| {
             if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 AppError::PayloadTooLarge("封面图片不能超过 5MB".into())
             } else {
-                AppError::BadRequest(format!("无效的上传请求: {e}"))
+                tracing::warn!(error = %e, "invalid thumbnail multipart field");
+                AppError::BadRequest("无效的封面上传请求，请检查图片后重试".into())
             }
         })? {
             if field.name() != Some("file") {
@@ -2216,7 +2222,8 @@ async fn read_thumbnail_body(state: &AppState, req: Request) -> AppResult<Bytes>
                 if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     AppError::PayloadTooLarge("封面图片不能超过 5MB".into())
                 } else {
-                    AppError::BadRequest(format!("无效的上传请求: {e}"))
+                    tracing::warn!(error = %e, "invalid thumbnail multipart chunk");
+                    AppError::BadRequest("无效的封面上传请求，请检查图片后重试".into())
                 }
             })? {
                 if buf.len().saturating_add(chunk.len()) > MAX_THUMBNAIL_BYTES {
@@ -2235,8 +2242,10 @@ async fn read_thumbnail_body(state: &AppState, req: Request) -> AppResult<Bytes>
         let mut data_stream = req.into_body().into_data_stream();
         let mut buf = Vec::new();
         while let Some(chunk_res) = data_stream.next().await {
-            let chunk =
-                chunk_res.map_err(|e| AppError::BadRequest(format!("读取封面数据失败: {e}")))?;
+            let chunk = chunk_res.map_err(|e| {
+                tracing::warn!(error = %e, "failed reading raw thumbnail body");
+                AppError::BadRequest("读取封面数据失败，请重试".into())
+            })?;
             if buf.len().saturating_add(chunk.len()) > MAX_THUMBNAIL_BYTES {
                 return Err(AppError::PayloadTooLarge("封面图片不能超过 5MB".into()));
             }
@@ -2327,7 +2336,7 @@ async fn upload_rom_thumbnail(
         return Err(AppError::NotFound("不存在".into()));
     };
     if rom.user_id != me.id && me.role != "admin" {
-        return Err(AppError::Forbidden("forbidden".into()));
+        return Err(AppError::Forbidden("无权修改该游戏封面".into()));
     }
 
     let raw_bytes = read_thumbnail_body(&state, req).await?;

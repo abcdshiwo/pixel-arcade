@@ -275,12 +275,12 @@ pub fn parse_build_id(raw: Option<&str>) -> AppResult<i64> {
     let trimmed = raw
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| AppError::BadRequest("缺少有效的 buildId".into()))?;
+        .ok_or_else(|| AppError::BadRequest("缺少有效的游戏版本信息".into()))?;
     trimmed
         .parse::<i64>()
         .ok()
         .filter(|&v| v > 0)
-        .ok_or_else(|| AppError::BadRequest("缺少有效的 buildId".into()))
+        .ok_or_else(|| AppError::BadRequest("缺少有效的游戏版本信息".into()))
 }
 
 fn parse_rom_id(raw: &str) -> AppResult<i64> {
@@ -304,11 +304,11 @@ fn parse_base_revision(raw: Option<&str>) -> AppResult<Option<i64>> {
         return Ok(None);
     }
     if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AppError::BadRequest("无效的 baseRevision".into()));
+        return Err(AppError::BadRequest("无效的存档版本号".into()));
     }
     let parsed = trimmed
         .parse::<i64>()
-        .map_err(|_| AppError::BadRequest("无效的 baseRevision".into()))?;
+        .map_err(|_| AppError::BadRequest("无效的存档版本号".into()))?;
     Ok(Some(parsed))
 }
 
@@ -663,7 +663,10 @@ async fn collect_body_bounded(
     let mut stream = body.into_data_stream();
     let mut buf = Vec::new();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| AppError::BadRequest(format!("读取请求体失败: {e}")))?;
+        let chunk = chunk_res.map_err(|e| {
+            tracing::warn!(error = %e, "failed reading save request body");
+            AppError::BadRequest("读取请求数据失败，请重试".into())
+        })?;
         if chunk.is_empty() {
             continue;
         }
@@ -1030,11 +1033,10 @@ async fn read_field_bounded(
     let mut buf = Vec::new();
     let mut too_large_fn = Some(field_too_large_msg);
     let mut total_too_large_fn = Some(total_too_large_msg);
-    while let Some(chunk) = field
-        .chunk()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("读取上传字段失败: {e}")))?
-    {
+    while let Some(chunk) = field.chunk().await.map_err(|e| {
+        tracing::warn!(error = %e, "failed reading save upload field");
+        AppError::BadRequest("读取上传数据失败，请重试".into())
+    })? {
         let chunk_len = chunk.len() as u64;
         *total_read = total_read.saturating_add(chunk_len);
         if *total_read > total_limit {
@@ -1084,9 +1086,10 @@ async fn read_save_upload_payload(
             "上传请求体超过允许上限".into()
         })?;
 
-        let mut multipart = Multipart::from_request(req, state)
-            .await
-            .map_err(|e| AppError::BadRequest(format!("无效的上传请求: {e}")))?;
+        let mut multipart = Multipart::from_request(req, state).await.map_err(|e| {
+            tracing::warn!(error = %e, "invalid save multipart request");
+            AppError::BadRequest("无效的上传请求，请重试".into())
+        })?;
 
         let mut build_id_override = None;
         let mut slot_override = None;
@@ -1097,11 +1100,10 @@ async fn read_save_upload_payload(
         let mut total_read: u64 = 0;
         let mut field_count: usize = 0;
 
-        while let Some(mut field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| AppError::BadRequest(format!("读取上传字段失败: {e}")))?
-        {
+        while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+            tracing::warn!(error = %e, "failed reading save upload field");
+            AppError::BadRequest("读取上传数据失败，请重试".into())
+        })? {
             field_count += 1;
             if field_count > MAX_MULTIPART_FIELDS {
                 return Err(AppError::BadRequest("上传字段数量过多".into()));
@@ -1141,7 +1143,7 @@ async fn read_save_upload_payload(
                 }
                 "buildId" => {
                     if build_id_override.is_some() {
-                        return Err(AppError::BadRequest("重复的 buildId 字段".into()));
+                        return Err(AppError::BadRequest("重复的游戏版本信息".into()));
                     }
                     build_id_override = Some(
                         read_text_field_bounded(
@@ -1155,7 +1157,7 @@ async fn read_save_upload_payload(
                 }
                 "slot" => {
                     if slot_override.is_some() {
-                        return Err(AppError::BadRequest("重复的 slot 字段".into()));
+                        return Err(AppError::BadRequest("重复的存档槽位信息".into()));
                     }
                     slot_override = Some(
                         read_text_field_bounded(&mut field, 16, &mut total_read, total_limit)
@@ -1164,7 +1166,7 @@ async fn read_save_upload_payload(
                 }
                 "baseRevision" => {
                     if base_revision_override.is_some() {
-                        return Err(AppError::BadRequest("重复的 baseRevision 字段".into()));
+                        return Err(AppError::BadRequest("重复的存档版本号".into()));
                     }
                     base_revision_override = Some(
                         read_text_field_bounded(&mut field, 32, &mut total_read, total_limit)
@@ -1173,7 +1175,7 @@ async fn read_save_upload_payload(
                 }
                 "force" => {
                     if force_override.is_some() {
-                        return Err(AppError::BadRequest("重复的 force 字段".into()));
+                        return Err(AppError::BadRequest("重复的覆盖选项".into()));
                     }
                     force_override = Some(
                         read_text_field_bounded(&mut field, 16, &mut total_read, total_limit)
@@ -1213,18 +1215,18 @@ async fn read_slot_thumbnail_payload(state: &AppState, req: Request) -> AppResul
         (MAX_THUMBNAIL_BYTES as u64).saturating_add(THUMBNAIL_MULTIPART_OVERHEAD_BYTES);
     if is_multipart_content_type(req.headers()) {
         check_content_length_limit(req.headers(), total_limit, || "缩略图超过 2MB 上限".into())?;
-        let mut multipart = Multipart::from_request(req, state)
-            .await
-            .map_err(|e| AppError::BadRequest(format!("无效的上传请求: {e}")))?;
+        let mut multipart = Multipart::from_request(req, state).await.map_err(|e| {
+            tracing::warn!(error = %e, "invalid save multipart request");
+            AppError::BadRequest("无效的上传请求，请重试".into())
+        })?;
         let mut total_read: u64 = 0;
         let mut field_count: usize = 0;
         let mut thumb: Option<Bytes> = None;
 
-        while let Some(mut field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| AppError::BadRequest(format!("读取上传字段失败: {e}")))?
-        {
+        while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+            tracing::warn!(error = %e, "failed reading save upload field");
+            AppError::BadRequest("读取上传数据失败，请重试".into())
+        })? {
             field_count += 1;
             if field_count > 4 {
                 return Err(AppError::BadRequest("上传字段数量过多".into()));
@@ -1292,7 +1294,7 @@ async fn post_save_data_inner(
 
     let is_mp = is_multipart_content_type(req.headers());
     if !is_mp && q_build_id.is_none() {
-        return Err(AppError::BadRequest("缺少有效的 buildId".into()));
+        return Err(AppError::BadRequest("缺少有效的游戏版本信息".into()));
     }
     let pre_build_id = match q_build_id.as_deref() {
         Some(raw) => Some(parse_build_id(Some(raw))?),
@@ -1920,7 +1922,7 @@ async fn delete_save_slot_inner(
     if !force && base_revision.is_none() {
         return Err(AppError::bad_request_coded(
             "base_revision_required",
-            "缺少存档版本号（baseRevision），请刷新后重试",
+            "缺少存档版本号，请刷新后重试",
         ));
     }
     let rom_id = parse_rom_id(&raw_rom_id)?;

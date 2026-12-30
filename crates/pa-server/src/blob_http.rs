@@ -97,7 +97,10 @@ pub async fn serve_blob_asset(
     let slice = match blob_store.open_range(opts.key, range_header).await {
         Ok(s) => s,
         Err(StorageError::NotFound(_)) if not_found_as_text => return Err(AppError::NotFoundText),
-        Err(StorageError::NotFound(msg)) => return Err(AppError::NotFound(msg)),
+        Err(StorageError::NotFound(msg)) => {
+            tracing::warn!(error = %msg, key = %opts.key, "storage object not found");
+            return Err(AppError::NotFound("文件不存在".into()));
+        }
         Err(e) => return Err(AppError::from(e)),
     };
 

@@ -1,21 +1,21 @@
 /**
- * 无损配额单位换算与校验工具。
+ * 无损配额单位换算与校验工具（统一使用 KB/MB/GB，按 1024 进制计算）。
  * 保证任意字节数回显后再保存都不会被四舍五入为 0（无限配额）或静默丢失精度。
  */
 
 export const QUOTA_UNITS = [
   { id: 'B', label: 'B', factor: 1 },
-  { id: 'KiB', label: 'KiB', factor: 1024 },
-  { id: 'MiB', label: 'MiB', factor: 1024 * 1024 },
-  { id: 'GiB', label: 'GiB', factor: 1024 * 1024 * 1024 },
+  { id: 'KB', label: 'KB', factor: 1024 },
+  { id: 'MB', label: 'MB', factor: 1024 * 1024 },
+  { id: 'GB', label: 'GB', factor: 1024 * 1024 * 1024 },
 ]
 
 const UNIT_MAP = Object.fromEntries(QUOTA_UNITS.map((u) => [u.id, u.factor]))
-const KIB = 1024
-const MIB = 1024 * 1024
+const KB = 1024
+const MB = 1024 * 1024
 
 export function getUnitFactor(unit) {
-  return UNIT_MAP[unit] || MIB
+  return UNIT_MAP[unit] || MB
 }
 
 function tryExactDecimal(bytes, factor, maxDecimals = 2) {
@@ -30,9 +30,9 @@ function tryExactDecimal(bytes, factor, maxDecimals = 2) {
 
 /**
  * 将数据库中的 quotaBytes（null/undefined/0/正整数）无损转换为输入框草稿 `{ value, unit }`。
- * 保证回转字节数与原值完全一致，绝不把小于 0.5 MiB 的正配额舍入成 "0"。
+ * 保证回转字节数与原值完全一致，绝不把小于 0.5 MB 的正配额舍入成 "0"。
  */
-export function bytesToQuotaDraft(bytes, { defaultUnit = 'MiB', allowNull = false } = {}) {
+export function bytesToQuotaDraft(bytes, { defaultUnit = 'MB', allowNull = false } = {}) {
   if (bytes === null || bytes === undefined) {
     return allowNull ? { value: '', unit: defaultUnit } : { value: '0', unit: defaultUnit }
   }
@@ -41,13 +41,13 @@ export function bytesToQuotaDraft(bytes, { defaultUnit = 'MiB', allowNull = fals
     return { value: '0', unit: defaultUnit }
   }
   const intBytes = Math.round(n)
-  if (intBytes >= MIB) {
-    const mibVal = tryExactDecimal(intBytes, MIB, 2)
-    if (mibVal !== null) return { value: mibVal, unit: 'MiB' }
+  if (intBytes >= MB) {
+    const mbVal = tryExactDecimal(intBytes, MB, 2)
+    if (mbVal !== null) return { value: mbVal, unit: 'MB' }
   }
-  if (intBytes >= KIB) {
-    const kibVal = tryExactDecimal(intBytes, KIB, 2)
-    if (kibVal !== null) return { value: kibVal, unit: 'KiB' }
+  if (intBytes >= KB) {
+    const kbVal = tryExactDecimal(intBytes, KB, 2)
+    if (kbVal !== null) return { value: kbVal, unit: 'KB' }
   }
   return { value: String(intBytes), unit: 'B' }
 }
@@ -55,7 +55,7 @@ export function bytesToQuotaDraft(bytes, { defaultUnit = 'MiB', allowNull = fals
 /**
  * 校验并解析配额草稿为整数字节数（或 null 表示跟随默认）。
  */
-export function parseQuotaDraft(rawValue, unit = 'MiB', { allowEmpty = false } = {}) {
+export function parseQuotaDraft(rawValue, unit = 'MB', { allowEmpty = false } = {}) {
   const raw = String(rawValue ?? '').trim()
   if (raw === '') {
     if (allowEmpty) return { ok: true, bytes: null }

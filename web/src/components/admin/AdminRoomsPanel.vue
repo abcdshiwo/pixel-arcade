@@ -60,7 +60,32 @@
 
     <div v-else-if="loadError" class="error-box" role="alert" data-testid="admin-rooms-error">
       <p class="error-msg">房间列表加载失败：{{ loadError }}</p>
-      <button type="button" class="btn btn-primary touch-btn" @click="loadRooms">重试</button>
+      <div class="error-actions">
+        <button
+          v-if="loadErrorKind === 'unauthorized'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goLogin"
+        >
+          重新登录
+        </button>
+        <button
+          v-else-if="loadErrorKind === 'forbidden'"
+          type="button"
+          class="btn btn-primary touch-btn"
+          @click="goHome"
+        >
+          返回游戏库
+        </button>
+        <button
+          type="button"
+          class="btn touch-btn"
+          :class="{ 'btn-primary': loadErrorKind !== 'unauthorized' && loadErrorKind !== 'forbidden' }"
+          @click="loadRooms"
+        >
+          重试
+        </button>
+      </div>
     </div>
 
     <div v-else-if="rooms.length === 0" class="empty-state">
@@ -178,10 +203,10 @@ import { api } from '../../api/client.js'
 import { useDialog, useToast } from '../../composables/useDialog.js'
 import { getPlatform, platforms } from '../../constants/platforms.js'
 import { fmtTime } from '../../utils/format.js'
-import { formatAdminError } from './adminErrors.js'
+import { classifyAdminError, formatAdminError } from './adminErrors.js'
 import AdminPagination from './AdminPagination.vue'
 
-const emit = defineEmits(['mutated'])
+const emit = defineEmits(['mutated', 'load-error', 'load-ok'])
 
 const router = useRouter()
 const dialog = useDialog()
@@ -197,6 +222,7 @@ const hasMore = ref(false)
 const rooms = ref([])
 const loading = ref(false)
 const loadError = ref('')
+const loadErrorKind = ref('other')
 const busyCode = ref(null)
 
 let searchTimer = null
@@ -224,6 +250,7 @@ async function loadRooms() {
   const epoch = ++listEpoch
   loading.value = true
   loadError.value = ''
+  loadErrorKind.value = 'other'
   try {
     const res = await api.adminRooms(
       { q: query.value.trim(), platform: platformFilter.value, status: statusFilter.value, page: page.value, limit },
@@ -234,12 +261,25 @@ async function loadRooms() {
     total.value = typeof res?.total === 'number' ? res.total : rooms.value.length
     hasMore.value = Boolean(res?.hasMore)
     if (typeof res?.page === 'number' && res.page >= 1) page.value = res.page
+    emit('load-ok', 'rooms')
   } catch (err) {
     if (epoch !== listEpoch || err?.aborted) return
-    loadError.value = formatAdminError(err, '无法加载房间列表，请重试')
+    const kind = classifyAdminError(err)
+    const msg = formatAdminError(err, '无法加载房间列表，请重试')
+    loadErrorKind.value = kind
+    loadError.value = msg
+    emit('load-error', { source: 'rooms', kind, message: msg })
   } finally {
     if (epoch === listEpoch) loading.value = false
   }
+}
+
+function goLogin() {
+  router?.push?.({ path: '/auth', query: { redirect: '/admin' } })
+}
+
+function goHome() {
+  router?.push?.('/')
 }
 
 function scheduleSearch() {
@@ -339,6 +379,7 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--error) 8%, var(--bg-1));
 }
 .error-msg { margin: 0 0 12px; font-size: 14px; font-weight: 500; color: var(--error-text); }
+.error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .tbl { display: flex; flex-direction: column; gap: 4px; }
 .trow {

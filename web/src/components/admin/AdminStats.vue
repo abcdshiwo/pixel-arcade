@@ -1,6 +1,6 @@
 <template>
   <section class="stats-wrap" aria-label="站点概览统计">
-    <div v-if="error" class="stats-error" role="alert" data-testid="admin-stats-error">
+    <div v-if="error && !hideError" class="stats-error" role="alert" data-testid="admin-stats-error">
       <span>概览统计加载失败：{{ error }}</span>
       <button type="button" class="btn btn-sm stats-retry-btn" @click="$emit('retry')">重试</button>
     </div>
@@ -66,6 +66,7 @@ defineProps({
   stats: { type: Object, default: null },
   loading: { type: Boolean, default: false },
   error: { type: String, default: '' },
+  hideError: { type: Boolean, default: false },
 })
 
 defineEmits(['retry'])

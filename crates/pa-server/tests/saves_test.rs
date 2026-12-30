@@ -1026,7 +1026,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "缺少有效的 buildId", "code": "bad_request" })
+            json!({ "error": "缺少有效的游戏版本信息", "code": "bad_request" })
         );
     }
 
