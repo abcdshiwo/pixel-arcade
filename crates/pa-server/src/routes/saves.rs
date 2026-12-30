@@ -14,11 +14,12 @@ use rand::RngCore;
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use crate::auth;
 use crate::error::{AppError, AppResult};
 use crate::query::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, escape_ilike_pattern};
+use crate::routes::roms_list::{build_search_spec, push_search_predicates_for_alias};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
 pub const SRAM_SLOT: i16 = -1;
@@ -807,31 +808,52 @@ async fn list_my_saves(
     let platform_filter = query_param(&uri, "platform")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let q_filter = query_param(&uri, "q")
+    let raw_q = query_param(&uri, "q")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", escape_ilike_pattern(&s)));
+        .filter(|s| !s.is_empty());
+    let q_filter = raw_q
+        .as_deref()
+        .map(|s| format!("%{}%", escape_ilike_pattern(s)));
+    let search_spec = build_search_spec(raw_q.as_deref());
 
-    let total: i64 = sqlx::query_scalar(
+    let push_save_filters = |qb: &mut QueryBuilder<'_, Postgres>| {
+        qb.push(" WHERE s.user_id = ");
+        qb.push_bind(me.id);
+        qb.push(" AND s.status = 1 AND s.slot >= 0");
+        if let Some(rid) = rom_id_filter {
+            qb.push(" AND s.rom_id = ");
+            qb.push_bind(rid);
+        }
+        if let Some(ref plat) = platform_filter {
+            qb.push(" AND LOWER(r.platform) = ");
+            qb.push_bind(plat.clone());
+        }
+        if let Some(ref pat) = q_filter {
+            qb.push(" AND (r.title ILIKE ");
+            qb.push_bind(pat.clone());
+            qb.push(" ESCAPE '\\'");
+            if !search_spec.is_empty() {
+                qb.push(" OR (TRUE");
+                push_search_predicates_for_alias(qb, "r", &search_spec);
+                qb.push(")");
+            }
+            qb.push(")");
+        }
+    };
+
+    let mut count_qb = QueryBuilder::<Postgres>::new(
         "SELECT COUNT(*)::BIGINT
          FROM save_states s
-         INNER JOIN roms r ON r.id = s.rom_id
-         WHERE s.user_id = $1
-           AND s.status = 1
-           AND s.slot >= 0
-           AND ($2::BIGINT IS NULL OR s.rom_id = $2)
-           AND ($3::TEXT IS NULL OR LOWER(r.platform) = $3)
-           AND ($4::TEXT IS NULL OR r.title ILIKE $4 ESCAPE '\\')",
-    )
-    .bind(me.id)
-    .bind(rom_id_filter)
-    .bind(platform_filter.as_deref())
-    .bind(q_filter.as_deref())
-    .fetch_one(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
+         INNER JOIN roms r ON r.id = s.rom_id",
+    );
+    push_save_filters(&mut count_qb);
+    let total: i64 = count_qb
+        .build_query_scalar()
+        .fetch_one(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
 
-    let rows: Vec<MineSaveRow> = sqlx::query_as(
+    let mut rows_qb = QueryBuilder::<Postgres>::new(
         "SELECT s.id, s.rom_id, s.rom_build_id,
                 r.title AS rom_title,
                 r.platform AS rom_platform,
@@ -849,25 +871,18 @@ async fn list_my_saves(
          FROM save_states s
          INNER JOIN roms r ON r.id = s.rom_id
          INNER JOIN rom_builds rb ON rb.id = s.rom_build_id
-         INNER JOIN core_artifacts ca ON ca.id = rb.core_artifact_id
-         WHERE s.user_id = $1
-           AND s.status = 1
-           AND s.slot >= 0
-           AND ($2::BIGINT IS NULL OR s.rom_id = $2)
-           AND ($3::TEXT IS NULL OR LOWER(r.platform) = $3)
-           AND ($4::TEXT IS NULL OR r.title ILIKE $4 ESCAPE '\\')
-         ORDER BY s.updated_at DESC, s.id DESC
-         LIMIT $5 OFFSET $6",
-    )
-    .bind(me.id)
-    .bind(rom_id_filter)
-    .bind(platform_filter.as_deref())
-    .bind(q_filter.as_deref())
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
+         INNER JOIN core_artifacts ca ON ca.id = rb.core_artifact_id",
+    );
+    push_save_filters(&mut rows_qb);
+    rows_qb.push(" ORDER BY s.updated_at DESC, s.id DESC LIMIT ");
+    rows_qb.push_bind(limit);
+    rows_qb.push(" OFFSET ");
+    rows_qb.push_bind(offset);
+    let rows: Vec<MineSaveRow> = rows_qb
+        .build_query_as()
+        .fetch_all(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
 
     let saves: Vec<MineSaveView> = rows
         .into_iter()

@@ -154,6 +154,92 @@ describe('DialogHost and ToastHost', () => {
     wrapper.unmount()
   })
 
+  test('confirm supports optional third button with custom values, defaultFocus on cancel, and focus wrapping', async () => {
+    const wrapper = mount(DialogHost, { attachTo: document.body })
+    const dialog = useDialog()
+
+    // Existing 2-button call must not render third button
+    const twoBtnPromise = dialog.confirm({ title: '两按钮', message: '旧行为' })
+    await nextTick()
+    expect(document.querySelector('[data-testid="global-dialog-secondary"]')).toBeNull()
+    document.querySelector('[data-testid="global-dialog-cancel"]').click()
+    expect(await twoBtnPromise).toBe(false)
+
+    // 3-button call with defaultFocus: 'cancel'
+    const choicePromise = dialog.confirm({
+      title: '离开房间',
+      message: '请选择',
+      confirmText: '暂时离开',
+      confirmValue: 'leave',
+      secondaryText: '关闭房间',
+      secondaryValue: 'close',
+      secondaryDanger: true,
+      cancelText: '取消',
+      cancelValue: 'cancel',
+      defaultFocus: 'cancel',
+    })
+    await nextTick()
+
+    const closeBtn = document.querySelector('.pa-dialog-head button[aria-label="关闭"]')
+    const secondaryBtn = document.querySelector('[data-testid="global-dialog-secondary"]')
+    const cancelBtn = document.querySelector('[data-testid="global-dialog-cancel"]')
+    const confirmBtn = document.querySelector('[data-testid="global-dialog-confirm"]')
+
+    expect(secondaryBtn).not.toBeNull()
+    expect(secondaryBtn.textContent.trim()).toBe('关闭房间')
+    expect(secondaryBtn.className).toContain('btn-danger-solid')
+    expect(document.activeElement).toBe(cancelBtn)
+
+    // Shift+Tab from cancel -> secondary
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(cancelBtn) // native focus isn't moved by synthetic Tab in happy-dom unless at boundary
+    // Focus last (confirm) then Tab wraps to first (close X)
+    confirmBtn.focus()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(closeBtn)
+    // Shift+Tab from first wraps to last (confirm)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(confirmBtn)
+
+    // Escape resolves cancelValue
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    expect(await choicePromise).toBe('cancel')
+
+    // Secondary button resolves secondaryValue
+    const closeChoice = dialog.confirm({
+      title: '离开房间',
+      confirmText: '暂时离开',
+      confirmValue: 'leave',
+      secondaryText: '关闭房间',
+      secondaryValue: 'close',
+      secondaryDanger: true,
+      cancelText: '取消',
+      cancelValue: 'cancel',
+      defaultFocus: 'cancel',
+    })
+    await nextTick()
+    document.querySelector('[data-testid="global-dialog-secondary"]').click()
+    expect(await closeChoice).toBe('close')
+
+    // Confirm button resolves confirmValue
+    const leaveChoice = dialog.confirm({
+      title: '离开房间',
+      confirmText: '暂时离开',
+      confirmValue: 'leave',
+      secondaryText: '关闭房间',
+      secondaryValue: 'close',
+      secondaryDanger: true,
+      cancelText: '取消',
+      cancelValue: 'cancel',
+      defaultFocus: 'cancel',
+    })
+    await nextTick()
+    document.querySelector('[data-testid="global-dialog-confirm"]').click()
+    expect(await leaveChoice).toBe('leave')
+
+    wrapper.unmount()
+  })
+
   test('ToastHost renders accessible roles and deduplicates repeated messages', async () => {
     const wrapper = mount(ToastHost, { attachTo: document.body })
     const toast = useToast()

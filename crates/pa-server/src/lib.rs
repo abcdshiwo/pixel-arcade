@@ -1072,5 +1072,30 @@ pub fn spawn_background_tasks(state: AppState) -> MaintenanceScheduler {
         },
     );
 
+    let backfill_pool = scheduler.state.pool().clone();
+    let backfill_cancel = scheduler.cancel.clone();
+    let backfill_handle = tokio::spawn(async move {
+        match routes::roms_list::backfill_search_text_cancellable(&backfill_pool, backfill_cancel)
+            .await
+        {
+            Ok(updated) if updated > 0 => {
+                tracing::info!(
+                    count = updated,
+                    "background roms.search_text pinyin backfill completed"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "background roms.search_text pinyin backfill stopped with error"
+                );
+            }
+        }
+    });
+    scheduler
+        .handles
+        .push(("search_text_backfill", backfill_handle));
+
     scheduler
 }

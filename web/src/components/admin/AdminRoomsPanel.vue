@@ -10,7 +10,7 @@
             v-model="query"
             type="search"
             class="input filter-input"
-            placeholder="搜索房间码、房名、房主或游戏…"
+            placeholder="搜索房间码、房名、房主、游戏名或拼音…"
             data-testid="admin-rooms-search"
             @input="scheduleSearch"
             @keydown.enter.prevent="searchNow"

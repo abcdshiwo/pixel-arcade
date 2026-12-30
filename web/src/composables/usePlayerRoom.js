@@ -147,6 +147,7 @@ export function usePlayerRoom({
   const unreadChatCount = ref(0)
 
   let inPlaceSoloHostPromotion = false
+  let hostClosingRoom = false
   let guestKeysBound = false
   let focusInBound = false
   let signal = null
@@ -233,6 +234,12 @@ export function usePlayerRoom({
       if (p && !p.isHost && p.id !== signalMe.value?.peerId) count += 1
     }
     return count
+  }
+
+  const guestCount = computed(countGuestPeers)
+
+  function setHostClosingRoom(closing) {
+    hostClosingRoom = Boolean(closing)
   }
 
   function syncViewerCountToRtc() {
@@ -1027,6 +1034,7 @@ export function usePlayerRoom({
     })
     currentSignal.on('room-closed', () => {
       if (isStale()) return
+      if (hostClosingRoom) return
       enterRoomClosedState('这个房间已经结束啦')
     })
     currentSignal.on('ticket-invalid', () => {
@@ -1353,11 +1361,11 @@ export function usePlayerRoom({
     return val
   }
 
-  function leaveRoom() {
+  function leaveRoom({ sendLeave = true } = {}) {
     clearRoomClosedTimer()
     clearRoomSessionData(roomCode.value)
     releaseAllGuestHeldButtons({ forceSend: true })
-    teardownActiveSignalAndRtc({ sendLeave: true })
+    teardownActiveSignalAndRtc({ sendLeave })
   }
 
   function retryRoomConnection() {
@@ -1413,6 +1421,7 @@ export function usePlayerRoom({
     isGuestMode,
     canGuestPlay,
     hasHostInRoom,
+    guestCount,
     primaryRoomPingMs,
     hasTurnRelay,
     remoteStreamActive,
@@ -1433,6 +1442,7 @@ export function usePlayerRoom({
     clearRoomTicket,
     setupRoom,
     leaveRoom,
+    setHostClosingRoom,
     disposeRoom,
     resetForRomChange,
     handleJoinRoomMeta,
