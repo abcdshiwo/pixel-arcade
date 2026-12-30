@@ -408,7 +408,7 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
     const vacantBadges = wrapper.findAll('[data-testid="vacant-p2-badge"]')
     expect(vacantBadges).toHaveLength(2)
     expect(vacantBadges[0].text()).toBe('缺 2P · 来一起玩')
-    expect(wrapper.text()).toContain('2P 已满 · 可围观')
+    expect(wrapper.text()).toContain('2P 已满 · 可观战')
     expect(wrapper.text()).toContain('仅观战')
 
     // Quick-match button in Rooms page head

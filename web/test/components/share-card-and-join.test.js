@@ -362,14 +362,15 @@ describe('JoinRoomLanding.vue', () => {
     })
   })
 
-  test('handles 404 closed room state and triggers roomQuickMatch (navigating to matched room or /rooms fallback)', async () => {
+  test('handles 404 not-found and 410 closed room states and triggers roomQuickMatch with inline empty notice', async () => {
     harness.routeParams = { code: 'gone99' }
     harness.api.roomJoin.mockRejectedValueOnce(
-      makeHttpError(404, { error: '房间不存在或已关闭' }),
+      makeHttpError(404, { code: 'room_not_found', error: '房间不存在' }),
     )
     harness.api.roomQuickMatch.mockResolvedValueOnce({
-      code: 'LIVE02',
-      romId: 33,
+      room: { code: 'LIVE02', romId: 33 },
+      ticket: 'tkt-live-02',
+      reserveToken: 'res-live-02',
     })
 
     const wrapper = mount(JoinRoomLanding, {
@@ -379,27 +380,30 @@ describe('JoinRoomLanding.vue', () => {
     })
     await flushPromises()
 
-    const closedSection = wrapper.get('[data-testid="join-landing-closed"]')
-    expect(closedSection.text()).toContain('这个房间已经结束啦')
+    const notFoundSection = wrapper.get('[data-testid="join-landing-not-found"]')
+    expect(notFoundSection.text()).toContain('没有找到房间 GONE99')
 
     await wrapper.get('[data-testid="join-landing-quick-match"]').trigger('click')
     await flushPromises()
 
     expect(harness.api.roomQuickMatch).toHaveBeenCalledTimes(1)
+    expect(sessionStorage.getItem('room:LIVE02:ticket')).toBe('tkt-live-02')
+    expect(sessionStorage.getItem('room:LIVE02:reserve')).toBe('res-live-02')
     expect(harness.routerReplace).toHaveBeenCalledWith({
       path: '/play/33',
       query: { room: 'LIVE02' },
     })
 
-    // Also verify 404 fallback on roomQuickMatch navigates to /rooms
+    // Verify 404 no_vacant_room shows visible inline notice instead of silent redirect
     harness.routerReplace.mockClear()
     harness.api.roomQuickMatch.mockRejectedValueOnce(
-      makeHttpError(404, { error: '当前暂无可加入房间' }),
+      makeHttpError(404, { code: 'no_vacant_room', error: '当前暂无可加入房间' }),
     )
 
     await wrapper.get('[data-testid="join-landing-quick-match"]').trigger('click')
     await flushPromises()
 
-    expect(harness.routerReplace).toHaveBeenCalledWith('/rooms')
+    expect(harness.routerReplace).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="join-landing-quick-notice"]').text()).toContain('暂无在线缺 2P 的公开房间')
   })
 })
