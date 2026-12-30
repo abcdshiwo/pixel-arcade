@@ -80,7 +80,7 @@ fn sha256_hex_str(data: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn sanitize_disposition_filename(filename: &str) -> String {
+fn sanitize_disposition_leaf(filename: &str) -> String {
     let leaf = filename
         .replace('\\', "/")
         .rsplit('/')
@@ -88,13 +88,76 @@ fn sanitize_disposition_filename(filename: &str) -> String {
         .unwrap_or("download")
         .trim()
         .chars()
-        .filter(|&c| c != '"' && (c as u32) > 0x1f && (c as u32) != 0x7f)
+        .filter(|&c| (c as u32) > 0x1f && (c as u32) != 0x7f)
         .collect::<String>();
     if leaf.is_empty() {
         "download".to_string()
     } else {
         leaf
     }
+}
+
+fn ascii_fallback_filename(leaf: &str) -> String {
+    let out: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !matches!(c, '"' | '\\' | ';' | '%') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.trim_matches('_').is_empty() {
+        "download".to_string()
+    } else {
+        out
+    }
+}
+
+fn encode_rfc5987_value(input: &str) -> String {
+    // attr-char per RFC 5987 / RFC 8187
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_attr_char = matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'!'
+                | b'#'
+                | b'$'
+                | b'&'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        );
+        if is_attr_char {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Formats a safe RFC 6266 + RFC 5987 `Content-Disposition` header value with both an ASCII
+/// fallback `filename` and UTF-8 `filename*`.
+pub fn format_content_disposition(disposition: &str, filename: &str) -> String {
+    let kind = if disposition.eq_ignore_ascii_case("inline") {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let leaf = sanitize_disposition_leaf(filename);
+    let fallback = ascii_fallback_filename(&leaf);
+    let encoded = encode_rfc5987_value(&leaf);
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 impl S3Config {
@@ -277,11 +340,24 @@ impl S3Config {
     }
 
     /// Generates an AWS Signature Version 4 Presigned `GET` URL with `X-Amz-Algorithm=AWS4-HMAC-SHA256`
-    /// and optional `response-content-disposition=inline; filename="..."`.
+    /// and optional `response-content-disposition=inline; filename="..."; filename*=UTF-8''...`.
     pub fn presign_get_url(
         &self,
         key: &str,
         inline_filename: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<String, StorageError> {
+        self.presign_get_url_with_options(key, inline_filename, false, None, now)
+    }
+
+    /// Generates an AWS Signature Version 4 Presigned `GET` URL with explicit disposition kind
+    /// (`attachment` vs `inline`) and optional `response-content-type`.
+    pub fn presign_get_url_with_options(
+        &self,
+        key: &str,
+        filename: Option<&str>,
+        attachment: bool,
+        response_content_type: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<String, StorageError> {
         let (url, host_header, canonical_uri) = self.object_url(key)?;
@@ -317,12 +393,22 @@ impl S3Config {
             ),
         ];
 
-        if let Some(raw_filename) = inline_filename {
-            let safe_name = sanitize_disposition_filename(raw_filename);
-            let disposition = format!("inline; filename=\"{safe_name}\"");
+        if let Some(raw_filename) = filename {
+            let kind = if attachment { "attachment" } else { "inline" };
+            let disposition = format_content_disposition(kind, raw_filename);
             query_pairs.push((
                 aws_uri_encode("response-content-disposition", true),
                 aws_uri_encode(&disposition, true),
+            ));
+        }
+
+        if let Some(ct) = response_content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query_pairs.push((
+                aws_uri_encode("response-content-type", true),
+                aws_uri_encode(ct, true),
             ));
         }
 
@@ -429,8 +515,32 @@ mod tests {
         assert!(url.contains("X-Amz-Expires=3600"));
         assert!(url.contains("X-Amz-SignedHeaders=host"));
         assert!(url.contains(
-            "response-content-disposition=inline%3B%20filename%3D%22Super%20Mario.nes%22"
+            "response-content-disposition=inline%3B%20filename%3D%22Super%20Mario.nes%22%3B%20filename%2A%3DUTF-8%27%27Super%2520Mario.nes"
         ));
         assert!(url.contains("&X-Amz-Signature="));
+
+        let att_url = cfg
+            .presign_get_url_with_options(
+                "sha256/ab/abcd",
+                Some("超级马里奥.nes"),
+                true,
+                Some("application/octet-stream"),
+                fixed_time,
+            )
+            .unwrap();
+        assert!(att_url.contains("response-content-type=application%2Foctet-stream"));
+        assert!(att_url.contains("attachment%3B%20filename%3D%22_____.nes%22"));
+    }
+
+    #[test]
+    fn formats_rfc5987_content_disposition_with_unicode_and_dots() {
+        assert_eq!(
+            format_content_disposition("attachment", "超级马里奥.nes"),
+            "attachment; filename=\"_____.nes\"; filename*=UTF-8''%E8%B6%85%E7%BA%A7%E9%A9%AC%E9%87%8C%E5%A5%A5.nes"
+        );
+        assert_eq!(
+            format_content_disposition("attachment", "../../evil\"name\r\n.nes"),
+            "attachment; filename=\"evil_name.nes\"; filename*=UTF-8''evil%22name.nes"
+        );
     }
 }

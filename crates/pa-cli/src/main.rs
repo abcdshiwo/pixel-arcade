@@ -128,6 +128,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+
+    /// Garbage-collect unreferenced CAS assets, orphan CAS files, and stale temp staging files
+    Gc {
+        /// PostgreSQL 17 connection URL (falls back to DATABASE_URL)
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: Option<String>,
+
+        /// Minimum age in seconds before unreferenced assets or temp files are deleted
+        #[arg(long, default_value_t = 3600)]
+        grace_secs: u64,
+
+        /// Report what would be deleted without removing anything
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 fn require_database_url(database_url: Option<String>) -> anyhow::Result<String> {
@@ -258,6 +273,31 @@ async fn main() -> anyhow::Result<()> {
                 &pool,
                 blob_store.as_ref(),
                 &RollbackBatchOptions { batch_id, dry_run },
+            )
+            .await?;
+
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+
+        Commands::Gc {
+            database_url,
+            grace_secs,
+            dry_run,
+        } => {
+            let db_url = require_database_url(database_url)?;
+            let pool = connect_pool(&db_url, 8)
+                .await
+                .context("failed to connect to PostgreSQL")?;
+            let blob_store =
+                create_blob_store_from_env().context("failed to initialize target BlobStore")?;
+
+            let report = pa_storage::run_gc(
+                &pool,
+                blob_store.as_ref(),
+                &pa_storage::GcOptions {
+                    grace_period: std::time::Duration::from_secs(grace_secs),
+                    dry_run,
+                },
             )
             .await?;
 

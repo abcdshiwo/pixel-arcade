@@ -219,18 +219,43 @@ pub fn spawn_maintenance_tasks(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(300));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut gc_ticker = tokio::time::interval(Duration::from_secs(3600));
+        gc_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
-            let _ = flush_dirty_sessions(&state).await;
-            let _ = cleanup_expired_sessions(&state).await;
-            state
-                .inner
-                .auth_limiter
-                .prune_idle(Duration::from_secs(600));
-            state
-                .inner
-                .upload_limiter
-                .prune_idle(Duration::from_secs(600));
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let _ = flush_dirty_sessions(&state).await;
+                    let _ = cleanup_expired_sessions(&state).await;
+                    state
+                        .inner
+                        .auth_limiter
+                        .prune_idle(Duration::from_secs(600));
+                    state
+                        .inner
+                        .upload_limiter
+                        .prune_idle(Duration::from_secs(600));
+                }
+                _ = gc_ticker.tick() => {
+                    match pa_storage::run_gc(
+                        state.pool(),
+                        state.blob_store().as_ref(),
+                        &pa_storage::GcOptions::default(),
+                    ).await {
+                        Ok(report) => {
+                            if report.deleted_db_assets > 0
+                                || report.deleted_orphan_cas_files > 0
+                                || report.deleted_temp_files > 0
+                                || !report.errors.is_empty()
+                            {
+                                tracing::info!(?report, "scheduled asset GC completed");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "scheduled asset GC failed");
+                        }
+                    }
+                }
+            }
         }
     })
 }

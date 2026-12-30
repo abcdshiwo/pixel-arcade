@@ -45,7 +45,6 @@ pub struct AppStateInner {
     pub session_cache: Cache<String, CachedSession>,
     pub dirty_sessions: DashMap<i64, DateTime<Utc>>,
     pub settings_cache: Cache<&'static str, HashMap<String, String>>,
-    pub mutation_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -73,7 +72,6 @@ impl AppState {
                 session_cache,
                 dirty_sessions: DashMap::new(),
                 settings_cache,
-                mutation_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }

@@ -290,3 +290,84 @@ where
 
     Ok(total)
 }
+
+/// Recomputes a user's authoritative storage usage across ALL retained assets owned by that user:
+/// - All `rom_builds.archive_asset_id` belonging to any of the user's `roms` (active OR trashed,
+///   current OR superseded old builds)
+/// - All manual `rom_asset_refs.asset_id` (`import_batch_id IS NULL`) belonging to any of the user's
+///   `roms` (active OR trashed)
+///
+/// Assets are deduplicated per user by `asset_id`.
+pub async fn compute_user_used_bytes<'e, E>(executor: E, user_id: i64) -> Result<i64, StorageError>
+where
+    E: PgExecutor<'e>,
+{
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(a.file_size), 0)::BIGINT
+         FROM assets a
+         WHERE a.id IN (
+             SELECT rb.archive_asset_id
+             FROM rom_builds rb
+             INNER JOIN roms r ON r.id = rb.rom_id
+             WHERE r.user_id = $1 AND rb.archive_asset_id IS NOT NULL
+             UNION
+             SELECT rar.asset_id
+             FROM rom_asset_refs rar
+             INNER JOIN roms r ON r.id = rar.rom_id
+             WHERE r.user_id = $1 AND rar.import_batch_id IS NULL
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(executor)
+    .await?;
+
+    Ok(total)
+}
+
+/// Recomputes and persists `users.used_bytes` for one user using the unified quota formula.
+pub async fn recompute_user_used_bytes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+) -> Result<i64, StorageError> {
+    let used = compute_user_used_bytes(&mut **tx, user_id).await?;
+    sqlx::query("UPDATE users SET used_bytes = $1, updated_at = NOW() WHERE id = $2")
+        .bind(used)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(used)
+}
+
+/// Calibrates `users.used_bytes` for every user in the database, returning the number of rows
+/// whose stored `used_bytes` drifted and was corrected.
+pub async fn calibrate_all_users_used_bytes(pool: &PgPool) -> Result<u64, StorageError> {
+    let res = sqlx::query(
+        "WITH computed AS (
+             SELECT
+                 u.id,
+                 COALESCE((
+                     SELECT SUM(a.file_size)::BIGINT
+                     FROM assets a
+                     WHERE a.id IN (
+                         SELECT rb.archive_asset_id
+                         FROM rom_builds rb
+                         INNER JOIN roms r ON r.id = rb.rom_id
+                         WHERE r.user_id = u.id AND rb.archive_asset_id IS NOT NULL
+                         UNION
+                         SELECT rar.asset_id
+                         FROM rom_asset_refs rar
+                         INNER JOIN roms r ON r.id = rar.rom_id
+                         WHERE r.user_id = u.id AND rar.import_batch_id IS NULL
+                     )
+                 ), 0) AS actual_bytes
+             FROM users u
+         )
+         UPDATE users u
+         SET used_bytes = c.actual_bytes, updated_at = NOW()
+         FROM computed c
+         WHERE u.id = c.id AND u.used_bytes IS DISTINCT FROM c.actual_bytes",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}

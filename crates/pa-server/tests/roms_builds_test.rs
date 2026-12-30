@@ -22,7 +22,53 @@ use tempfile::TempDir;
 use url::Url;
 
 const PNG_1X1_A_HEX: &str = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082";
-const WEBP_TINY_B_HEX: &str = "5249464614000000574542505650384c080000002f00000000000000";
+
+fn make_test_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(entry_name, options).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+fn make_test_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([
+            (x as u8).wrapping_add(seed),
+            (y as u8).wrapping_add(seed),
+            seed,
+            255,
+        ])
+    });
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn make_test_webp(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(width, height, |x, y| {
+        image::Rgba([
+            (x as u8).wrapping_add(seed),
+            (y as u8).wrapping_add(seed),
+            seed,
+            255,
+        ])
+    });
+    let mut out = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut out),
+        image::ImageFormat::WebP,
+    )
+    .unwrap();
+    out
+}
 
 struct TestHarness {
     admin_pg_url: String,
@@ -181,7 +227,7 @@ impl TestHarness {
         self.state.invalidate_settings_cache().await;
     }
 
-    async fn upload_rom_form(
+    async fn upload_rom_form_with_conflict(
         &self,
         cookie: &str,
         file_name: &str,
@@ -191,12 +237,17 @@ impl TestHarness {
         is_public: bool,
         parent_rom_id: Option<i64>,
         version_label: Option<&str>,
+        on_conflict: Option<&str>,
     ) -> reqwest::Response {
         let file_part = Part::bytes(payload)
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")
             .unwrap();
-        let mut form = Form::new()
+        let mut form = Form::new();
+        if let Some(oc) = on_conflict {
+            form = form.text("onConflict", oc.to_string());
+        }
+        form = form
             .part("file", file_part)
             .text("platform", platform.to_string())
             .text("title", title.to_string())
@@ -215,6 +266,31 @@ impl TestHarness {
             .send()
             .await
             .expect("send upload request")
+    }
+
+    async fn upload_rom_form(
+        &self,
+        cookie: &str,
+        file_name: &str,
+        payload: Vec<u8>,
+        platform: &str,
+        title: &str,
+        is_public: bool,
+        parent_rom_id: Option<i64>,
+        version_label: Option<&str>,
+    ) -> reqwest::Response {
+        self.upload_rom_form_with_conflict(
+            cookie,
+            file_name,
+            payload,
+            platform,
+            title,
+            is_public,
+            parent_rom_id,
+            version_label,
+            None,
+        )
+        .await
     }
 
     async fn cleanup(self) {
@@ -309,7 +385,7 @@ async fn streaming_upload_trgm_search_manual_publication_policy_favorites_and_ad
     );
 
     // Admin uploads Arcade ROM requesting isPublic=true -> immediately public with BIOS metadata!
-    let contra_bytes = b"PK\x03\x04CONTRA_ARCADE_ZIP_DATA".to_vec();
+    let contra_bytes = make_test_zip("contra.rom", b"CONTRA_ARCADE_ZIP_DATA");
     let admin_up = h
         .upload_rom_form(
             &admin_cookie,
@@ -784,7 +860,9 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
     let (owner_id, owner_cookie) = h.create_user_with_cookie("snk_owner", "user", None).await;
     let (_player_id, player_cookie) = h.create_user_with_cookie("snk_player", "user", None).await;
 
-    let parent_payload = b"PARENT_ARCHIVE_0123456789".to_vec(); // 25 bytes; bytes 4..=11 == b"NT_ARCHI"
+    let parent_payload = make_test_zip("parent.rom", b"PARENT_ARCHIVE_0123456789");
+    let expected_parent_slice = parent_payload[4..=11].to_vec();
+    let expected_parent_len = parent_payload.len();
     let parent_res = h
         .upload_rom_form(
             &owner_cookie,
@@ -803,7 +881,7 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
     let parent_build_id = parent_rom["buildId"].as_i64().unwrap();
 
     // Upload public split variant referencing parent_id
-    let child_payload = b"SPLIT_CHILD_ABCDEFGHIJ".to_vec();
+    let child_payload = make_test_zip("child.rom", b"SPLIT_CHILD_ABCDEFGHIJ");
     let child_res = h
         .upload_rom_form(
             &owner_cookie,
@@ -845,7 +923,7 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
         .upload_rom_form(
             &owner_cookie,
             "kof97_priv_hack.zip",
-            b"PRIVATE_HACK".to_vec(),
+            make_test_zip("hack.rom", b"PRIVATE_HACK"),
             "arcade",
             "拳皇97私密改版",
             false,
@@ -932,7 +1010,7 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
     assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         range_res.headers().get(header::CONTENT_RANGE).unwrap(),
-        "bytes 4-11/25"
+        &format!("bytes 4-11/{expected_parent_len}")
     );
     assert_eq!(
         range_res.headers().get(header::CONTENT_LENGTH).unwrap(),
@@ -942,22 +1020,42 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
         range_res.headers().get(header::CACHE_CONTROL).unwrap(),
         "private, max-age=31536000, immutable"
     );
+    assert_eq!(
+        range_res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        range_res
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert!(
+        range_res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
     let slice_bytes = range_res.bytes().await.unwrap();
-    assert_eq!(slice_bytes.as_ref(), b"NT_ARCHI");
+    assert_eq!(slice_bytes.as_ref(), expected_parent_slice.as_slice());
 
     // Out-of-bounds Range returns 416 Range Not Satisfiable
     let range_416 = h
         .client
         .get(&parent_file_url)
         .header(header::COOKIE, &player_cookie)
-        .header(header::RANGE, "bytes=500-600")
+        .header(header::RANGE, "bytes=50000-60000")
         .send()
         .await
         .unwrap();
     assert_eq!(range_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(
         range_416.headers().get(header::CONTENT_RANGE).unwrap(),
-        "bytes */25"
+        &format!("bytes */{expected_parent_len}")
     );
 
     // Enable guestPlayEnabled == "1" -> anonymous guest can fetch build JSON & 206 Range!
@@ -978,7 +1076,10 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
         .await
         .unwrap();
     assert_eq!(guest_range.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(guest_range.bytes().await.unwrap().as_ref(), b"NT_ARCHI");
+    assert_eq!(
+        guest_range.bytes().await.unwrap().as_ref(),
+        expected_parent_slice.as_slice()
+    );
 
     // Live open room host rule: lock child_build_id in an open room, re-upload kof97pls.zip to retire child_build_id,
     // verify host can still read retired child_build_id while other players get 404!
@@ -994,15 +1095,16 @@ async fn parent_split_variant_versions_http_range_206_and_guest_play_auth() {
     .unwrap();
 
     let reupload_res = h
-        .upload_rom_form(
+        .upload_rom_form_with_conflict(
             &owner_cookie,
             "kof97pls.zip",
-            b"SPLIT_CHILD_V2_UPDATED_BYTES".to_vec(),
+            make_test_zip("child_v2.rom", b"SPLIT_CHILD_V2_UPDATED_BYTES"),
             "arcade",
             "拳皇97风云再起",
             true,
             Some(parent_id),
             Some("Plus v2"),
+            Some("overwrite"),
         )
         .await;
     assert_eq!(reupload_res.status(), StatusCode::OK);
@@ -1060,10 +1162,8 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
     let rom_id = rom["id"].as_i64().unwrap();
     assert_eq!(rom["thumbnailUrl"], Value::Null);
 
-    let png_bytes = hex::decode(PNG_1X1_A_HEX).unwrap();
-    let png_sha = sha256_hex(&png_bytes);
-    let webp_bytes = hex::decode(WEBP_TINY_B_HEX).unwrap();
-    let webp_sha = sha256_hex(&webp_bytes);
+    let png_bytes = make_test_png(2, 2, 10);
+    let webp_bytes = make_test_webp(2, 2, 90);
 
     // 1. Stranger forbidden (403)
     let forbidden_res = h
@@ -1105,7 +1205,7 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
         .unwrap();
     assert_eq!(huge_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    // 4. Valid PNG raw binary upload succeeds
+    // 4. Valid PNG raw binary upload succeeds and transcodes to WebP
     let png_up = h
         .client
         .post(format!("{}/api/roms/{rom_id}/thumbnail", h.base_url))
@@ -1118,10 +1218,7 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
     assert_eq!(png_up.status(), StatusCode::OK);
     let updated1: Value = png_up.json().await.unwrap();
     let thumb_url_1 = updated1["thumbnailUrl"].as_str().unwrap().to_string();
-    assert_eq!(
-        thumb_url_1,
-        format!("/api/roms/{rom_id}/thumbnail?v={png_sha}")
-    );
+    let png_sha = thumb_url_1.split("?v=").nth(1).unwrap().to_string();
     assert_eq!(updated1["thumbnailMatchKind"], json!("exact"));
 
     // Private ROM thumbnail: guest -> 401, stranger -> 403, owner -> 200 with Cache-Control: private, no-store + nosniff
@@ -1152,7 +1249,7 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
     assert_eq!(owner_thumb.status(), StatusCode::OK);
     assert_eq!(
         owner_thumb.headers().get(header::CONTENT_TYPE).unwrap(),
-        "image/png"
+        "image/webp"
     );
     assert_eq!(
         owner_thumb
@@ -1173,7 +1270,9 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
         .unwrap()
         .to_string();
     assert_eq!(etag_1, format!("\"{png_sha}\""));
-    assert_eq!(owner_thumb.bytes().await.unwrap().as_ref(), png_bytes);
+    let transcoded_bytes_1 = owner_thumb.bytes().await.unwrap();
+    assert_eq!(&transcoded_bytes_1[..4], b"RIFF");
+    assert_eq!(&transcoded_bytes_1[8..12], b"WEBP");
 
     // If-None-Match returns 304 Not Modified
     let not_mod = h
@@ -1187,7 +1286,8 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     assert!(not_mod.bytes().await.unwrap().is_empty());
 
-    // 5. Replace thumbnail via multipart/form-data WebP -> old PNG ref, asset row, and CAS blob are pruned!
+    // 5. Replace thumbnail via multipart/form-data WebP -> old ref removed immediately,
+    //    asset row & CAS blob cleaned up only by `pa_storage::gc::run_gc` after grace period!
     let webp_form = Form::new().part(
         "file",
         Part::bytes(webp_bytes.clone())
@@ -1206,28 +1306,49 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
     assert_eq!(webp_up.status(), StatusCode::OK);
     let updated2: Value = webp_up.json().await.unwrap();
     let thumb_url_2 = updated2["thumbnailUrl"].as_str().unwrap().to_string();
-    assert_eq!(
-        thumb_url_2,
-        format!("/api/roms/{rom_id}/thumbnail?v={webp_sha}")
-    );
+    let webp_sha = thumb_url_2.split("?v=").nth(1).unwrap().to_string();
+    assert_ne!(webp_sha, png_sha);
 
-    let old_asset_exists: bool =
+    let old_asset_still_exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
             .bind(&png_sha)
             .fetch_one(h.pool())
             .await
             .unwrap();
     assert!(
-        !old_asset_exists,
-        "superseded PNG asset row must be garbage-collected"
+        old_asset_still_exists,
+        "upload_rom_thumbnail must NOT delete CAS asset directly; only GC deletes"
+    );
+
+    let gc_report = pa_storage::run_gc(
+        h.pool(),
+        h.state.blob_store().as_ref(),
+        &pa_storage::GcOptions {
+            grace_period: std::time::Duration::ZERO,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(gc_report.deleted_db_assets >= 1);
+
+    let old_asset_after_gc: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
+            .bind(&png_sha)
+            .fetch_one(h.pool())
+            .await
+            .unwrap();
+    assert!(
+        !old_asset_after_gc,
+        "superseded thumbnail asset row must be removed by GC"
     );
     let old_cas_key = format!("sha256/{}/{}", &png_sha[..2], png_sha);
     assert!(
         !h.state.blob_store().key_exists(&old_cas_key).await.unwrap(),
-        "superseded PNG blob must be deleted from BlobStore"
+        "superseded thumbnail blob must be deleted from BlobStore by GC"
     );
 
-    // 6. Publish ROM -> anonymous GET returns Cache-Control: public, max-age=0, must-revalidate
+    // 6. Publish ROM -> anonymous GET returns Cache-Control: public, max-age=31536000, immutable
     h.client
         .patch(format!("{}/api/roms/{rom_id}", h.base_url))
         .header(header::COOKIE, &owner_cookie)
@@ -1248,7 +1369,7 @@ async fn custom_thumbnail_magic_validation_replacement_gc_and_304_caching() {
             .headers()
             .get(header::CACHE_CONTROL)
             .unwrap(),
-        "public, max-age=0, must-revalidate"
+        "public, max-age=31536000, immutable"
     );
 
     // 7. Attach catalog import_batch_id -> anonymous GET returns Cache-Control: public, max-age=31536000, immutable
@@ -1346,7 +1467,10 @@ async fn soft_delete_trash_restore_permanent_delete_blockers_and_blob_purge() {
         .unwrap();
     assert_eq!(soft_res.status(), StatusCode::OK);
     let soft_json: Value = soft_res.json().await.unwrap();
-    assert_eq!(soft_json, json!({ "ok": true, "mode": "soft" }));
+    assert_eq!(
+        soft_json,
+        json!({ "ok": true, "mode": "soft", "takenDown": false })
+    );
 
     let mine_empty: Value = h
         .client
@@ -1401,18 +1525,7 @@ async fn soft_delete_trash_restore_permanent_delete_blockers_and_blob_purge() {
         .unwrap();
     assert_eq!(restored_file.status(), StatusCode::OK);
 
-    // 3. Mutation lock conflict -> 503 Service Unavailable
-    {
-        let _lock = h.state.inner.mutation_lock.lock().await;
-        let locked_del = h
-            .client
-            .delete(format!("{}/api/roms/{rom_id}?permanent=1", h.base_url))
-            .header(header::COOKIE, &owner_cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(locked_del.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
+    // 3. No global mutation_lock exists anymore (concurrent writes are guarded by DB row locks)
 
     // 4. Hard delete blockers: child version -> room -> import_operations
     let child_res = h
@@ -1526,7 +1639,8 @@ async fn soft_delete_trash_restore_permanent_delete_blockers_and_blob_purge() {
         .await
         .unwrap();
 
-    // 5. All blockers cleared -> permanent delete purges ROM, build, unreferenced asset row, and CAS blob!
+    // 5. All blockers cleared -> permanent delete purges ROM & build; CAS asset row/blob remain
+    //    until `pa_storage::gc::run_gc` removes them after the grace period.
     let perm_res = h
         .client
         .delete(format!("{}/api/roms/{rom_id}?permanent=1", h.base_url))
@@ -1547,20 +1661,46 @@ async fn soft_delete_trash_restore_permanent_delete_blockers_and_blob_purge() {
         .unwrap();
     assert!(!rom_exists);
 
+    let asset_still_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
+            .bind(&unique_sha)
+            .fetch_one(h.pool())
+            .await
+            .unwrap();
+    assert!(
+        asset_still_exists,
+        "permanent delete must NOT delete CAS asset directly; GC handles deletion"
+    );
+
+    let gc_report = pa_storage::run_gc(
+        h.pool(),
+        h.state.blob_store().as_ref(),
+        &pa_storage::GcOptions {
+            grace_period: std::time::Duration::ZERO,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(gc_report.deleted_db_assets >= 1);
+
     let asset_exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
             .bind(&unique_sha)
             .fetch_one(h.pool())
             .await
             .unwrap();
-    assert!(!asset_exists, "unreferenced asset row must be deleted");
+    assert!(
+        !asset_exists,
+        "unreferenced asset row must be deleted by GC"
+    );
     assert!(
         !h.state
             .blob_store()
             .key_exists(&unique_cas_key)
             .await
             .unwrap(),
-        "unreferenced CAS blob must be deleted from disk"
+        "unreferenced CAS blob must be deleted from disk by GC"
     );
 
     h.cleanup().await;
@@ -1575,13 +1715,22 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
     let h = TestHarness::start_with_max_upload(64 * 1024 * 1024).await;
     let (owner_id, owner_cookie) = h.create_user_with_cookie("edge_owner", "user", None).await;
 
-    // 1. Upload PNG bytes as a ROM asset, then try uploading identical PNG bytes as a thumbnail -> 409 conflict!
+    // 1. Upload identical bytes that thumbnail transcoding will produce as a ROM asset, then
+    //    try uploading the same image as a thumbnail -> 409 conflict with friendly Chinese message!
     let png_bytes = hex::decode(PNG_1X1_A_HEX).unwrap();
+    let img_1x1 = image::load_from_memory(&png_bytes).unwrap();
+    let mut transcoded_webp = Vec::new();
+    img_1x1
+        .write_to(
+            &mut std::io::Cursor::new(&mut transcoded_webp),
+            image::ImageFormat::WebP,
+        )
+        .unwrap();
     let shared_rom_a = h
         .upload_rom_form(
             &owner_cookie,
             "shared_a.nes",
-            png_bytes.clone(),
+            transcoded_webp.clone(),
             "nes",
             "Shared Bytes A",
             false,
@@ -1611,7 +1760,7 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
     assert_eq!(kind_conflict_res.status(), StatusCode::CONFLICT);
     assert_eq!(
         kind_conflict_res.json::<Value>().await.unwrap()["error"],
-        json!("图片哈希与既有非封面资产冲突")
+        json!("该图片内容与已有游戏文件重复，请换一张图片")
     );
 
     // 2. Upload second ROM with identical bytes (CAS deduplication), permanently delete second ROM,
@@ -1620,7 +1769,7 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
         .upload_rom_form(
             &owner_cookie,
             "shared_b.nes",
-            png_bytes.clone(),
+            transcoded_webp.clone(),
             "nes",
             "Shared Bytes B",
             false,
@@ -1653,7 +1802,7 @@ async fn s3_307_redirect_rate_limit_429_asset_kind_conflict_shared_dedup_and_rem
         .await
         .unwrap();
     assert_eq!(read_a.status(), StatusCode::OK);
-    assert_eq!(read_a.bytes().await.unwrap().as_ref(), png_bytes);
+    assert_eq!(read_a.bytes().await.unwrap().as_ref(), transcoded_webp);
 
     // 3. Remaining permanent-delete blockers: save_states, batch_build_refs, build_source_members, build_validation_runs
     let (save_id,): (i64,) = sqlx::query_as(
@@ -1963,8 +2112,7 @@ async fn rom_detail_endpoint_thumbnail_sha_route_and_case_insensitive_platform_f
     assert_eq!(admin_priv.status(), StatusCode::OK);
 
     // 2. Public ROM detail accessible anonymously + attach thumbnail and fetch via /api/roms/{id}/thumbnail/{sha}
-    let png_bytes = hex::decode(PNG_1X1_A_HEX).unwrap();
-    let png_sha = sha256_hex(&png_bytes);
+    let png_bytes = make_test_png(2, 2, 33);
     let thumb_up = h
         .client
         .post(format!("{}/api/roms/{pub_id}/thumbnail", h.base_url))
@@ -1975,6 +2123,14 @@ async fn rom_detail_endpoint_thumbnail_sha_route_and_case_insensitive_platform_f
         .await
         .unwrap();
     assert_eq!(thumb_up.status(), StatusCode::OK);
+    let thumb_up_json: Value = thumb_up.json().await.unwrap();
+    let png_sha = thumb_up_json["thumbnailUrl"]
+        .as_str()
+        .unwrap()
+        .split("?v=")
+        .nth(1)
+        .unwrap()
+        .to_string();
 
     let anon_pub: Value = h
         .client
@@ -2001,13 +2157,15 @@ async fn rom_detail_endpoint_thumbnail_sha_route_and_case_insensitive_platform_f
     assert_eq!(by_sha_res.status(), StatusCode::OK);
     assert_eq!(
         by_sha_res.headers().get(header::CONTENT_TYPE).unwrap(),
-        "image/png"
+        "image/webp"
     );
     assert_eq!(
         by_sha_res.headers().get(header::ETAG).unwrap(),
         &format!("\"{png_sha}\"")
     );
-    assert_eq!(by_sha_res.bytes().await.unwrap().as_ref(), png_bytes);
+    let body_bytes = by_sha_res.bytes().await.unwrap();
+    assert_eq!(&body_bytes[..4], b"RIFF");
+    assert_eq!(&body_bytes[8..12], b"WEBP");
 
     let by_sha_304 = h
         .client
@@ -2050,6 +2208,713 @@ async fn rom_detail_endpoint_thumbnail_sha_route_and_case_insensitive_platform_f
         .map(|r| r["id"].as_i64().unwrap())
         .collect();
     assert_eq!(matched_ids, vec![pub_id]);
+
+    h.cleanup().await;
+}
+
+// ============================================================================
+// 8. Upload Conflicts, Validation, Quota, Takedown, Split Authz, Concurrent Writes & GC
+// ============================================================================
+
+#[tokio::test]
+async fn upload_conflicts_validation_security_headers_and_chinese_names() {
+    let h = TestHarness::start_with_max_upload(8 * 1024 * 1024).await;
+    h.set_setting("allowUserPublicUpload", "1").await;
+
+    let (_u_id, user_cookie) = h.create_user_with_cookie("up_user", "user", None).await;
+
+    // 1. Different Chinese names with identical ASCII digits never collide
+    let k1 = h
+        .upload_rom_form(
+            &user_cookie,
+            "拳皇97风云再起.zip",
+            make_test_zip("k1.rom", b"KOF97_FENGYUN"),
+            "arcade",
+            "拳皇97风云再起",
+            true,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(k1.status(), StatusCode::OK);
+    let k1_json: Value = k1.json().await.unwrap();
+
+    let k2 = h
+        .upload_rom_form(
+            &user_cookie,
+            "拳皇97大蛇版.zip",
+            make_test_zip("k2.rom", b"KOF97_OROCHI"),
+            "arcade",
+            "拳皇97大蛇版",
+            true,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(k2.status(), StatusCode::OK);
+    let k2_json: Value = k2.json().await.unwrap();
+    assert_ne!(k1_json["id"], k2_json["id"]);
+    assert_ne!(k1_json["setNameNormalized"], k2_json["setNameNormalized"]);
+
+    // 2. Client Content-Type is ignored; download forces octet-stream + nosniff + attachment + filename*
+    let evil_form = Form::new()
+        .text("platform", "nes")
+        .text("title", "XSS Test")
+        .text("isPublic", "true")
+        .part(
+            "file",
+            Part::bytes(b"<script>alert(1)</script>".to_vec())
+                .file_name("超级马里奥.nes")
+                .mime_str("text/html; charset=utf-8")
+                .unwrap(),
+        );
+    let evil_up = h
+        .client
+        .post(format!("{}/api/roms/upload", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .multipart(evil_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_up.status(), StatusCode::OK);
+    let evil_rom: Value = evil_up.json().await.unwrap();
+    let evil_url = evil_rom["activeBuild"]["archives"][0]["url"]
+        .as_str()
+        .unwrap();
+    let evil_dl = h
+        .client
+        .get(format!("{}{evil_url}", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_dl.status(), StatusCode::OK);
+    assert_eq!(
+        evil_dl.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        evil_dl
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let cd = evil_dl
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cd.starts_with("attachment;"), "got {cd}");
+    assert!(cd.contains("filename*=UTF-8''"), "got {cd}");
+
+    // 3. Reject empty file, wrong extension, fake ZIP, overlong filename, multiple files, late onConflict
+    let empty_res = h
+        .upload_rom_form(
+            &user_cookie,
+            "empty.nes",
+            Vec::new(),
+            "nes",
+            "Empty",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(empty_res.status(), StatusCode::BAD_REQUEST);
+
+    let wrong_ext = h
+        .upload_rom_form(
+            &user_cookie,
+            "notes.txt",
+            b"hello".to_vec(),
+            "nes",
+            "Notes",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(wrong_ext.status(), StatusCode::BAD_REQUEST);
+
+    let fake_zip = h
+        .upload_rom_form(
+            &user_cookie,
+            "bomb.zip",
+            b"NOT_A_ZIP_AT_ALL".to_vec(),
+            "arcade",
+            "FakeZip",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(fake_zip.status(), StatusCode::BAD_REQUEST);
+
+    let long_name = format!("{}.nes", "a".repeat(300));
+    let long_res = h
+        .upload_rom_form(
+            &user_cookie,
+            &long_name,
+            b"DATA".to_vec(),
+            "nes",
+            "ok",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(long_res.status(), StatusCode::BAD_REQUEST);
+
+    let multi_file_form = Form::new()
+        .text("platform", "nes")
+        .part("file", Part::bytes(b"ONE".to_vec()).file_name("one.nes"))
+        .part("file", Part::bytes(b"TWO".to_vec()).file_name("two.nes"));
+    let multi_res = h
+        .client
+        .post(format!("{}/api/roms/upload", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .multipart(multi_file_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_res.status(), StatusCode::BAD_REQUEST);
+
+    let late_conflict_form = Form::new()
+        .part(
+            "file",
+            Part::bytes(b"ONE".to_vec()).file_name("late_oc.nes"),
+        )
+        .text("onConflict", "rename")
+        .text("platform", "nes");
+    let late_res = h
+        .client
+        .post(format!("{}/api/roms/upload", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .multipart(late_conflict_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late_res.status(), StatusCode::BAD_REQUEST);
+
+    // 4. onConflict: ask (409 rom_exists), overwrite (preserves isPublic), rename (new game)
+    let orig: Value = h
+        .upload_rom_form(
+            &user_cookie,
+            "dup.nes",
+            b"DUP_V1".to_vec(),
+            "nes",
+            "Original Dup",
+            true,
+            None,
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let orig_id = orig["id"].as_i64().unwrap();
+
+    let ask_res = h
+        .upload_rom_form_with_conflict(
+            &user_cookie,
+            "dup.nes",
+            b"DUP_V2".to_vec(),
+            "nes",
+            "Conflict Dup",
+            false,
+            None,
+            None,
+            Some("ask"),
+        )
+        .await;
+    assert_eq!(ask_res.status(), StatusCode::CONFLICT);
+    let ask_body: Value = ask_res.json().await.unwrap();
+    assert_eq!(ask_body["code"], json!("rom_exists"));
+    assert_eq!(ask_body["existing"]["id"], json!(orig_id));
+    assert_eq!(ask_body["existing"]["isPublic"], json!(true));
+
+    // Overwrite without passing isPublic preserves isPublic=true
+    let ow_form = Form::new()
+        .text("onConflict", "overwrite")
+        .text("platform", "nes")
+        .text("title", "Overwritten Dup")
+        .part("file", Part::bytes(b"DUP_V2".to_vec()).file_name("dup.nes"));
+    let ow_res = h
+        .client
+        .post(format!("{}/api/roms/upload", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .multipart(ow_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ow_res.status(), StatusCode::OK);
+    let ow_body: Value = ow_res.json().await.unwrap();
+    assert_eq!(ow_body["id"], json!(orig_id));
+    assert_eq!(ow_body["isPublic"], json!(true));
+
+    let ren_res = h
+        .upload_rom_form_with_conflict(
+            &user_cookie,
+            "dup.nes",
+            b"DUP_V3".to_vec(),
+            "nes",
+            "Renamed Dup",
+            false,
+            None,
+            None,
+            Some("rename"),
+        )
+        .await;
+    assert_eq!(ren_res.status(), StatusCode::OK);
+    let ren_body: Value = ren_res.json().await.unwrap();
+    assert_ne!(ren_body["id"], json!(orig_id));
+
+    // 5. Uploading same name as trashed game creates a NEW game (no resurrection), restoring old returns 409 rom_exists
+    h.client
+        .delete(format!("{}/api/roms/{orig_id}", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .send()
+        .await
+        .unwrap();
+    let fresh_res = h
+        .upload_rom_form(
+            &user_cookie,
+            "dup.nes",
+            b"DUP_V4_FRESH".to_vec(),
+            "nes",
+            "Fresh Dup",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(fresh_res.status(), StatusCode::OK);
+    let fresh_body: Value = fresh_res.json().await.unwrap();
+    assert_ne!(fresh_body["id"], json!(orig_id));
+
+    let restore_conflict = h
+        .client
+        .post(format!("{}/api/roms/{orig_id}/restore", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_conflict.status(), StatusCode::CONFLICT);
+    let rc_body: Value = restore_conflict.json().await.unwrap();
+    assert_eq!(rc_body["code"], json!("rom_exists"));
+
+    // 6. Malformed JSON on PATCH /api/roms/{id} returns 400
+    let bad_patch = h
+        .client
+        .patch(format!("{}/api/roms/{}", h.base_url, fresh_body["id"]))
+        .header(header::COOKIE, &user_cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn unified_quota_covers_old_builds_covers_trash_concurrent_uploads_and_thumbnail_resize() {
+    let h = TestHarness::start_with_max_upload(8 * 1024 * 1024).await;
+    let (user_id, user_cookie) = h
+        .create_user_with_cookie("q_user", "user", Some(200_000))
+        .await;
+
+    // Upload 900 B ROM, overwrite with 16 B ROM -> old build still retained so used_bytes == 916 B!
+    let r1: Value = h
+        .upload_rom_form(
+            &user_cookie,
+            "same.nes",
+            vec![0xAA; 900],
+            "nes",
+            "Same v1",
+            false,
+            None,
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let r1_id = r1["id"].as_i64().unwrap();
+
+    let r2 = h
+        .upload_rom_form_with_conflict(
+            &user_cookie,
+            "same.nes",
+            vec![0xBB; 16],
+            "nes",
+            "Same v2",
+            false,
+            None,
+            None,
+            Some("overwrite"),
+        )
+        .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let used_after_overwrite: i64 =
+        sqlx::query_scalar("SELECT used_bytes FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(h.pool())
+            .await
+            .unwrap();
+    assert_eq!(used_after_overwrite, 916);
+
+    // Upload 1200x800 PNG cover -> transcoded to <=640 wide WebP & counted in used_bytes!
+    let big_png = make_test_png(1200, 800, 42);
+    let thumb_res = h
+        .client
+        .post(format!("{}/api/roms/{r1_id}/thumbnail", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(big_png)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thumb_res.status(), StatusCode::OK);
+    let thumb_json: Value = thumb_res.json().await.unwrap();
+    let thumb_url = thumb_json["thumbnailUrl"].as_str().unwrap();
+
+    let thumb_dl = h
+        .client
+        .get(format!("{}{thumb_url}", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        thumb_dl.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    let thumb_bytes = thumb_dl.bytes().await.unwrap();
+    let decoded = image::load_from_memory(&thumb_bytes).unwrap();
+    assert!(decoded.width() <= 640);
+    assert!(decoded.height() <= 640);
+
+    let expected_used = 916 + thumb_bytes.len() as i64;
+    let used_after_thumb: i64 = sqlx::query_scalar("SELECT used_bytes FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(h.pool())
+        .await
+        .unwrap();
+    assert_eq!(used_after_thumb, expected_used);
+
+    // Soft delete -> trash still counts toward quota!
+    h.client
+        .delete(format!("{}/api/roms/{r1_id}", h.base_url))
+        .header(header::COOKIE, &user_cookie)
+        .send()
+        .await
+        .unwrap();
+    let used_in_trash: i64 = sqlx::query_scalar("SELECT used_bytes FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(h.pool())
+        .await
+        .unwrap();
+    assert_eq!(used_in_trash, expected_used);
+
+    // Calibration corrects drift
+    sqlx::query("UPDATE users SET used_bytes = 0 WHERE id = $1")
+        .bind(user_id)
+        .execute(h.pool())
+        .await
+        .unwrap();
+    let fixed_rows = pa_storage::calibrate_all_users_used_bytes(h.pool())
+        .await
+        .unwrap();
+    assert_eq!(fixed_rows, 1);
+    let calibrated: i64 = sqlx::query_scalar("SELECT used_bytes FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(h.pool())
+        .await
+        .unwrap();
+    assert_eq!(calibrated, expected_used);
+
+    // 8 concurrent uploads from 8 different users all succeed with zero 503s!
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let (_, cookie) = h
+            .create_user_with_cookie(&format!("conc_u_{i}"), "user", None)
+            .await;
+        let client = h.client.clone();
+        let base_url = h.base_url.clone();
+        handles.push(tokio::spawn(async move {
+            let form = Form::new().text("platform", "nes").part(
+                "file",
+                Part::bytes(vec![i as u8; 1024]).file_name(format!("c_{i}.nes")),
+            );
+            client
+                .post(format!("{base_url}/api/roms/upload"))
+                .header(header::COOKIE, cookie)
+                .multipart(form)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    for jh in handles {
+        assert_eq!(jh.await.unwrap(), StatusCode::OK);
+    }
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn admin_takedown_force_delete_and_variant_split_room_host_authz() {
+    let h = TestHarness::start_with_max_upload(8 * 1024 * 1024).await;
+    h.set_setting("allowUserPublicUpload", "1").await;
+    h.set_setting("guestPlayEnabled", "1").await;
+
+    let (alice_id, alice_cookie) = h.create_user_with_cookie("alice_auth", "user", None).await;
+    let (bob_id, bob_cookie) = h.create_user_with_cookie("bob_auth", "user", None).await;
+    let (_admin_id, admin_cookie) = h.create_user_with_cookie("admin_auth", "admin", None).await;
+
+    // 1. Alice uploads public parent ROM
+    let parent_rom: Value = h
+        .upload_rom_form(
+            &alice_cookie,
+            "alice_pub.zip",
+            make_test_zip("alice.rom", b"ALICE_PUBLIC_ROM_SECRET"),
+            "arcade",
+            "Alice Public",
+            true,
+            None,
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let parent_id = parent_rom["id"].as_i64().unwrap();
+    let parent_build_id = parent_rom["buildId"].as_i64().unwrap();
+
+    // 2. Bob CANNOT attach a variant under Alice's game (403)
+    let bob_variant = h
+        .upload_rom_form(
+            &bob_cookie,
+            "bob_hijack.zip",
+            make_test_zip("bob.rom", b"BOB_HIJACK"),
+            "arcade",
+            "Bob Hijack",
+            true,
+            Some(parent_id),
+            Some("hack"),
+        )
+        .await;
+    assert_eq!(bob_variant.status(), StatusCode::FORBIDDEN);
+
+    // 3. Admin creates split variant under Alice's game; when Alice turns parent private,
+    //    Bob and guest CANNOT download parent archive via ?forBuild=adminVariant!
+    let admin_variant: Value = h
+        .upload_rom_form(
+            &admin_cookie,
+            "admin_var.zip",
+            make_test_zip("adm.rom", b"ADMIN_VAR"),
+            "arcade",
+            "Admin Var",
+            true,
+            Some(parent_id),
+            Some("alt"),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let admin_var_build_id = admin_variant["buildId"].as_i64().unwrap();
+    let split_parent_url = admin_variant["activeBuild"]["archives"][0]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Bob opens a room on Alice's public ROM
+    sqlx::query(
+        "INSERT INTO rooms (code, host_user_id, rom_id, rom_build_id, name, is_public, allow_play, status)
+         VALUES ('BOBRM1', $1, $2, $3, 'Bob Room', TRUE, TRUE, 1)",
+    )
+    .bind(bob_id)
+    .bind(parent_id)
+    .bind(parent_build_id)
+    .execute(h.pool())
+    .await
+    .unwrap();
+
+    // Alice turns ROM private -> Bob loses room-host read AND split-parent download!
+    h.client
+        .patch(format!("{}/api/roms/{parent_id}", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .json(&json!({ "isPublic": false }))
+        .send()
+        .await
+        .unwrap();
+
+    let bob_room_read = h
+        .client
+        .get(format!("{}/api/rom-builds/{parent_build_id}", h.base_url))
+        .header(header::COOKIE, &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_room_read.status(), StatusCode::FORBIDDEN);
+
+    let bob_split_dl = h
+        .client
+        .get(format!("{}{split_parent_url}", h.base_url))
+        .header(header::COOKIE, &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_split_dl.status(), StatusCode::FORBIDDEN);
+
+    let guest_split_dl = h
+        .client
+        .get(format!("{}{split_parent_url}", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_split_dl.status(), StatusCode::UNAUTHORIZED);
+
+    // Build metadata for split variant hides parent archive from Bob
+    let bob_var_meta: Value = h
+        .client
+        .get(format!(
+            "{}/api/rom-builds/{admin_var_build_id}",
+            h.base_url
+        ))
+        .header(header::COOKIE, &bob_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let archives = bob_var_meta["build"]["archives"].as_array().unwrap();
+    assert!(
+        archives
+            .iter()
+            .all(|a| a["buildId"].as_i64() != Some(parent_build_id))
+    );
+
+    // 4. Admin takedown of Alice's game: closes room, marks removedByAdminAt, blocks Alice restore (403 removed_by_admin), allows admin restore!
+    let td_rom: Value = h
+        .upload_rom_form(
+            &alice_cookie,
+            "takedown_me.nes",
+            b"BAD_CONTENT".to_vec(),
+            "nes",
+            "Bad Game",
+            true,
+            None,
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let td_id = td_rom["id"].as_i64().unwrap();
+    let td_build_id = td_rom["buildId"].as_i64().unwrap();
+
+    sqlx::query(
+        "INSERT INTO rooms (code, host_user_id, rom_id, rom_build_id, name, is_public, allow_play, status)
+         VALUES ('TDRM01', $1, $2, $3, 'TD Room', TRUE, TRUE, 1)",
+    )
+    .bind(alice_id)
+    .bind(td_id)
+    .bind(td_build_id)
+    .execute(h.pool())
+    .await
+    .unwrap();
+
+    let mut close_rx = h.state.subscribe_room_close("TDRM01");
+    let td_res: Value = h
+        .client
+        .delete(format!("{}/api/roms/{td_id}", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(td_res["takenDown"], json!(true));
+    assert!(
+        close_rx.try_recv().is_ok(),
+        "room close signal must be sent on takedown"
+    );
+
+    let alice_restore = h
+        .client
+        .post(format!("{}/api/roms/{td_id}/restore", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_restore.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        alice_restore.json::<Value>().await.unwrap()["code"],
+        json!("removed_by_admin")
+    );
+
+    let admin_restore = h
+        .client
+        .post(format!("{}/api/roms/{td_id}/restore", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_restore.status(), StatusCode::OK);
+
+    // 5. Admin permanent delete automatically cleans up associated rooms & save_states
+    let save_key = format!("saves/{alice_id}/fp_td/slot_0.state");
+    h.state
+        .blob_store()
+        .put_keyed_bytes(&save_key, Bytes::from_static(b"SAVE_DATA"), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO save_states (user_id, rom_id, rom_build_id, build_fingerprint, core_artifact_fingerprint, content_manifest_sha256, slot, file_path, file_size)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, $7, 9)",
+    )
+    .bind(alice_id)
+    .bind(td_id)
+    .bind(td_build_id)
+    .bind("1".repeat(64))
+    .bind("2".repeat(64))
+    .bind("3".repeat(64))
+    .bind(&save_key)
+    .execute(h.pool())
+    .await
+    .unwrap();
+
+    let alice_perm = h
+        .client
+        .delete(format!("{}/api/roms/{td_id}?permanent=1", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_perm.status(), StatusCode::CONFLICT);
+
+    let admin_perm = h
+        .client
+        .delete(format!("{}/api/roms/{td_id}?permanent=1", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_perm.status(), StatusCode::OK);
+    assert!(
+        !h.state.blob_store().key_exists(&save_key).await.unwrap(),
+        "admin permanent delete should remove save state file"
+    );
 
     h.cleanup().await;
 }

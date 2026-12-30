@@ -65,7 +65,60 @@ pub fn platform_archive_extension(platform: &str) -> &'static str {
     }
 }
 
+pub fn platform_allowed_extensions(platform: &str) -> &'static [&'static str] {
+    match platform {
+        "arcade" => &[".zip"],
+        "nes" | "famicom" => &[".nes", ".unif", ".unf", ".zip"],
+        "fds" => &[".fds", ".zip"],
+        "sfc" | "snes" => &[".smc", ".sfc", ".zip"],
+        "gb" => &[".gb", ".zip"],
+        "gbc" => &[".gb", ".gbc", ".cgb", ".sgb", ".zip"],
+        "gba" => &[".gba", ".zip"],
+        "megadrive" | "genesis" => &[".md", ".gen", ".smd", ".bin", ".zip"],
+        "sms" => &[".sms", ".zip"],
+        "gamegear" => &[".gg", ".zip"],
+        "psx" => &[".chd", ".cue", ".bin", ".iso", ".pbp", ".m3u"],
+        _ => &[],
+    }
+}
+
+pub fn is_allowed_extension_for_platform(platform: &str, file_name: &str) -> bool {
+    let allowed = platform_allowed_extensions(platform);
+    if allowed.is_empty() {
+        return false;
+    }
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let Some(dot_idx) = base.rfind('.') else {
+        return false;
+    };
+    if dot_idx == 0 || base == ".." {
+        return false;
+    }
+    let ext = base[dot_idx..].to_ascii_lowercase();
+    allowed.contains(&ext.as_str())
+}
+
+pub const MAX_SET_NAME_LEN: usize = 128;
+
+pub fn append_set_name_suffix(base: &str, suffix: &str) -> String {
+    if suffix.len() >= MAX_SET_NAME_LEN {
+        return suffix[..MAX_SET_NAME_LEN].to_string();
+    }
+    let max_prefix = MAX_SET_NAME_LEN - suffix.len();
+    let trimmed = if base.len() > max_prefix {
+        base[..max_prefix].trim_end_matches('_')
+    } else {
+        base.trim_end_matches('_')
+    };
+    if trimmed.is_empty() {
+        format!("upload{suffix}")
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
 pub fn canonical_set_name(file_name: &str) -> String {
+    let has_non_ascii = !file_name.is_ascii();
     let base = match file_name.rfind(['/', '\\']) {
         Some(sep_idx) => &file_name[sep_idx + 1..],
         None => file_name,
@@ -97,9 +150,13 @@ pub fn canonical_set_name(file_name: &str) -> String {
         }
     }
     let trimmed = normalized.trim_matches('_');
+    let digest = sha256_hex(file_name.as_bytes());
+    let short_hash = &digest[..12];
+
     if trimmed.is_empty() {
-        let digest = sha256_hex(file_name.as_bytes());
-        format!("upload_{}", &digest[..12])
+        format!("upload_{short_hash}")
+    } else if has_non_ascii || trimmed.len() > MAX_SET_NAME_LEN {
+        append_set_name_suffix(trimmed, &format!("_{short_hash}"))
     } else {
         trimmed.to_string()
     }
@@ -168,10 +225,48 @@ mod tests {
         // Dotfiles, trailing dots, and multi-byte UTF-8 paths with trailing slashes never panic
         assert_eq!(canonical_set_name(".nes"), "nes");
         assert_eq!(canonical_set_name("contra."), "contra");
-        assert_eq!(canonical_set_name("a.游//"), "a");
-        assert_eq!(canonical_set_name("a.游/."), "a");
+        assert!(canonical_set_name("a.游//").starts_with("a_"));
+        assert!(canonical_set_name("a.游/.").starts_with("a_"));
+        assert_ne!(canonical_set_name("a.游//"), canonical_set_name("a.游/."));
         assert!(canonical_set_name("..nes").starts_with("upload_"));
         assert!(canonical_set_name("..").starts_with("upload_"));
+
+        // Different Chinese names with identical ASCII digits must never collide
+        let kof1 = canonical_set_name("拳皇97风云再起.zip");
+        let kof2 = canonical_set_name("拳皇97大蛇版.zip");
+        assert!(kof1.starts_with("97_"));
+        assert!(kof2.starts_with("97_"));
+        assert_ne!(kof1, kof2);
+
+        // Overlong ASCII filenames are capped at MAX_SET_NAME_LEN and remain distinct
+        let long_a = format!("{}.nes", "a".repeat(3000));
+        let long_b = format!("{}b.nes", "a".repeat(3000));
+        let set_a = canonical_set_name(&long_a);
+        let set_b = canonical_set_name(&long_b);
+        assert!(set_a.len() <= MAX_SET_NAME_LEN);
+        assert!(set_b.len() <= MAX_SET_NAME_LEN);
+        assert_ne!(set_a, set_b);
+    }
+
+    #[test]
+    fn validates_allowed_extensions_per_platform() {
+        assert!(is_allowed_extension_for_platform("arcade", "kof97.zip"));
+        assert!(is_allowed_extension_for_platform("arcade", "KOF97.ZIP"));
+        assert!(!is_allowed_extension_for_platform("arcade", "game.nes"));
+        assert!(!is_allowed_extension_for_platform("arcade", "evil.exe"));
+
+        assert!(is_allowed_extension_for_platform("nes", "mario.nes"));
+        assert!(is_allowed_extension_for_platform("nes", "mario.unif"));
+        assert!(is_allowed_extension_for_platform("nes", "mario.unf"));
+        assert!(is_allowed_extension_for_platform("nes", "mario.zip"));
+        assert!(!is_allowed_extension_for_platform("nes", "notes.txt"));
+        assert!(!is_allowed_extension_for_platform("nes", "noext"));
+        assert!(!is_allowed_extension_for_platform("nes", ".nes"));
+
+        assert!(is_allowed_extension_for_platform("psx", "disc.chd"));
+        assert!(is_allowed_extension_for_platform("psx", "disc.bin"));
+        assert!(!is_allowed_extension_for_platform("psx", "disc.zip"));
+        assert!(!is_allowed_extension_for_platform("unknown", "game.zip"));
     }
 
     #[test]
