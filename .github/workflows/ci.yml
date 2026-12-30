@@ -18,7 +18,7 @@ permissions:
 jobs:
   rust:
     name: Rust Workspace (Fmt, Clippy, Test & Release Build)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -84,7 +84,7 @@ jobs:
 
   web:
     name: Vue 3 Frontend (Unit, Component, Browser & Build)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web
@@ -128,7 +128,7 @@ jobs:
   e2e:
     name: Full-Stack Linux E2E (Rust Release + PG17 + Chromium)
     needs: [rust, web]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -193,7 +193,7 @@ jobs:
 
   docker-and-config:
     name: Docker Image & Config Validation
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository

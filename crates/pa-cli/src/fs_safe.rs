@@ -12,17 +12,15 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// 返回文件元数据是否表示符号链接或 Windows NTFS 重解析点（含目录联接 Junction）。
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
-    {
+    let is_reparse_point = {
         use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse_point = false;
+
+    meta.file_type().is_symlink() || is_reparse_point
 }
 
 /// 校验目录存在且为普通目录（非符号链接、非 Windows Junction）。
