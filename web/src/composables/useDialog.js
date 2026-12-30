@@ -53,7 +53,13 @@ function enqueueDialog(type, options = {}) {
       title: opts.title || (type === 'alert' ? '提示' : type === 'confirm' ? '请确认' : '请输入'),
       message: opts.message || '',
       confirmText: opts.confirmText || (type === 'alert' ? '知道了' : '确定'),
+      confirmValue: 'confirmValue' in opts ? opts.confirmValue : undefined,
       cancelText: opts.cancelText || '取消',
+      cancelValue: 'cancelValue' in opts ? opts.cancelValue : undefined,
+      secondaryText: opts.secondaryText || '',
+      secondaryValue: 'secondaryValue' in opts ? opts.secondaryValue : 'secondary',
+      secondaryDanger: Boolean(opts.secondaryDanger),
+      defaultFocus: opts.defaultFocus || '',
       danger: Boolean(opts.danger),
       placeholder: opts.placeholder || '',
       defaultValue: opts.defaultValue ?? '',
@@ -74,7 +80,7 @@ export function resolveActiveDialog(value) {
 export function resetDialogsForTest() {
   while (dialogQueue.length > 0) {
     const entry = dialogQueue.shift()
-    if (entry.type === 'confirm') entry.resolve(false)
+    if (entry.type === 'confirm') entry.resolve(entry.cancelValue !== undefined ? entry.cancelValue : false)
     else if (entry.type === 'prompt') entry.resolve(null)
     else entry.resolve(undefined)
   }
@@ -83,9 +89,11 @@ export function resetDialogsForTest() {
 export function useDialog() {
   return {
     /**
-     * 确认对话框，确认返回 true，取消/Esc 返回 false。
-     * @param {{ title?: string, message?: string, confirmText?: string, cancelText?: string, danger?: boolean }|string} options
-     * @returns {Promise<boolean>}
+     * 确认对话框，默认确认返回 true，取消/Esc 返回 false。
+     * 可选传 secondaryText 提供第三个按钮，并通过 confirmValue/cancelValue/secondaryValue 自定义返回值，
+     * defaultFocus 可设为 'cancel' | 'secondary' | 'confirm'。
+     * @param {{ title?: string, message?: string, confirmText?: string, confirmValue?: any, cancelText?: string, cancelValue?: any, secondaryText?: string, secondaryValue?: any, secondaryDanger?: boolean, defaultFocus?: 'cancel'|'secondary'|'confirm', danger?: boolean }|string} options
+     * @returns {Promise<any>}
      */
     confirm: (options) => enqueueDialog('confirm', options),
 
