@@ -19,7 +19,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use flate2::Compression;
@@ -220,31 +220,45 @@ async fn spa_fallback(State(state): State<AppState>, req: Request) -> impl IntoR
 
         let index_path = dist_dir.join("index.html");
         if let Some(index_html) = read_cached_index_html(&index_path).await {
-            let rendered =
-                routes::og_seo::render_spa_index_html(&state, &req_headers, &req_uri, &index_html)
-                    .await;
-            let etag = compute_quoted_etag(rendered.as_bytes());
-            if let Some(inm) = req_headers
-                .get(header::IF_NONE_MATCH)
+            let resp = routes::og_seo::render_spa_index_response(
+                &state,
+                &req_headers,
+                &req_uri,
+                &index_html,
+            )
+            .await;
+            let cache_ctrl = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok())
-                && blob_http::etag_matches(inm, &etag)
-            {
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::NOT_MODIFIED;
-                if let Ok(hv) = HeaderValue::from_str(&etag) {
-                    resp.headers_mut().insert(header::ETAG, hv);
+                .unwrap_or("");
+            if resp.status() == StatusCode::OK && !cache_ctrl.contains("no-store") {
+                let (mut parts, body) = resp.into_parts();
+                let Ok(collected) = body.collect().await else {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+                };
+                let bytes = collected.to_bytes();
+                let etag = compute_quoted_etag(&bytes);
+                if let Some(inm) = req_headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    && blob_http::etag_matches(inm, &etag)
+                {
+                    let mut not_mod = Response::new(Body::empty());
+                    *not_mod.status_mut() = StatusCode::NOT_MODIFIED;
+                    if let Ok(hv) = HeaderValue::from_str(&etag) {
+                        not_mod.headers_mut().insert(header::ETAG, hv);
+                    }
+                    if let Some(cc) = parts.headers.get(header::CACHE_CONTROL) {
+                        not_mod.headers_mut().insert(header::CACHE_CONTROL, cc.clone());
+                    }
+                    return not_mod;
                 }
-                resp.headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                return resp;
+                if let Ok(hv) = HeaderValue::from_str(&etag) {
+                    parts.headers.insert(header::ETAG, hv);
+                }
+                return Response::from_parts(parts, Body::from(bytes));
             }
-
-            let mut resp = Html(rendered).into_response();
-            if let Ok(hv) = HeaderValue::from_str(&etag) {
-                resp.headers_mut().insert(header::ETAG, hv);
-            }
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             return resp;
         }
     }
