@@ -3,6 +3,11 @@
 # Stage 1: Vue 3 + Vite 前端构建 (node:24-bookworm-slim)
 # Stage 2: Rust 工作区双二进制构建 (rust:bookworm -> pixel-arcade & pixel-arcade-cli)
 # Stage 3: 最小化非 root 运行时镜像 (debian:bookworm-slim)
+#
+# 注意：
+# - data/bios 严禁打入镜像层；如需 BIOS 请在运行时以只读卷挂载至 /app/data/bios:ro
+# - 镜像内含 18 款第三方开源模拟器核心（其中 8 款禁止商用，4 款禁止募捐），
+#   随镜像一并分发 LICENSE、THIRD_PARTY_NOTICES.md 与 THIRD_PARTY_LICENSES/
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -34,22 +39,43 @@ RUN cargo build --release --bins \
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
+# 字体包说明（供 pa-server OG 分享图 ab_glyph 矢量轮廓回退链使用）：
+# - fonts-noto-cjk     : 简中/繁中/日文/韩文 (NotoSansCJK-Regular.ttc)
+# - fonts-noto-core    : 符号与多语种补充 (NotoSansSymbols / NotoSansSymbols2)
+# - fonts-symbola      : 矢量轮廓符号与单色 emoji (Symbola_hint.ttf，ab_glyph 可直接光栅化)
+# - fonts-dejavu-core  : 拉丁字符兜底 (DejaVuSans.ttf)
+# 注：fonts-noto-color-emoji 为 CBDT 位图字体，ab_glyph 无法读取轮廓字形，故优先安装 fonts-symbola。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        fonts-wqy-microhei \
+        fonts-noto-cjk \
+        fonts-noto-core \
+        fonts-symbola \
+        fonts-dejavu-core \
         gosu \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 pixel \
     && useradd --system --uid 10001 --gid pixel --home-dir /app --shell /usr/sbin/nologin pixel \
-    && mkdir -p /app/web /app/data /app/migrations /data/library-assets /data/saves \
+    && mkdir -p /app/web /app/data/bios/arcade /app/data/bios/fds /app/data/bios/psx /data/library-assets /data/saves \
+    && chown -R pixel:pixel /app /data \
     && printf '%s\n' \
         '#!/bin/sh' \
         'set -eu' \
-        'mkdir -p "${LIBRARY_ASSET_ROOT:-/data/library-assets}" "${SAVES_DIR:-/data/saves}"' \
+        'ASSET_DIR="${LIBRARY_ASSET_ROOT:-/data/library-assets}"' \
+        'SAVES_TARGET="${SAVES_DIR:-/data/saves}"' \
+        'mkdir -p "${ASSET_DIR}" "${SAVES_TARGET}"' \
+        'if [ -n "${S3_STAGING_DIR:-}" ]; then' \
+        '  mkdir -p "${S3_STAGING_DIR}"' \
+        'fi' \
         'if [ "$(id -u)" = "0" ]; then' \
-        '  chown -R pixel:pixel /data "${LIBRARY_ASSET_ROOT:-/data/library-assets}" "${SAVES_DIR:-/data/saves}" 2>/dev/null || true' \
+        '  for dir in /data "${ASSET_DIR}" "${SAVES_TARGET}" ${S3_STAGING_DIR:+"${S3_STAGING_DIR}"}; do' \
+        '    [ -d "${dir}" ] || continue' \
+        '    owner_uid="$(stat -c "%u" "${dir}")"' \
+        '    if [ "${owner_uid}" != "10001" ]; then' \
+        '      chown -R pixel:pixel "${dir}"' \
+        '    fi' \
+        '  done' \
         '  exec gosu pixel "$@"' \
         'fi' \
         'exec "$@"' \
@@ -58,14 +84,14 @@ RUN apt-get update \
 
 WORKDIR /app
 
+# 直接通过 COPY --chown 设定属主，避免后续 RUN chown -R 复制整份 117MB 核心层
 COPY --chown=pixel:pixel --from=rust-builder /app/target/release/pixel-arcade /app/pixel-arcade
 COPY --chown=pixel:pixel --from=rust-builder /app/target/release/pixel-arcade-cli /app/pixel-arcade-cli
-COPY --chown=pixel:pixel migrations /app/migrations
 COPY --chown=pixel:pixel --from=web-builder /app/web/dist /app/web/dist
 COPY --chown=pixel:pixel data/cores /app/data/cores
-COPY --chown=pixel:pixel data/bios /app/data/bios
-
-RUN chown -R pixel:pixel /app /data
+COPY --chown=pixel:pixel contracts /app/contracts
+COPY --chown=pixel:pixel LICENSE THIRD_PARTY_NOTICES.md /app/
+COPY --chown=pixel:pixel THIRD_PARTY_LICENSES /app/THIRD_PARTY_LICENSES
 
 ENV PATH="/app:${PATH}" \
     HOST=0.0.0.0 \
@@ -76,12 +102,14 @@ ENV PATH="/app:${PATH}" \
     BIOS_DIR=/app/data/bios \
     STORAGE_BACKEND=local \
     LIBRARY_ASSET_ROOT=/data/library-assets \
-    SAVES_DIR=/data/saves
+    SAVES_DIR=/data/saves \
+    TRUST_PROXY_HEADERS=false \
+    TRUSTED_PROXY_HOPS=1
 
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-3000}/api/ready" | grep -Eq "\"ok\"[[:space:]]*:[[:space:]]*true"' || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/app/pixel-arcade"]

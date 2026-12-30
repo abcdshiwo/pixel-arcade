@@ -1,6 +1,9 @@
 # ==============================================================================
-# 像素游戏厅 · Pixel Arcade 单节点生产编排 (PostgreSQL 17 + Rust 全栈网关)
-# 启动方式：cp .env.example .env && docker compose up -d --build
+# 像素游戏厅 · Pixel Arcade 单实例生产编排 (PostgreSQL 17 + Rust 全栈网关)
+# 启动方式：cp .env.example .env && 编辑密码与 PUBLIC_ORIGIN && docker compose up -d --build
+# 说明：
+# - 本服务当前为单实例架构（RoomHub、HMAC 票据密钥、限流器与进程内缓存均位于单进程内存）
+# - 宿主机端口默认仅绑定 127.0.0.1，请通过前置 Nginx / Caddy HTTPS 反向代理对外暴露
 # ==============================================================================
 
 services:
@@ -9,7 +12,8 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-pixel}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pixel}
+      # 必填项：不提供默认弱口令；若包含 URL 保留字符（@ : / ? # %），请另行显式设置已编码的 DATABASE_URL
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置强密码 POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-pixel_arcade}
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
@@ -19,24 +23,36 @@ services:
       timeout: 5s
       retries: 10
       start_period: 5s
+    mem_limit: ${POSTGRES_MEM_LIMIT:-2g}
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
   pixel-arcade:
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 35s
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "${HTTP_BIND_PORT:-3000}:3000"
+      # 仅绑定本机回环地址，防止公网绕过 Nginx 直接访问并伪造代理头
+      - "127.0.0.1:${HTTP_BIND_PORT:-3000}:3000"
     volumes:
       - ./data/storage:/data
+      # 可选：专有 BIOS 固件不打入镜像，如需使用请在确认拥有合法授权后取消下一行注释以只读挂载
+      # 注意：放入 data/bios/ 的文件在关闭 guestPlayEnabled 时需登录才可下载，开启时可被游客通过 /api/bios/* 获取
+      # - ./data/bios:/app/data/bios:ro
     environment:
       HOST: 0.0.0.0
       PORT: 3000
       RUST_LOG: ${RUST_LOG:-info,pa_server=info,pa_storage=info}
-      DATABASE_URL: ${DATABASE_URL:-postgres://pixel:pixel@postgres:5432/pixel_arcade}
+      # 数据库连接串默认与上方 POSTGRES_* 单一来源保持一致；连接外部数据库时可在 .env 显式覆盖 DATABASE_URL
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-pixel}:${POSTGRES_PASSWORD:?请在 .env 中设置强密码 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pixel_arcade}}
       DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-32}
       WEB_DIST_DIR: /app/web/dist
       CORES_DIR: /app/data/cores
@@ -44,6 +60,7 @@ services:
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       LIBRARY_ASSET_ROOT: ${LIBRARY_ASSET_ROOT:-/data/library-assets}
       SAVES_DIR: ${SAVES_DIR:-/data/saves}
+      S3_STAGING_DIR: ${S3_STAGING_DIR:-/data/s3-staging}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_REGION: ${S3_REGION:-auto}
       S3_BUCKET: ${S3_BUCKET:-}
@@ -53,21 +70,40 @@ services:
       S3_PRESIGN_TTL_SECONDS: ${S3_PRESIGN_TTL_SECONDS:-3600}
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      # 首次建库必填（>=10 位且非弱口令），不设默认弱口令；后续升级已建库时可留空
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-1}
       COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      # Compose 编排面向 Nginx 反代部署，显式开启代理头信任并按从右往左第 TRUSTED_PROXY_HOPS 个 IP 取真实地址
+      # （Rust 二进制本身默认 false；直连测试无反代时请在 .env 改为 false）
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      # 规范站点来源（用于 canonical、OG 分享图、sitemap、二维码与 Origin 校验；公网部署务必在 .env 设置）
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      OG_FONT_PATH: ${OG_FONT_PATH:-}
       RATE_LIMIT_AUTH_PER_MIN: ${RATE_LIMIT_AUTH_PER_MIN:-30}
       RATE_LIMIT_UPLOAD_PER_MIN: ${RATE_LIMIT_UPLOAD_PER_MIN:-60}
+      RATE_LIMIT_SAVE_PER_MIN: ${RATE_LIMIT_SAVE_PER_MIN:-120}
+      RATE_LIMIT_DOWNLOAD_PER_MIN: ${RATE_LIMIT_DOWNLOAD_PER_MIN:-120}
+      REQUEST_TIMEOUT_SECS: ${REQUEST_TIMEOUT_SECS:-30}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-536870912}
       MAX_STATE_BYTES: ${MAX_STATE_BYTES:-16777216}
-      DEFAULT_USER_QUOTA_BYTES: ${DEFAULT_USER_QUOTA_BYTES:-1073741824}
+      MAX_USER_SAVE_QUOTA_BYTES: ${MAX_USER_SAVE_QUOTA_BYTES:-536870912}
+      DEFAULT_USER_QUOTA_BYTES: ${DEFAULT_USER_QUOTA_BYTES:-2147483648}
+      ARCADE_EXPERIMENTAL_UNVERIFIED: ${ARCADE_EXPERIMENTAL_UNVERIFIED:-false}
       TURN_URLS: ${TURN_URLS:-}
       TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
       TURN_CREDENTIAL_TTL_SECONDS: ${TURN_CREDENTIAL_TTL_SECONDS:-3600}
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/ready | grep -Eq '\"ok\"[[:space:]]*:[[:space:]]*true'"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+    mem_limit: ${APP_MEM_LIMIT:-2g}
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
