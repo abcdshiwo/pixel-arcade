@@ -284,7 +284,7 @@ onBeforeUnmount(disarmReset)
 .cp-slider {
   width: 100%;
   min-height: 32px;
-  accent-color: #818cf8;
+  accent-color: #22D3EE;
   cursor: pointer;
 }
 .cp-mp-title {
@@ -309,8 +309,8 @@ onBeforeUnmount(disarmReset)
   cursor: pointer;
 }
 .cp-mp-btn:hover {
-  background: rgba(99, 102, 241, 0.3);
-  border-color: rgba(129, 140, 248, 0.6);
+  background: rgba(8, 145, 178, 0.3);
+  border-color: rgba(34, 211, 238, 0.6);
 }
 .cp-actions {
   display: flex;
@@ -341,8 +341,8 @@ onBeforeUnmount(disarmReset)
   cursor: not-allowed;
 }
 .cp-item.active {
-  background: rgba(99, 102, 241, 0.3);
-  border-color: rgba(129, 140, 248, 0.55);
+  background: rgba(8, 145, 178, 0.3);
+  border-color: rgba(34, 211, 238, 0.55);
   color: #fff;
 }
 .cp-item-danger {

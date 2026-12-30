@@ -179,7 +179,7 @@ useFocusTrap(panelRef, {
   --border-strong: #44403C;
   --fill-1: rgba(250, 250, 249, 0.08);
   --fill-2: rgba(250, 250, 249, 0.14);
-  --accent-btn: #4F46E5;
+  --accent-btn: #0E7490;
   --error-text: #FCA5A5;
   --error-btn: #DC2626;
   background: #1C1917;

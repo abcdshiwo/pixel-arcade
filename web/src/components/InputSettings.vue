@@ -598,24 +598,24 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .is-ptab.active {
-  background: #4f46e5;
-  border-color: #818cf8;
+  background: #0E7490;
+  border-color: #22D3EE;
   color: #fff;
 }
 .is-preset-btn {
   min-height: 32px;
   padding: 5px 10px;
   border-radius: 8px;
-  border: 1px solid rgba(129, 140, 248, 0.5);
-  background: rgba(99, 102, 241, 0.22);
-  color: #e0e7ff;
+  border: 1px solid rgba(34, 211, 238, 0.5);
+  background: rgba(8, 145, 178, 0.22);
+  color: #CFFAFE;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 .is-preset-btn:hover {
-  background: rgba(99, 102, 241, 0.34);
+  background: rgba(8, 145, 178, 0.34);
   color: #fff;
 }
 
@@ -704,7 +704,7 @@ onBeforeUnmount(() => {
   background: rgba(255,255,255,0.1);
   color: #fff;
 }
-.grp-dpad     { background: rgba(99, 102, 241, 0.32); }
+.grp-dpad     { background: rgba(8, 145, 178, 0.32); }
 .grp-face     { background: rgba(245, 158, 11, 0.3); }
 .grp-shoulder { background: rgba(52, 199, 89, 0.28); }
 .grp-system   { background: rgba(255, 255, 255, 0.16); }
@@ -799,8 +799,8 @@ onBeforeUnmount(() => {
 }
 .is-reset { background: rgba(255,255,255,0.12); color: #f5f5f7; }
 .is-reset:hover { background: rgba(255,255,255,0.2); }
-.is-apply { background: #4f46e5; color: #fff; }
-.is-apply:hover { background: #4338ca; }
+.is-apply { background: #0E7490; color: #fff; }
+.is-apply:hover { background: #0B5C73; }
 .is-done  { background: #2563eb; color: #fff; }
 .is-done:hover { background: #1d4ed8; }
 

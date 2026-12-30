@@ -644,8 +644,8 @@ function toggleOtherSaves() {
   min-width: 0;
 }
 .sd-card.active {
-  border-color: rgba(129, 140, 248, 0.75);
-  background: rgba(79, 70, 229, 0.18);
+  border-color: rgba(34, 211, 238, 0.75);
+  background: rgba(14, 116, 144, 0.18);
 }
 .sd-card.has-conflict {
   border-color: rgba(251, 146, 60, 0.65);
@@ -700,8 +700,8 @@ function toggleOtherSaves() {
   font-weight: 600;
 }
 .sd-tag-hotkey {
-  background: rgba(79, 70, 229, 0.65);
-  color: #e0e7ff;
+  background: rgba(14, 116, 144, 0.65);
+  color: #CFFAFE;
   font-family: ui-monospace, monospace;
 }
 .src-cloud {
@@ -754,12 +754,12 @@ function toggleOtherSaves() {
   cursor: not-allowed;
 }
 .sd-btn-primary {
-  background: #4f46e5;
-  border-color: #6366f1;
+  background: #0E7490;
+  border-color: #0E7490;
   color: #ffffff;
 }
 .sd-btn-primary:hover:not(:disabled) {
-  background: #4338ca;
+  background: #0B5C73;
 }
 .sd-btn-danger {
   background: rgba(153, 27, 27, 0.45);

@@ -589,9 +589,9 @@ onBeforeUnmount(() => {
   min-height: 36px;
   padding: 4px 10px;
   border-radius: 8px;
-  border: 1px solid rgba(129, 140, 248, 0.65);
+  border: 1px solid rgba(34, 211, 238, 0.65);
   background: rgba(67, 56, 202, 0.6);
-  color: #eef2ff;
+  color: #ECFEFF;
   font-size: 12px;
   font-weight: 600;
   font-family: inherit;
@@ -694,7 +694,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   white-space: nowrap;
   min-height: 44px;
-  background: #4F46E5;
+  background: #0E7490;
   color: #fff;
   border: 0;
   border-radius: 10px;
@@ -704,7 +704,7 @@ onBeforeUnmount(() => {
   font-family: inherit;
   cursor: pointer;
 }
-.rp-input button:hover:not(:disabled) { background: #4338CA; }
+.rp-input button:hover:not(:disabled) { background: #0B5C73; }
 .rp-input button:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .slide-enter-active, .slide-leave-active { transition: transform 0.22s ease, opacity 0.22s ease; }

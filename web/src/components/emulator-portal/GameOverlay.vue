@@ -317,11 +317,11 @@ const badgeTextColor = computed(() => {
   white-space: nowrap;
 }
 .playing-led.status-loading {
-  background: rgba(99, 102, 241, 0.24);
-  color: #c7d2fe;
+  background: rgba(8, 145, 178, 0.24);
+  color: #A5F3FC;
 }
 .playing-led.status-loading .led-dot {
-  background: #818cf8;
+  background: #22D3EE;
   animation: led-pulse 1.1s ease-in-out infinite;
 }
 .playing-led.status-paused,
@@ -402,22 +402,22 @@ const badgeTextColor = computed(() => {
   text-overflow: ellipsis;
 }
 .bar-btn-accent {
-  background: rgba(99, 102, 241, 0.28);
-  border-color: rgba(129, 140, 248, 0.55);
-  color: #e0e7ff;
+  background: rgba(8, 145, 178, 0.28);
+  border-color: rgba(34, 211, 238, 0.55);
+  color: #CFFAFE;
 }
 .bar-btn-accent:hover:not(:disabled) {
-  background: rgba(99, 102, 241, 0.42);
+  background: rgba(8, 145, 178, 0.42);
   color: #fff;
 }
 .bar-btn.active,
 .bar-btn-crt.active {
-  background: rgba(99, 102, 241, 0.34);
-  border-color: rgba(129, 140, 248, 0.65);
+  background: rgba(8, 145, 178, 0.34);
+  border-color: rgba(34, 211, 238, 0.65);
   color: #fff;
 }
 .bar-btn-crt.active:hover:not(:disabled) {
-  background: rgba(99, 102, 241, 0.46);
+  background: rgba(8, 145, 178, 0.46);
   color: #fff;
 }
 

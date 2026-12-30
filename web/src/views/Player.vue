@@ -1909,7 +1909,7 @@ onBeforeUnmount(() => {
   border-radius: var(--r-sm);
   border: 1px solid color-mix(in srgb, var(--accent) 60%, transparent);
   background: rgba(8, 8, 12, 0.9);
-  color: #c7d2fe;
+  color: #A5F3FC;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -1981,7 +1981,7 @@ onBeforeUnmount(() => {
 .emu-loading-title .dot {
   width: 5px; height: 5px;
   border-radius: 50%;
-  background: #818CF8;
+  background: #22D3EE;
   box-shadow: 0 0 6px var(--accent);
   animation: dot-bounce 1.2s ease-in-out infinite;
   animation-delay: calc(var(--i) * 140ms);
@@ -2041,7 +2041,7 @@ onBeforeUnmount(() => {
 .emu-progress-bar {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #6366f1, #818cf8);
+  background: linear-gradient(90deg, #0E7490, #22D3EE);
   transition: width 0.18s ease;
 }
 .emu-progress-bar.indeterminate {
@@ -2102,7 +2102,7 @@ onBeforeUnmount(() => {
   width: 40px; height: 40px;
   border-radius: 50%;
   border: 2.5px solid rgba(255, 255, 255, 0.08);
-  border-top-color: #818CF8;
+  border-top-color: #22D3EE;
   border-right-color: color-mix(in srgb, var(--accent) 50%, transparent);
   animation: spin 0.9s cubic-bezier(0.55, 0.15, 0.45, 0.85) infinite;
   z-index: 1;
@@ -2405,7 +2405,7 @@ onBeforeUnmount(() => {
   padding: 8px 12px;
   border-radius: 12px;
   background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(129, 140, 248, 0.55);
+  border: 1px solid rgba(34, 211, 238, 0.55);
   color: #f8fafc;
   font-size: 13px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
@@ -2429,12 +2429,12 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.2);
 }
 .resume-banner-primary {
-  background: #4f46e5;
-  border-color: #6366f1;
+  background: #0E7490;
+  border-color: #0E7490;
   color: #ffffff;
 }
 .resume-banner-primary:hover {
-  background: #4338ca;
+  background: #0B5C73;
 }
 @media (max-width: 768px), (pointer: coarse) {
   .resume-banner-btn {

@@ -268,14 +268,16 @@ test('desktop renders server-paginated cards (620 total) with load-more and stab
   const subtitleLayout = await localizedCard.locator('.game-title-en').evaluate((element) => {
     const card = element.closest('.game-card').getBoundingClientRect()
     const bounds = element.getBoundingClientRect()
-    const style = getComputedStyle(element)
+    const lineHeight = Number.parseFloat(getComputedStyle(element).lineHeight)
     return {
       contained: bounds.left >= card.left && bounds.right <= card.right,
-      lineClamp: style.webkitLineClamp,
+      singleLine: bounds.height < lineHeight * 1.6,
+      verticallyClipped: element.scrollHeight > element.clientHeight + 1,
     }
   })
   assert.equal(subtitleLayout.contained, true)
-  assert.equal(subtitleLayout.lineClamp, '1')
+  assert.equal(subtitleLayout.singleLine, true)
+  assert.equal(subtitleLayout.verticallyClipped, false)
   const imageAttributes = await page.locator('.game-card img').evaluateAll((images) => (
     images.map((image) => ({ loading: image.loading, decoding: image.decoding }))
   ))
@@ -434,20 +436,26 @@ test('browser search and advanced core/variant filters operate with server pagin
   await page.waitForFunction(() => (
     document.querySelector('[data-testid="gallery-count"]')?.textContent?.includes('620')
   ))
-  // Variant filter operates on currently loaded page (24 cards: indices 1..24 -> 8 hack, 4 clone)
-  await page.locator('[data-testid="variant-filter"]').selectOption('hack')
-  await page.waitForFunction(() => document.querySelectorAll('.game-card').length === 8)
-  await page.locator('[data-testid="variant-filter"]').selectOption('clone')
-  await page.waitForFunction(() => document.querySelectorAll('.game-card').length === 4)
+  // The variant filter applies to loaded cards (first page: 8 hack, 4 clone). The shortened list can
+  // bring the infinite-scroll sentinel into view and append more matches, so only a lower bound holds.
+  for (const [variant, firstPageMatches] of [['hack', 8], ['clone', 4]]) {
+    await page.locator('[data-testid="variant-filter"]').selectOption(variant)
+    await page.waitForFunction(({ badge, minimum }) => {
+      const cards = [...document.querySelectorAll('.game-card')]
+      return cards.length >= minimum && cards.every((card) => card.querySelector(badge))
+    }, { badge: `.variant-${variant}`, minimum: firstPageMatches })
+  }
 })
 
-test('320px and 360px layouts have one contained column without overflow or overlap', async (t) => {
+test('phone layouts show two contained columns without overflow and a full game row on the first screen', async (t) => {
   const { server, close } = await startTestServer()
   t.after(close)
   const browser = await launchChromium()
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 360, height: 780 } })
+  const page = await browser.newPage({ viewport: { width: 375, height: 667 } })
   await openGallery(page, server)
+  const firstRowBottom = await page.locator('.game-card').first().evaluate((card) => card.getBoundingClientRect().bottom)
+  assert.ok(firstRowBottom <= 667, `first game row ends at ${firstRowBottom}px on a 667px tall phone`)
 
   for (const width of [360, 320]) {
     await page.setViewportSize({ width, height: 780 })
@@ -467,7 +475,7 @@ test('320px and 360px layouts have one contained column without overflow or over
         clientWidth: document.documentElement.clientWidth,
         scrollWidth: document.documentElement.scrollWidth,
         cardWidth: first.width,
-        oneColumn: Math.abs(first.left - second.left) < 1 && second.top >= first.bottom,
+        twoColumns: Math.abs(first.top - second.top) < 1 && second.left >= first.right,
         contained,
         searchWidth: document.querySelector('.search-box').getBoundingClientRect().width,
         filterWidths: [...document.querySelectorAll('.filter-control')]
@@ -477,7 +485,7 @@ test('320px and 360px layouts have one contained column without overflow or over
 
     assert.equal(layout.clientWidth, width)
     assert.equal(layout.scrollWidth, layout.clientWidth)
-    assert.equal(layout.oneColumn, true)
+    assert.equal(layout.twoColumns, true)
     assert.equal(layout.contained, true)
     assert.ok(layout.cardWidth <= width - 24)
     assert.ok(layout.searchWidth <= width - 24)
