@@ -1,9 +1,20 @@
 <template>
   <Transition name="slide">
-    <aside v-if="open" class="room-panel" @click.stop>
+    <aside
+      v-if="open"
+      ref="panelRef"
+      class="room-panel"
+      :class="{ 'is-compact': isCompactHeight, 'is-ultra-compact': isUltraCompactHeight }"
+      :style="panelInlineStyle"
+      role="region"
+      aria-label="房间面板"
+      tabindex="-1"
+      @click.stop
+      @keydown="onPanelKeydown"
+    >
       <header class="rp-head">
         <div class="rp-title">
-          <span class="rp-code">{{ code }}</span>
+          <span class="rp-code" :title="`房间码 ${code}`">{{ code }}</span>
           <button
             type="button"
             class="rp-copy-btn"
@@ -20,15 +31,46 @@
           >
             分享卡片
           </button>
-          <span class="rp-state" :class="connected ? 'ok' : 'pending'">
-            {{ connected ? (isHost ? '主机' : '已连接') : '连接中…' }}
+          <button
+            v-if="isUltraCompactHeight"
+            type="button"
+            class="rp-copy-btn rp-members-toggle"
+            data-testid="room-members-toggle"
+            :aria-expanded="membersExpandedInCompact"
+            @click="membersExpandedInCompact = !membersExpandedInCompact"
+          >
+            成员({{ sortedPeers.length }})
+          </button>
+          <span class="rp-state" :class="statusBadge.tone" data-testid="room-panel-status">
+            {{ statusBadge.label }}
           </span>
         </div>
-        <button class="rp-close" @click="$emit('close')" aria-label="关闭">×</button>
+        <button type="button" class="rp-close" @click="$emit('close')" aria-label="关闭房间面板">×</button>
       </header>
 
-      <section class="rp-members">
-        <div class="rp-section-head">
+      <div v-if="copyFallbackUrl" class="rp-copy-fallback" data-testid="copy-fallback-box">
+        <span class="rp-copy-fallback-label">自动复制受限，请手动复制：</span>
+        <div class="rp-copy-fallback-row">
+          <input
+            ref="fallbackInputRef"
+            type="text"
+            readonly
+            :value="copyFallbackUrl"
+            aria-label="邀请链接"
+            @focus="$event.target.select()"
+            @keydown.stop
+            @keyup.stop
+            @keypress.stop
+          />
+          <button type="button" class="rp-copy-btn" @click="copyFallbackUrl = ''">收起</button>
+        </div>
+      </div>
+
+      <section
+        v-show="!isUltraCompactHeight || membersExpandedInCompact"
+        class="rp-members"
+      >
+        <div v-if="!isCompactHeight" class="rp-section-head">
           <span class="rp-section-title">房间成员 ({{ sortedPeers.length }})</span>
           <span v-if="!allowPlay" class="rp-mode-tag">全员观战模式</span>
         </div>
@@ -36,7 +78,7 @@
           <li v-for="p in sortedPeers" :key="p.id" :class="{ me: p.id === mePeerId }">
             <div class="m-info">
               <span class="m-name">{{ p.username || '游客' }}</span>
-              <span v-if="p.isHost" class="m-host">主机 1P</span>
+              <span v-if="p.isHost" class="m-host">房主 1P</span>
               <span v-else-if="allowPlay && p.id === p2PeerId" class="m-p2">2P 玩家</span>
               <span v-else class="m-observer">观战</span>
               <span
@@ -96,15 +138,15 @@
       </section>
 
       <section class="rp-chat">
-        <div class="rp-section-title">聊天</div>
-        <div class="rp-log" ref="logRef">
+        <div v-if="!isCompactHeight" class="rp-section-title">聊天</div>
+        <div class="rp-log" ref="logRef" aria-live="polite">
           <div v-for="(c, i) in chat" :key="i" class="msg" :class="{ me: c.from === mePeerId }">
             <span class="msg-from">{{ c.fromName || '匿名' }}</span>
             <span class="msg-text">{{ c.text }}</span>
           </div>
         </div>
 
-        <div class="rp-quick-bar">
+        <div v-if="!isUltraCompactHeight" class="rp-quick-bar">
           <button
             v-for="phrase in QUICK_PHRASES"
             :key="phrase"
@@ -137,7 +179,8 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { useToast } from '../../composables/useDialog.js'
 
 const QUICK_PHRASES = Object.freeze([
   '🪙 投币开打！',
@@ -153,6 +196,9 @@ const props = defineProps({
   connected: Boolean,
   isHost: Boolean,
   allowPlay: { type: Boolean, default: true },
+  hasHost: { type: Boolean, default: true },
+  streamActive: { type: Boolean, default: false },
+  roomClosed: { type: Boolean, default: false },
   mePeerId: String,
   p2PeerId: { type: String, default: null },
   latencies: { type: Object, default: () => ({}) },
@@ -161,12 +207,92 @@ const props = defineProps({
 })
 const emit = defineEmits(['close', 'send', 'assign-p2', 'claim-p2', 'release-p2', 'share-card'])
 
+const toast = useToast()
+const panelRef = ref(null)
+const fallbackInputRef = ref(null)
 const draft = ref('')
 const logRef = ref(null)
 const quickCoolingDown = ref(false)
 const copiedInvite = ref(false)
+const copyFallbackUrl = ref('')
+const membersExpandedInCompact = ref(false)
+const viewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 800)
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
+const viewportOffsetTop = ref(0)
 let cooldownTimer = null
 let copiedTimer = null
+
+const isCompactHeight = computed(() => viewportHeight.value <= 480)
+const isUltraCompactHeight = computed(() => viewportHeight.value <= 300)
+
+const panelInlineStyle = computed(() => {
+  if (typeof window === 'undefined') return undefined
+  const mobile = viewportWidth.value <= 600
+  const short = viewportHeight.value <= 480
+  if (!mobile && !short) return undefined
+  const topPad = short ? 4 : 56
+  const bottomPad = short ? 4 : 8
+  const topPx = Math.max(0, Math.round(viewportOffsetTop.value + topPad))
+  const heightPx = Math.max(120, Math.round(viewportHeight.value - topPad - bottomPad))
+  return {
+    top: `${topPx}px`,
+    bottom: 'auto',
+    height: `${heightPx}px`,
+  }
+})
+
+const statusBadge = computed(() => {
+  if (props.roomClosed) return { label: '已结束', tone: 'closed' }
+  if (!props.connected) return { label: '重连中…', tone: 'pending' }
+  if (props.isHost) return { label: '房主在线', tone: 'ok' }
+  if (!props.hasHost) return { label: '等待房主', tone: 'pending' }
+  if (props.streamActive) return { label: '已连线', tone: 'ok' }
+  return { label: '画面连接中', tone: 'pending' }
+})
+
+function syncVisualViewport() {
+  if (typeof window === 'undefined') return
+  const vv = window.visualViewport
+  if (vv) {
+    viewportHeight.value = Math.round(vv.height || window.innerHeight)
+    viewportWidth.value = Math.round(vv.width || window.innerWidth)
+    viewportOffsetTop.value = Math.round(vv.offsetTop || 0)
+  } else {
+    viewportHeight.value = window.innerHeight
+    viewportWidth.value = window.innerWidth
+    viewportOffsetTop.value = 0
+  }
+}
+
+watch(isUltraCompactHeight, (ultra) => {
+  if (!ultra) membersExpandedInCompact.value = false
+})
+
+async function writeClipboardText(text) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {}
+  try {
+    if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.top = '-9999px'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      ta.setSelectionRange?.(0, text.length)
+      const ok = Boolean(document.execCommand('copy'))
+      document.body.removeChild(ta)
+      return ok
+    }
+  } catch {}
+  return false
+}
 
 async function copyInvite() {
   const cleanCode = String(props.code || '').trim()
@@ -177,15 +303,24 @@ async function copyInvite() {
   const inviteUrl = cleanCode
     ? `${origin}/join/${encodeURIComponent(cleanCode)}`
     : (typeof window !== 'undefined' && window.location?.href ? window.location.href : '')
-  try {
-    await navigator?.clipboard?.writeText?.(inviteUrl)
-    copiedInvite.value = true
-    if (copiedTimer) clearTimeout(copiedTimer)
-    copiedTimer = setTimeout(() => {
-      copiedInvite.value = false
-      copiedTimer = null
-    }, 1500)
-  } catch {}
+  const ok = await writeClipboardText(inviteUrl)
+  if (!ok) {
+    copiedInvite.value = false
+    copyFallbackUrl.value = inviteUrl
+    toast.error('复制失败，请手动复制房间码或链接')
+    await nextTick()
+    fallbackInputRef.value?.focus?.()
+    fallbackInputRef.value?.select?.()
+    return
+  }
+  copyFallbackUrl.value = ''
+  copiedInvite.value = true
+  toast.success('已复制邀请链接')
+  if (copiedTimer) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    copiedInvite.value = false
+    copiedTimer = null
+  }, 1500)
 }
 
 const sortedPeers = computed(() => {
@@ -216,10 +351,18 @@ function onInputKeydown(e) {
   }
 }
 
+function onPanelKeydown(e) {
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    emit('close')
+  }
+}
+
 function sendQuickPhrase(phrase) {
   if (!props.connected || quickCoolingDown.value) return
   emit('send', phrase)
   quickCoolingDown.value = true
+  if (cooldownTimer) clearTimeout(cooldownTimer)
   cooldownTimer = setTimeout(() => {
     quickCoolingDown.value = false
     cooldownTimer = null
@@ -238,9 +381,23 @@ watch(() => props.chat.length, async () => {
   if (logRef.value) logRef.value.scrollTop = logRef.value.scrollHeight
 })
 
+onMounted(() => {
+  syncVisualViewport()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', syncVisualViewport)
+    window.visualViewport?.addEventListener?.('resize', syncVisualViewport)
+    window.visualViewport?.addEventListener?.('scroll', syncVisualViewport)
+  }
+})
+
 onBeforeUnmount(() => {
   if (cooldownTimer) clearTimeout(cooldownTimer)
   if (copiedTimer) clearTimeout(copiedTimer)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', syncVisualViewport)
+    window.visualViewport?.removeEventListener?.('resize', syncVisualViewport)
+    window.visualViewport?.removeEventListener?.('scroll', syncVisualViewport)
+  }
 })
 </script>
 
@@ -252,61 +409,96 @@ onBeforeUnmount(() => {
   bottom: 16px;
   width: 332px;
   max-width: calc(100vw - 32px);
-  background: rgba(20, 20, 22, 0.92);
+  background: rgba(20, 20, 22, 0.94);
   backdrop-filter: blur(24px);
   -webkit-backdrop-filter: blur(24px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 18px;
   display: flex;
   flex-direction: column;
-  color: #fff;
+  overflow: hidden;
+  color: #f4f4f5;
   z-index: 50;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
 }
 .rp-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
-.rp-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.rp-code  { font-family: ui-monospace, monospace; font-size: 14px; letter-spacing: 0.12em; }
+.rp-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.rp-code  { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; letter-spacing: 0.12em; color: #fff; }
 .rp-copy-btn {
-  padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.85);
-  font-size: 11px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.1);
+  color: #f4f4f5;
+  font-size: 12px;
   font-family: inherit;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
-.rp-copy-btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.rp-copy-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
 .rp-share-btn {
-  border-color: rgba(74, 222, 128, 0.38);
-  background: rgba(52, 199, 89, 0.16);
-  color: #bbf7d0;
+  border-color: rgba(74, 222, 128, 0.5);
+  background: rgba(22, 101, 52, 0.55);
+  color: #dcfce7;
 }
 .rp-share-btn:hover {
-  background: rgba(52, 199, 89, 0.28);
+  background: rgba(22, 101, 52, 0.78);
   color: #fff;
 }
 .rp-state {
   font-size: 11px;
+  font-weight: 600;
   padding: 2px 8px;
   border-radius: 999px;
   color: #fff;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.12);
+  white-space: nowrap;
 }
-.rp-state.ok { background: rgba(52, 199, 89, 0.25); }
-.rp-state.pending { background: rgba(255, 149, 0, 0.22); }
+.rp-state.ok { background: rgba(22, 101, 52, 0.75); color: #dcfce7; }
+.rp-state.pending { background: rgba(146, 64, 14, 0.8); color: #fef3c7; }
+.rp-state.closed { background: rgba(153, 27, 27, 0.8); color: #fee2e2; }
 .rp-close {
-  width: 28px; height: 28px; border-radius: 50%;
-  background: transparent; color: rgba(255,255,255,0.6);
-  border: 0; cursor: pointer; font-size: 18px; line-height: 1;
+  flex-shrink: 0;
+  min-width: 44px; min-height: 44px;
+  border-radius: 50%;
+  background: transparent; color: rgba(255,255,255,0.82);
+  border: 0; cursor: pointer; font-size: 20px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
 }
-.rp-close:hover { background: rgba(255,255,255,0.08); color: #fff; }
+.rp-close:hover { background: rgba(255,255,255,0.12); color: #fff; }
+
+.rp-copy-fallback {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  background: rgba(146, 64, 14, 0.35);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rp-copy-fallback-label { font-size: 12px; color: #fef3c7; }
+.rp-copy-fallback-row { display: flex; gap: 6px; align-items: center; }
+.rp-copy-fallback-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+}
 
 .rp-section-head {
   display: flex;
@@ -315,23 +507,27 @@ onBeforeUnmount(() => {
   margin-bottom: 6px;
 }
 .rp-section-title {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.12em;
-  color: rgba(255,255,255,0.4);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: rgba(255,255,255,0.72);
   margin-bottom: 6px;
 }
 .rp-section-head .rp-section-title { margin-bottom: 0; }
 .rp-mode-tag {
-  font-size: 10px;
-  padding: 1px 6px;
+  font-size: 11px;
+  padding: 2px 6px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.6);
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.88);
 }
 
-.rp-members { padding: 12px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
-.rp-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 5px; max-height: 180px; overflow-y: auto; }
+.rp-members {
+  flex-shrink: 0;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.rp-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 5px; max-height: 168px; overflow-y: auto; }
 .rp-list li {
   display: flex;
   align-items: center;
@@ -341,7 +537,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   font-size: 13px;
 }
-.rp-list li.me { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.rp-list li.me { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .m-info {
   display: flex;
   align-items: center;
@@ -353,131 +549,225 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: #fff;
 }
 .m-host {
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--warn) 25%, transparent);
-  color: var(--warn);
+  background: rgba(146, 64, 14, 0.65);
+  color: #fef3c7;
+  font-weight: 600;
   white-space: nowrap;
 }
 .m-p2 {
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(52, 199, 89, 0.24);
-  color: #4ade80;
+  background: rgba(22, 101, 52, 0.72);
+  color: #dcfce7;
   font-weight: 600;
   white-space: nowrap;
 }
 .m-observer {
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(255,255,255,0.08);
-  color: rgba(255,255,255,0.6);
+  background: rgba(255,255,255,0.14);
+  color: rgba(255,255,255,0.88);
   white-space: nowrap;
 }
 .m-ping {
   font-family: ui-monospace, monospace;
-  font-size: 10px;
+  font-size: 11px;
   padding: 1px 5px;
   border-radius: 4px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.ping-good { background: rgba(52, 199, 89, 0.18); color: #4ade80; }
-.ping-fair { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
-.ping-poor { background: rgba(239, 68, 68, 0.24); color: #f87171; }
+.ping-good { background: rgba(22, 101, 52, 0.65); color: #dcfce7; }
+.ping-fair { background: rgba(146, 64, 14, 0.7); color: #fef3c7; }
+.ping-poor { background: rgba(153, 27, 27, 0.75); color: #fee2e2; }
 
 .m-actions { flex-shrink: 0; }
 .rp-seat-btn {
-  padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(99, 102, 241, 0.45);
-  background: rgba(99, 102, 241, 0.22);
-  color: #e0e7ff;
-  font-size: 11px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(129, 140, 248, 0.65);
+  background: rgba(67, 56, 202, 0.6);
+  color: #eef2ff;
+  font-size: 12px;
   font-weight: 600;
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
 }
-.rp-seat-btn:hover { background: rgba(99, 102, 241, 0.36); color: #fff; }
+.rp-seat-btn:hover { background: rgba(67, 56, 202, 0.85); color: #fff; }
 .rp-seat-btn.warn {
-  border-color: rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.18);
-  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.6);
+  background: rgba(146, 64, 14, 0.65);
+  color: #fef3c7;
 }
-.rp-seat-btn.warn:hover { background: rgba(245, 158, 11, 0.3); }
+.rp-seat-btn.warn:hover { background: rgba(146, 64, 14, 0.88); }
 
-.rp-chat { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px 16px; }
+.rp-chat {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 10px 14px 12px;
+  overflow: hidden;
+}
 .rp-log {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 44px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding-right: 4px;
   margin-bottom: 8px;
 }
-.msg { font-size: 13px; line-height: 1.4; }
-.msg-from { color: rgba(255,255,255,0.5); margin-right: 6px; }
-.msg.me .msg-from { color: #5ac8fa; }
+.msg {
+  font-size: 13px;
+  line-height: 1.45;
+  min-width: 0;
+}
+.msg-from {
+  color: rgba(255,255,255,0.74);
+  margin-right: 6px;
+  font-weight: 600;
+  white-space: nowrap;
+  word-break: keep-all;
+}
+.msg.me .msg-from { color: #93c5fd; }
+.msg-text {
+  color: #f4f4f5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 
 .rp-quick-bar {
+  flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   gap: 5px;
-  overflow-x: auto;
   padding-bottom: 8px;
-  scrollbar-width: none;
 }
-.rp-quick-bar::-webkit-scrollbar { display: none; }
 .rp-quick-btn {
   flex-shrink: 0;
-  padding: 4px 8px;
+  min-height: 32px;
+  padding: 4px 9px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f5;
   font-size: 11px;
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
 }
 .rp-quick-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.16);
   color: #fff;
 }
 .rp-quick-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
-.rp-input { display: flex; gap: 8px; }
+.rp-input {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
 .rp-input input {
   flex: 1;
-  background: rgba(255,255,255,0.06);
-  border: 1px solid rgba(255,255,255,0.08);
+  min-width: 0;
+  min-height: 44px;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.16);
   border-radius: 10px;
   padding: 8px 12px;
   color: #fff;
   font-size: 13px;
   outline: none;
 }
-.rp-input input:focus { border-color: rgba(10,132,255,0.5); }
+.rp-input input::placeholder { color: rgba(255,255,255,0.6); }
+.rp-input input:focus { border-color: #60a5fa; }
 .rp-input button {
-  background: rgba(10,132,255,0.3);
+  flex-shrink: 0;
+  white-space: nowrap;
+  min-height: 44px;
+  background: #4F46E5;
   color: #fff;
   border: 0;
   border-radius: 10px;
   padding: 0 14px;
   font-size: 13px;
   font-weight: 600;
+  font-family: inherit;
   cursor: pointer;
 }
-.rp-input button:disabled { opacity: 0.4; cursor: not-allowed; }
+.rp-input button:hover:not(:disabled) { background: #4338CA; }
+.rp-input button:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .slide-enter-active, .slide-leave-active { transition: transform 0.22s ease, opacity 0.22s ease; }
 .slide-enter-from, .slide-leave-to { transform: translateX(12px); opacity: 0; }
 
+/* Compact height mode (landscape mobile / soft keyboard open) */
+.room-panel.is-compact .rp-head { padding: 6px 10px; }
+.room-panel.is-compact .rp-close { min-width: 36px; min-height: 36px; font-size: 18px; }
+.room-panel.is-compact .rp-copy-btn { min-height: 30px; padding: 2px 8px; font-size: 11px; }
+.room-panel.is-compact .rp-members { padding: 6px 10px; }
+.room-panel.is-compact .rp-list {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-height: 42px;
+  gap: 6px;
+}
+.room-panel.is-compact .rp-list li { flex-shrink: 0; padding: 3px 8px; font-size: 12px; }
+.room-panel.is-compact .rp-seat-btn { min-height: 28px; padding: 2px 8px; font-size: 11px; }
+.room-panel.is-compact .rp-chat { padding: 6px 10px 8px; }
+.room-panel.is-compact .rp-log { margin-bottom: 4px; gap: 4px; }
+.room-panel.is-compact .rp-quick-bar {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding-bottom: 5px;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent 100%);
+  mask-image: linear-gradient(90deg, #000 88%, transparent 100%);
+}
+.room-panel.is-compact .rp-quick-bar::-webkit-scrollbar { display: none; }
+.room-panel.is-compact .rp-quick-btn { min-height: 28px; padding: 2px 8px; }
+.room-panel.is-compact .rp-input input { min-height: 34px; padding: 4px 10px; }
+.room-panel.is-compact .rp-input button { min-height: 34px; padding: 0 12px; }
+
+.room-panel.is-ultra-compact .rp-head { padding: 4px 8px; }
+.room-panel.is-ultra-compact .rp-chat { padding: 4px 8px 6px; }
+.room-panel.is-ultra-compact .rp-log { min-height: 52px; }
+.room-panel.is-ultra-compact .rp-input input { min-height: 32px; padding: 3px 10px; }
+.room-panel.is-ultra-compact .rp-input button { min-height: 32px; padding: 0 12px; }
+
+@media (max-width: 768px), (pointer: coarse) {
+  .rp-input input { font-size: 16px; }
+  .rp-copy-btn { min-height: 44px; padding: 6px 10px; }
+  .rp-seat-btn { min-height: 44px; padding: 6px 12px; }
+  .room-panel.is-compact .rp-copy-btn { min-height: 30px; padding: 2px 8px; }
+  .room-panel.is-compact .rp-seat-btn { min-height: 28px; padding: 2px 8px; }
+  .room-panel.is-compact .rp-input input { font-size: 16px; }
+}
+
 @media (max-width: 600px) {
-  .room-panel { right: 8px; left: 8px; width: auto; top: 56px; bottom: 8px; }
+  .room-panel {
+    right: 8px;
+    left: 8px;
+    width: auto;
+    max-width: none;
+    top: 56px;
+    bottom: 8px;
+  }
 }
 </style>

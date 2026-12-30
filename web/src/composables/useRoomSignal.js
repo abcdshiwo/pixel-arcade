@@ -1,10 +1,31 @@
 // Thin WebSocket client for /api/rooms/:code/ws. Exposes an on/off event bus
-// so Player.vue can hook 'welcome', 'peer-joined', 'peer-left', 'chat',
-// 'offer', 'answer', 'ice', 'room-closed' without caring about wire format.
+// so Player.vue / usePlayerRoom.js can hook 'welcome', 'peer-joined',
+// 'peer-left', 'chat', 'offer', 'answer', 'ice', 'room-closed', and close-code
+// terminal events without caring about wire format.
+//
+// Auth contract (CONTRACT §6):
+// - Passwords are NEVER sent on the WebSocket query string.
+// - Non-host/non-admin connections pass an HMAC ticket via `?ticket=...`.
 
 import { ref } from 'vue'
+import { safeGetItem, safeSetItem } from '../utils/safeStorage.js'
 
 const WS_CLIENT_ID_KEY = 'arcade:ws-client-id'
+const RECONNECT_BASE_MS = 1_000
+const RECONNECT_MAX_MS = 15_000
+const RECONNECT_JITTER_RATIO = 0.2
+
+export const WS_CLOSE_CODES = Object.freeze({
+  SUPERSEDED: 4000,
+  INVALID_TICKET: 4001,
+  FORBIDDEN: 4003,
+  ROOM_CLOSED: 4004,
+  RATE_LIMITED: 4008,
+  ROOM_FULL: 4009,
+  ACCOUNT_DISABLED: 4010,
+  SLOW_CLIENT: 1008,
+  INTERNAL_ERROR: 1011,
+})
 
 function generateClientId() {
   try {
@@ -18,27 +39,42 @@ function generateClientId() {
 function resolveTabClientId(explicitClientId = '') {
   const trimmed = typeof explicitClientId === 'string' ? explicitClientId.trim().slice(0, 64) : ''
   if (trimmed) return trimmed
-  try {
-    if (typeof sessionStorage !== 'undefined' && typeof sessionStorage?.getItem === 'function') {
-      const stored = sessionStorage.getItem(WS_CLIENT_ID_KEY)
-      if (stored && stored.trim()) return stored.trim().slice(0, 64)
-      const created = generateClientId()
-      if (typeof sessionStorage?.setItem === 'function') {
-        sessionStorage.setItem(WS_CLIENT_ID_KEY, created)
-      }
-      return created
-    }
-  } catch {}
-  return generateClientId()
+  const stored = safeGetItem('session', WS_CLIENT_ID_KEY, '')
+  if (stored && stored.trim()) return stored.trim().slice(0, 64)
+  const created = generateClientId()
+  safeSetItem('session', WS_CLIENT_ID_KEY, created)
+  return created
 }
 
-export function useRoomSignal({ code, password = '', clientId = '' }) {
+export function computeReconnectDelay(attempt, {
+  baseMs = RECONNECT_BASE_MS,
+  maxMs = RECONNECT_MAX_MS,
+  random = Math.random,
+} = {}) {
+  const exp = Math.max(0, attempt - 1)
+  const raw = Math.min(maxMs, baseMs * (2 ** exp))
+  const r = Number.isFinite(random()) ? random() : 0.5
+  const jitter = 1 + (r * 2 - 1) * RECONNECT_JITTER_RATIO
+  return Math.max(Math.round(baseMs * 0.5), Math.min(maxMs, Math.round(raw * jitter)))
+}
+
+export function useRoomSignal({
+  code,
+  ticket = '',
+  clientId = '',
+  reconnectBaseMs = RECONNECT_BASE_MS,
+  reconnectMaxMs = RECONNECT_MAX_MS,
+  random = Math.random,
+} = {}) {
   const connected = ref(false)
   const listeners = new Map()   // event → Set<fn>
   const tabClientId = resolveTabClientId(clientId)
+  let currentTicket = typeof ticket === 'string' ? ticket.trim() : ''
   let ws = null
   let closedByUs = false
+  let roomClosedEmitted = false
   let reconnectTimer = null
+  let reconnectAttempts = 0
   let visibilityAttached = false
 
   function on(event, fn) {
@@ -52,9 +88,34 @@ export function useRoomSignal({ code, password = '', clientId = '' }) {
     if (s) for (const fn of s) { try { fn(msg) } catch (e) { console.warn('[signal] handler error', e) } }
   }
 
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+  }
+
+  function detachSocketHandlers(socket) {
+    if (!socket) return
+    try {
+      socket.onopen = null
+      socket.onmessage = null
+      socket.onerror = null
+      socket.onclose = null
+    } catch {}
+  }
+
+  function setTicket(nextTicket) {
+    currentTicket = typeof nextTicket === 'string' ? nextTicket.trim() : ''
+  }
+
   function send(msg) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false
     try { ws.send(JSON.stringify(msg)); return true } catch { return false }
+  }
+
+  function sendLeave() {
+    return send({ type: 'leave' })
   }
 
   function onVisibilityChange() {
@@ -64,10 +125,7 @@ export function useRoomSignal({ code, password = '', clientId = '' }) {
       !closedByUs &&
       !ws
     ) {
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer)
-        reconnectTimer = null
-      }
+      clearReconnectTimer()
       connect()
     }
   }
@@ -96,68 +154,158 @@ export function useRoomSignal({ code, password = '', clientId = '' }) {
     visibilityAttached = false
   }
 
+  function stopTerminal() {
+    closedByUs = true
+    clearReconnectTimer()
+    detachVisibilityWakeup()
+  }
+
+  function scheduleReconnect(minDelayMs = 0) {
+    if (closedByUs || reconnectTimer) return
+    reconnectAttempts += 1
+    const delay = Math.max(
+      minDelayMs,
+      computeReconnectDelay(reconnectAttempts, {
+        baseMs: reconnectBaseMs,
+        maxMs: reconnectMaxMs,
+        random,
+      }),
+    )
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
+      if (!closedByUs) connect()
+    }, delay)
+  }
+
   function connect() {
     if (ws) return
     closedByUs = false
+    roomClosedEmitted = false
+    clearReconnectTimer()
     attachVisibilityWakeup()
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
     const params = new URLSearchParams()
-    if (password) params.set('password', password)
+    if (currentTicket) params.set('ticket', currentTicket)
     if (tabClientId) params.set('clientId', tabClientId)
     const qs = params.toString()
     const url = `${proto}://${location.host}/api/rooms/${encodeURIComponent(code)}/ws${qs ? `?${qs}` : ''}`
-    ws = new WebSocket(url)
+    const socket = new WebSocket(url)
+    ws = socket
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (ws !== socket || closedByUs) return
+      reconnectAttempts = 0
       connected.value = true
     }
-    ws.onmessage = (evt) => {
+    socket.onmessage = (evt) => {
+      if (ws !== socket || closedByUs) return
       let msg
       try { msg = JSON.parse(evt.data) } catch { return }
       if (!msg || typeof msg.type !== 'string') return
+      if (msg.type === 'room-closed') {
+        stopTerminal()
+        if (roomClosedEmitted) return
+        roomClosedEmitted = true
+        emit('room-closed', msg)
+        return
+      }
       if (msg.type === 'error') {
-        // Terminal server rejection (bad-password, room-not-found, netplay-disabled):
-        // mark closed so onclose does not spin in a 2-second reconnect storm.
-        closedByUs = true
-        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+        // Terminal server rejection (ticket invalid, bad-password, room-not-found, netplay-disabled, etc.)
+        stopTerminal()
       }
       emit(msg.type, msg)
     }
-    ws.onclose = (evt) => {
-      connected.value = false
-      ws = null
-      if (evt?.code === 4000) {
-        closedByUs = true
-        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-        detachVisibilityWakeup()
-        emit('superseded', { reason: evt?.reason || 'superseded' })
+    socket.onclose = (evt) => {
+      detachSocketHandlers(socket)
+      if (ws !== socket || closedByUs) {
+        if (ws === socket) {
+          ws = null
+          connected.value = false
+        }
         return
       }
-      emit('closed', {})
+      connected.value = false
+      ws = null
+      const closeCode = evt?.code
+      const reason = evt?.reason || ''
+
+      if (closeCode === WS_CLOSE_CODES.SUPERSEDED) {
+        stopTerminal()
+        emit('superseded', { code: closeCode, reason: reason || 'superseded' })
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.INVALID_TICKET) {
+        stopTerminal()
+        emit('ticket-invalid', { code: closeCode, reason: reason || 'invalid-ticket' })
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.FORBIDDEN) {
+        stopTerminal()
+        emit('forbidden', { code: closeCode, reason: reason || 'forbidden' })
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.ROOM_CLOSED) {
+        stopTerminal()
+        if (!roomClosedEmitted) {
+          roomClosedEmitted = true
+          emit('room-closed', { code: closeCode, reason: reason || 'room-closed' })
+        }
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.ROOM_FULL) {
+        stopTerminal()
+        emit('room-full', { code: closeCode, reason: reason || 'room-full' })
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.ACCOUNT_DISABLED) {
+        stopTerminal()
+        emit('account-disabled', { code: closeCode, reason: reason || 'account-disabled' })
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.RATE_LIMITED) {
+        emit('rate-limited', { code: closeCode, reason: reason || 'rate-limited' })
+        emit('closed', { code: closeCode, reason })
+        scheduleReconnect(Math.min(reconnectMaxMs, Math.max(reconnectBaseMs * 2, 3_000)))
+        return
+      }
+      if (closeCode === WS_CLOSE_CODES.SLOW_CLIENT) {
+        emit('slow-client', { code: closeCode, reason: reason || 'slow-client' })
+        emit('closed', { code: closeCode, reason })
+        scheduleReconnect()
+        return
+      }
+
+      emit('closed', { code: closeCode, reason })
       if (!closedByUs) {
-        // Soft auto-reconnect after 2s (handles transient network / mobile background blips)
-        reconnectTimer = setTimeout(() => { reconnectTimer = null; connect() }, 2000)
+        scheduleReconnect()
       }
     }
-    ws.onerror = () => {
+    socket.onerror = () => {
       // Error path ultimately triggers onclose; intentionally no duplicate retry here.
     }
   }
 
-  function close() {
+  function close({ sendLeave: shouldSendLeave = false } = {}) {
+    if (shouldSendLeave && ws && ws.readyState === WebSocket.OPEN) {
+      sendLeave()
+    }
     closedByUs = true
     detachVisibilityWakeup()
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+    clearReconnectTimer()
     if (ws) {
-      try { ws.close() } catch {}
+      const socket = ws
       ws = null
+      detachSocketHandlers(socket)
+      try { socket.close() } catch {}
     }
     connected.value = false
   }
 
   function sendChat(text) {
     if (!text) return
-    send({ type: 'chat', text: String(text).slice(0, 500) })
+    const trimmed = String(text).trim()
+    if (!trimmed) return
+    send({ type: 'chat', text: trimmed.slice(0, 500) })
   }
   function sendOffer(toPeerId, sdp, negotiationId = null) {
     return send({ type: 'offer', to: toPeerId, sdp, ...(negotiationId ? { negotiationId } : {}) })
@@ -183,7 +331,9 @@ export function useRoomSignal({ code, password = '', clientId = '' }) {
     on,
     connect,
     close,
+    setTicket,
     send,
+    sendLeave,
     sendChat,
     sendOffer,
     sendAnswer,

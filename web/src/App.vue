@@ -4,7 +4,7 @@
     <router-view v-slot="{ Component, route: viewRoute }">
       <Transition name="page" mode="out-in">
         <keep-alive include="Gallery">
-          <component :is="Component" :key="viewRoute.fullPath" />
+          <component :is="Component" :key="viewRoute.name === 'Player' ? viewRoute.path : viewRoute.fullPath" />
         </keep-alive>
       </Transition>
     </router-view>
