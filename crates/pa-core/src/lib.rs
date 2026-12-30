@@ -2,6 +2,7 @@ pub mod canonical;
 pub mod fingerprint;
 pub mod platforms;
 pub mod policy;
+pub mod titles;
 pub mod turn;
 
 use thiserror::Error;

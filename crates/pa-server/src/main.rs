@@ -37,6 +37,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(count = seeded.len(), cores = ?seeded, "seeded builtin cores");
     }
 
+    let backfilled = pa_server::routes::roms_list::backfill_search_text(&pool).await?;
+    if backfilled > 0 {
+        tracing::info!(count = backfilled, "backfilled roms.search_text");
+    }
+
     let state = AppState::new(config.clone(), pool, blob_store);
     let _maintenance = spawn_maintenance_tasks(state.clone());
 
