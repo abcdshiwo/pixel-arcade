@@ -753,11 +753,18 @@ async fn quick_match_20_concurrent_one_seat_and_two_seats_plus_zombie_immunity()
     // 2. 20 concurrent players race for the 1 vacant seat in room A!
     let mut handles = Vec::new();
     let base = harness.base_url.clone();
-    for _ in 0..20 {
+    for i in 0..20 {
         let c = client.clone();
         let u = format!("{base}/api/rooms/quick-match");
+        let xff = format!("203.0.113.{}", i + 1);
         handles.push(tokio::spawn(async move {
-            let res = c.post(u).json(&json!({})).send().await.unwrap();
+            let res = c
+                .post(u)
+                .header("X-Forwarded-For", xff)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             let status = res.status();
             let body: Value = res.json().await.unwrap();
             (status, body)
@@ -842,11 +849,18 @@ async fn quick_match_20_concurrent_one_seat_and_two_seats_plus_zombie_immunity()
     let _ = recv_ws_json(&mut hc).await;
 
     let mut handles2 = Vec::new();
-    for _ in 0..20 {
+    for i in 0..20 {
         let c = client.clone();
         let u = format!("{base}/api/rooms/quick-match");
+        let xff = format!("198.51.100.{}", i + 1);
         handles2.push(tokio::spawn(async move {
-            let res = c.post(u).json(&json!({})).send().await.unwrap();
+            let res = c
+                .post(u)
+                .header("X-Forwarded-For", xff)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
             (res.status(), res.json::<Value>().await.unwrap())
         }));
     }
@@ -1089,22 +1103,13 @@ async fn guest_play_disabled_origin_check_limits_and_cleanup_helpers() {
     }
     expect_ws_close_code(&mut g1_ws, close_code::RATE_LIMITED).await;
 
-    // Oversized message (> 64 KiB) dropped/closed
+    // Oversized message (> 64 KiB) MUST receive explicit Close(4008)
     let huge = format!(
         r#"{{"type":"chat","text":"{}"}}"#,
         "A".repeat(MAX_WS_MESSAGE_BYTES + 1024)
     );
     let _ = g2_ws.send(tungstenite::Message::Text(huge.into())).await;
-    let huge_res = tokio::time::timeout(Duration::from_secs(5), g2_ws.next())
-        .await
-        .expect("server must close or reject oversized frame");
-    match huge_res {
-        Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => {}
-        Some(Ok(tungstenite::Message::Text(t))) => {
-            assert!(!t.contains("AAA"), "oversized payload must never be echoed");
-        }
-        other => panic!("unexpected response to oversized message: {other:?}"),
-    }
+    expect_ws_close_code(&mut g2_ws, close_code::RATE_LIMITED).await;
 
     // 5. disconnect_user disconnects user2 with 4010
     let (_jr3, u2_ticket) = harness
@@ -1225,5 +1230,399 @@ async fn handle_room_ws_db_error_closes_with_retryable_1011_not_4004() {
         .execute(&harness.pool)
         .await
         .unwrap();
+    harness.cleanup().await;
+}
+
+#[tokio::test]
+async fn quick_match_rate_limit_and_single_seat_for_user_and_guest() {
+    let harness = TestHarness::start(60, false).await;
+    harness.set_setting("guestPlayEnabled", "1").await;
+    let client = reqwest::Client::new();
+
+    let (host, host_cookie) = harness.create_user_with_cookie("qmr_host", "user").await;
+    let (_attacker, attacker_cookie) = harness.create_user_with_cookie("qmr_atk", "user").await;
+    let (_victim, victim_cookie) = harness.create_user_with_cookie("qmr_vic", "user").await;
+    let core_id = harness.seed_core_artifact("fceumm", "2024.10", '1').await;
+    let (rom_id, _) = harness
+        .seed_rom_with_build(
+            host.id,
+            core_id,
+            "魂斗罗",
+            "nes",
+            "contra_qmr",
+            true,
+            "verified",
+            0x33,
+        )
+        .await;
+
+    let mut host_sockets = Vec::new();
+    for i in 0..3 {
+        let room = harness
+            .create_room(
+                &client,
+                &host_cookie,
+                json!({ "name": format!("空位房 {i}"), "romId": rom_id, "isPublic": true, "allowPlay": true }),
+            )
+            .await;
+        let code = room["code"].as_str().unwrap().to_string();
+        let mut ws = connect_ws(
+            &format!("{}/api/rooms/{code}/ws?clientId=h{i}", harness.ws_base_url),
+            Some(&host_cookie),
+        )
+        .await;
+        let _ = recv_ws_json(&mut ws).await;
+        host_sockets.push(ws);
+    }
+
+    // 1. Logged-in user calls quick-match 4 times without joining WS -> still holds at most 1 seat.
+    for _ in 0..4 {
+        let res = client
+            .post(format!("{}/api/rooms/quick-match", harness.base_url))
+            .header("Cookie", &attacker_cookie)
+            .header("X-Forwarded-For", "203.0.113.10")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let victim_res = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("Cookie", &victim_cookie)
+        .header("X-Forwarded-For", "198.51.100.20")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        victim_res.status(),
+        StatusCode::OK,
+        "innocent victim must still find a vacant room"
+    );
+
+    // Release user reservations before testing guest rotation across the same 3 rooms.
+    harness
+        .state
+        .room_hub()
+        .release_p2_reservation_for_holder(&format!("u:{}", _attacker.id));
+    harness
+        .state
+        .room_hub()
+        .release_p2_reservation_for_holder(&format!("u:{}", _victim.id));
+
+    // 2. Guest rotating arbitrary identifiers from the same IP holds at most 1 seat.
+    for i in 0..4 {
+        let res = client
+            .post(format!("{}/api/rooms/quick-match", harness.base_url))
+            .header("X-Forwarded-For", "203.0.113.55")
+            .header("X-Guest-Id", format!("fake-guest-{i}"))
+            .header("Cookie", format!("guest_id=fake-{i}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let guest_victim = client
+        .post(format!("{}/api/rooms/quick-match", harness.base_url))
+        .header("X-Forwarded-For", "198.51.100.77")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_victim.status(), StatusCode::OK);
+
+    // 3. Exceeding 10 quick-match requests/min from same IP returns 429 rate_limited + Retry-After.
+    let mut got_429 = false;
+    for _ in 0..12 {
+        let res = client
+            .post(format!("{}/api/rooms/quick-match", harness.base_url))
+            .header("X-Forwarded-For", "203.0.113.88")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert!(res.headers().contains_key(http::header::RETRY_AFTER));
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["code"], "rate_limited");
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "quick-match must rate-limit repeated callers");
+
+    for mut ws in host_sockets {
+        let _ = ws.close(None).await;
+    }
+    harness.cleanup().await;
+}
+
+#[tokio::test]
+async fn rom_turned_private_closes_public_and_non_owner_rooms_and_redacts_join_title() {
+    let harness = TestHarness::start(60, false).await;
+    harness.set_setting("guestPlayEnabled", "1").await;
+    let client = reqwest::Client::new();
+
+    let (alice, alice_cookie) = harness.create_user_with_cookie("priv_alice", "user").await;
+    let (_bob, bob_cookie) = harness.create_user_with_cookie("priv_bob", "user").await;
+    let (_charlie, charlie_cookie) = harness
+        .create_user_with_cookie("priv_charlie", "user")
+        .await;
+    let core_id = harness.seed_core_artifact("fceumm", "2024.10", '2').await;
+    let (rom_id, _) = harness
+        .seed_rom_with_build(
+            alice.id,
+            core_id,
+            "Alice Secret Title",
+            "nes",
+            "alice_secret",
+            true,
+            "verified",
+            0x44,
+        )
+        .await;
+
+    let owner_pub = harness
+        .create_room(
+            &client,
+            &alice_cookie,
+            json!({ "name": "OwnerPub", "romId": rom_id, "isPublic": true, "allowPlay": true }),
+        )
+        .await;
+    let owner_priv = harness
+        .create_room(
+            &client,
+            &alice_cookie,
+            json!({ "name": "OwnerPriv", "romId": rom_id, "isPublic": false, "allowPlay": true }),
+        )
+        .await;
+    let bob_pub = harness
+        .create_room(
+            &client,
+            &bob_cookie,
+            json!({ "name": "BobPub", "romId": rom_id, "isPublic": true, "allowPlay": true }),
+        )
+        .await;
+    let bob_priv = harness
+        .create_room(
+            &client,
+            &bob_cookie,
+            json!({ "name": "BobPriv", "romId": rom_id, "isPublic": false, "allowPlay": true }),
+        )
+        .await;
+
+    let owner_pub_code = owner_pub["code"].as_str().unwrap().to_string();
+    let owner_priv_code = owner_priv["code"].as_str().unwrap().to_string();
+    let bob_pub_code = bob_pub["code"].as_str().unwrap().to_string();
+    let bob_priv_code = bob_priv["code"].as_str().unwrap().to_string();
+
+    let mut bob_pub_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{bob_pub_code}/ws?clientId=bp",
+            harness.ws_base_url
+        ),
+        Some(&bob_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut bob_pub_ws).await;
+
+    // Alice turns the game private.
+    let patch_res = client
+        .patch(format!("{}/api/roms/{rom_id}", harness.base_url))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "isPublic": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+
+    // Bob's live WS on the now-private ROM receives 4004 room-closed.
+    expect_ws_close_code(&mut bob_pub_ws, close_code::ROOM_CLOSED).await;
+
+    // Public rooms and non-owner rooms are closed in DB; owner's private room stays open.
+    for closed_code in [&owner_pub_code, &bob_pub_code, &bob_priv_code] {
+        let status: i16 = sqlx::query_scalar("SELECT status FROM rooms WHERE code = $1")
+            .bind(closed_code)
+            .fetch_one(&harness.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, 0, "room {closed_code} must be closed");
+
+        let join_res = client
+            .post(format!("{}/api/rooms/{closed_code}/join", harness.base_url))
+            .header("Cookie", &charlie_cookie)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(join_res.status(), StatusCode::GONE);
+        let text = join_res.text().await.unwrap();
+        assert!(!text.contains("Alice Secret Title"));
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["code"], "room_closed");
+    }
+
+    let owner_priv_status: i16 = sqlx::query_scalar("SELECT status FROM rooms WHERE code = $1")
+        .bind(&owner_priv_code)
+        .fetch_one(&harness.pool)
+        .await
+        .unwrap();
+    assert_eq!(owner_priv_status, 1, "owner's own private room stays open");
+
+    // Non-owner joining owner's private room does not see the private game title.
+    let (charlie_room, _) = harness
+        .join_ticket(&client, &owner_priv_code, Some(&charlie_cookie), json!({}))
+        .await;
+    assert_eq!(charlie_room["romTitle"], "好友邀你一起玩");
+
+    // Owner still sees real title.
+    let (alice_room, _) = harness
+        .join_ticket(&client, &owner_priv_code, Some(&alice_cookie), json!({}))
+        .await;
+    assert_eq!(alice_room["romTitle"], "Alice Secret Title");
+
+    // Even if a non-owner room row is somehow left open in DB, join refuses to issue ticket or leak title.
+    sqlx::query("UPDATE rooms SET status = 1, closed_at = NULL WHERE code = $1")
+        .bind(&bob_pub_code)
+        .execute(&harness.pool)
+        .await
+        .unwrap();
+    let forced_join = client
+        .post(format!(
+            "{}/api/rooms/{bob_pub_code}/join",
+            harness.base_url
+        ))
+        .header("Cookie", &charlie_cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forced_join.status(), StatusCode::GONE);
+    let forced_text = forced_join.text().await.unwrap();
+    assert!(!forced_text.contains("Alice Secret Title"));
+
+    harness.cleanup().await;
+}
+
+#[tokio::test]
+async fn ws_oversized_text_binary_and_flood_return_4008_close_code() {
+    let harness = TestHarness::start(60, false).await;
+    harness.set_setting("guestPlayEnabled", "1").await;
+    let client = reqwest::Client::new();
+
+    let (host, host_cookie) = harness.create_user_with_cookie("ws4008_h", "user").await;
+    let core_id = harness.seed_core_artifact("fceumm", "2024.10", '3').await;
+    let (rom_id, _) = harness
+        .seed_rom_with_build(
+            host.id,
+            core_id,
+            "WS Limit Game",
+            "nes",
+            "wslimit",
+            true,
+            "verified",
+            0x55,
+        )
+        .await;
+    let room = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "WS4008", "romId": rom_id, "isPublic": true, "allowPlay": true }),
+        )
+        .await;
+    let code = room["code"].as_str().unwrap().to_string();
+
+    // 1. 80 KiB text payload -> Close(4008)
+    let (_, t1) = harness.join_ticket(&client, &code, None, json!({})).await;
+    let mut ws1 = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=bigtxt&ticket={t1}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let _ = recv_ws_json(&mut ws1).await;
+    let big_txt = format!(r#"{{"type":"chat","text":"{}"}}"#, "A".repeat(80_000));
+    let _ = ws1.send(tungstenite::Message::Text(big_txt.into())).await;
+    expect_ws_close_code(&mut ws1, close_code::RATE_LIMITED).await;
+
+    // 2. 80 KiB binary payload -> Close(4008)
+    let (_, t2) = harness.join_ticket(&client, &code, None, json!({})).await;
+    let mut ws2 = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=bigbin&ticket={t2}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let _ = recv_ws_json(&mut ws2).await;
+    let _ = ws2
+        .send(tungstenite::Message::Binary(vec![0u8; 80_000].into()))
+        .await;
+    expect_ws_close_code(&mut ws2, close_code::RATE_LIMITED).await;
+
+    // 3. 200 KiB text payload (> 128 KiB hard transport limit): must be rejected immediately
+    //    without buffering unbounded payload (either Close(4008) or transport abort).
+    let (_, t3) = harness.join_ticket(&client, &code, None, json!({})).await;
+    let mut ws3 = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=hugetxt&ticket={t3}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let _ = recv_ws_json(&mut ws3).await;
+    let huge_txt = format!(r#"{{"type":"chat","text":"{}"}}"#, "B".repeat(200_000));
+    let _ = ws3.send(tungstenite::Message::Text(huge_txt.into())).await;
+    let huge_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws3.next().await {
+                Some(Ok(tungstenite::Message::Text(t))) => {
+                    assert!(!t.contains("BBB"), "huge payload must never be echoed");
+                }
+                Some(Ok(tungstenite::Message::Ping(_))) => continue,
+                Some(Ok(tungstenite::Message::Close(Some(cf)))) => {
+                    assert_eq!(u16::from(cf.code), close_code::RATE_LIMITED);
+                    return;
+                }
+                Some(Ok(tungstenite::Message::Close(None))) | Some(Err(_)) | None => return,
+                other => panic!("unexpected frame after 200 KiB payload: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        huge_res.is_ok(),
+        "server must reject 200 KiB payload promptly"
+    );
+
+    // 4. 60-message flood -> Close(4008)
+    let (_, t4) = harness.join_ticket(&client, &code, None, json!({})).await;
+    let mut ws4 = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=flood&ticket={t4}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let _ = recv_ws_json(&mut ws4).await;
+    for i in 0..60 {
+        let _ = ws4
+            .send(tungstenite::Message::Text(
+                json!({ "type": "chat", "text": format!("flood-{i}") })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+    }
+    expect_ws_close_code(&mut ws4, close_code::RATE_LIMITED).await;
+
     harness.cleanup().await;
 }

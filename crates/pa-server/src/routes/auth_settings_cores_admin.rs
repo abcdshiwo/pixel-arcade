@@ -148,9 +148,14 @@ fn is_valid_username(username: &str) -> bool {
 }
 
 fn is_reserved_username(username: &str) -> bool {
-    RESERVED_USERNAMES
-        .iter()
-        .any(|reserved| username.eq_ignore_ascii_case(reserved))
+    let lower = username.to_ascii_lowercase();
+    if RESERVED_USERNAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.split(['_', '-']).any(|segment| {
+        let stripped = segment.trim_end_matches(|c: char| c.is_ascii_digit());
+        !stripped.is_empty() && RESERVED_USERNAMES.contains(&stripped)
+    })
 }
 
 fn is_valid_password_len(password: &str, min_chars: usize, max_chars: usize) -> bool {
@@ -960,7 +965,7 @@ async fn serve_bios_handler(
             cache_control: "private, max-age=86400, must-revalidate",
             inline_filename: None,
             attachment: false,
-            allow_public_cdn: true,
+            allow_public_cdn: false,
             nosniff: false,
             extra_headers: vec![],
         },
@@ -1193,7 +1198,7 @@ async fn admin_patch_user_handler(
     let me = auth::require_admin(&state, &headers).await?;
     let id: i64 = raw_id
         .parse()
-        .map_err(|_| AppError::NotFound("not found".into()))?;
+        .map_err(|_| AppError::NotFound("用户不存在".into()))?;
 
     let parsed: Value = serde_json::from_slice(&body)
         .map_err(|_| AppError::BadRequest("没有可修改的字段".into()))?;
@@ -1329,19 +1334,38 @@ async fn admin_patch_user_handler(
     }) = updated
     else {
         let _ = tx.rollback().await;
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("用户不存在".into()));
     };
 
     let mut closed_room_codes: Vec<String> = Vec::new();
     if new_status == Some(0) {
-        sqlx::query(
-            "UPDATE roms SET status = 0, updated_at = NOW() WHERE user_id = $1 AND status = 1",
+        let removed_rom_ids: Vec<(i64,)> = sqlx::query_as(
+            "UPDATE roms SET status = 0, updated_at = NOW() WHERE user_id = $1 AND status = 1 RETURNING id",
         )
         .bind(id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        closed_room_codes = state.close_hosted_rooms_in_tx(&mut tx, id).await?;
+        let rom_ids: Vec<i64> = removed_rom_ids.into_iter().map(|(rid,)| rid).collect();
+        if !rom_ids.is_empty() {
+            let rom_closed_codes: Vec<(String,)> = sqlx::query_as(
+                "UPDATE rooms
+                 SET status = 0, closed_at = NOW(), updated_at = NOW()
+                 WHERE rom_id = ANY($1) AND status = 1 AND closed_at IS NULL
+                 RETURNING code",
+            )
+            .bind(&rom_ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            closed_room_codes.extend(rom_closed_codes.into_iter().map(|(c,)| c));
+        }
+        let hosted_codes = state.close_hosted_rooms_in_tx(&mut tx, id).await?;
+        for code in hosted_codes {
+            if !closed_room_codes.contains(&code) {
+                closed_room_codes.push(code);
+            }
+        }
     }
 
     tx.commit().await.map_err(map_sqlx_error)?;
@@ -1378,7 +1402,7 @@ async fn admin_reset_user_password_handler(
     auth::require_admin(&state, &headers).await?;
     let id: i64 = raw_id
         .parse()
-        .map_err(|_| AppError::NotFound("not found".into()))?;
+        .map_err(|_| AppError::NotFound("用户不存在".into()))?;
 
     let one_time_password = generate_one_time_password();
     let new_hash = pa_storage::hash_password(one_time_password.clone()).await?;
@@ -1418,7 +1442,7 @@ async fn admin_delete_user_handler(
     let me = auth::require_admin(&state, &headers).await?;
     let id: i64 = raw_id
         .parse()
-        .map_err(|_| AppError::NotFound("not found".into()))?;
+        .map_err(|_| AppError::NotFound("用户不存在".into()))?;
 
     if id == me.id {
         return Err(AppError::BadRequest("不能删除自己".into()));
@@ -1436,16 +1460,37 @@ async fn admin_delete_user_handler(
 
     if res.rows_affected() == 0 {
         let _ = tx.rollback().await;
-        return Err(AppError::NotFound("not found".into()));
+        return Err(AppError::NotFound("用户不存在".into()));
     }
 
-    sqlx::query("UPDATE roms SET status = 0, updated_at = NOW() WHERE user_id = $1 AND status = 1")
-        .bind(id)
-        .execute(&mut *tx)
+    let removed_rom_ids: Vec<(i64,)> = sqlx::query_as(
+        "UPDATE roms SET status = 0, updated_at = NOW() WHERE user_id = $1 AND status = 1 RETURNING id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let rom_ids: Vec<i64> = removed_rom_ids.into_iter().map(|(rid,)| rid).collect();
+    let mut closed_room_codes = Vec::new();
+    if !rom_ids.is_empty() {
+        let rom_closed_codes: Vec<(String,)> = sqlx::query_as(
+            "UPDATE rooms
+             SET status = 0, closed_at = NOW(), updated_at = NOW()
+             WHERE rom_id = ANY($1) AND status = 1 AND closed_at IS NULL
+             RETURNING code",
+        )
+        .bind(&rom_ids)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-
-    let closed_room_codes = state.close_hosted_rooms_in_tx(&mut tx, id).await?;
+        closed_room_codes.extend(rom_closed_codes.into_iter().map(|(c,)| c));
+    }
+    let hosted_codes = state.close_hosted_rooms_in_tx(&mut tx, id).await?;
+    for code in hosted_codes {
+        if !closed_room_codes.contains(&code) {
+            closed_room_codes.push(code);
+        }
+    }
 
     tx.commit().await.map_err(map_sqlx_error)?;
 

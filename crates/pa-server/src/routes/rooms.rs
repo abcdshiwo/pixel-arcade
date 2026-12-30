@@ -20,9 +20,9 @@ use pa_core::policy::{
 };
 use pa_core::titles::{LocalizedTitle, lookup_localized_title};
 use pa_netplay::{
-    AddPeerError, AddPeerOptions, HandleMessageOutcome, IpConnGuard, MAX_WS_MESSAGE_BYTES,
-    OutboundWs, PeerUser, RoomLiveSnapshot, TicketError, TokenBucket, WS_PING_INTERVAL,
-    WS_PONG_TIMEOUT, WS_SEND_TIMEOUT, close_code, generate_guest_id,
+    AddPeerError, AddPeerOptions, HandleMessageOutcome, IpConnGuard, MAX_WS_HARD_MESSAGE_BYTES,
+    MAX_WS_MESSAGE_BYTES, OutboundWs, PeerUser, RoomLiveSnapshot, TicketError, TokenBucket,
+    WS_PING_INTERVAL, WS_PONG_TIMEOUT, WS_SEND_TIMEOUT, close_code, generate_guest_id,
     hub::rejection_error_with_code,
 };
 use serde::{Deserialize, Serialize};
@@ -526,11 +526,14 @@ struct RoomLookupRow {
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct WsRoomRow {
     host_user_id: i64,
+    is_public: bool,
     allow_play: bool,
     password_version: i32,
     closed_at: Option<DateTime<Utc>>,
     status: i16,
     updated_at: DateTime<Utc>,
+    rom_user_id: i64,
+    rom_is_public: bool,
     rom_status: i16,
     host_status: i16,
 }
@@ -904,6 +907,7 @@ fn parse_quick_match_body(body: &Bytes) -> RoomResult<ParsedQuickMatch> {
 
 async fn quick_match_room(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     body: Bytes,
 ) -> RoomResult<Json<QuickMatchResponse>> {
@@ -926,8 +930,25 @@ async fn quick_match_room(
         ));
     }
 
-    let filter = parse_quick_match_body(&body)?;
+    let my_user_id = me.as_ref().map(|u| u.id);
+    let client_ip = state.client_ip(&headers, peer_ip);
     let hub = state.room_hub();
+    if let Err(retry_after_secs) = hub.check_quick_match_quota(&client_ip, my_user_id) {
+        return Err(RoomApiError::rate_limited(
+            retry_after_secs,
+            "rate_limited",
+            "快速匹配过于频繁，请稍后再试",
+        ));
+    }
+
+    let filter = parse_quick_match_body(&body)?;
+    // Tie guest reservations to client IP (never a rotatable ticket/guest_id) so a guest cannot
+    // exhaust all vacant seats by repeatedly matching with fresh identifiers.
+    let holder_key = match my_user_id {
+        Some(uid) => format!("u:{uid}"),
+        None => format!("ip:{client_ip}"),
+    };
+    hub.release_p2_reservation_for_holder(&holder_key);
     let now_instant = Instant::now();
     // Query candidate rooms directly from RoomHub so older live rooms are never hidden
     // behind a LIMIT 100 slice of stale offline rooms in PostgreSQL.
@@ -962,7 +983,6 @@ async fn quick_match_room(
         .await
         .map_err(map_sqlx_error)?;
 
-    let my_user_id = me.as_ref().map(|u| u.id);
     for row in rows {
         if my_user_id == Some(row.host_user_id) {
             continue;
@@ -972,7 +992,8 @@ async fn quick_match_room(
             continue;
         }
         // Atomically reserve the P2 seat for 15s; on race loss try the next candidate room.
-        if let Some(reserve_token) = hub.try_reserve_p2_seat(&row.code, my_user_id, Instant::now())
+        if let Some(reserve_token) =
+            hub.try_reserve_p2_seat_for_holder(&row.code, my_user_id, &holder_key, Instant::now())
         {
             let guest_id = if my_user_id.is_none() {
                 Some(generate_guest_id())
@@ -1330,6 +1351,20 @@ async fn join_room(
         ));
     }
 
+    let is_rom_owner_or_admin = me
+        .as_ref()
+        .is_some_and(|u| u.id == row.rom_user_id || u.role == "admin");
+    if !row.rom_is_public
+        && !is_rom_owner_or_admin
+        && (row.is_public || row.host_user_id != row.rom_user_id)
+    {
+        return Err(RoomApiError::coded(
+            StatusCode::GONE,
+            "room_closed",
+            "房间已关闭",
+        ));
+    }
+
     let is_host_or_admin = me
         .as_ref()
         .is_some_and(|u| u.id == row.host_user_id || u.role == "admin");
@@ -1375,9 +1410,14 @@ async fn join_room(
         Utc::now().timestamp(),
     );
     let snapshot = state.room_hub().room_snapshot(&code, row.allow_play);
+    let rom_is_public = row.rom_is_public;
+    let mut room_resp = row.into_response(None, snapshot, is_host_or_admin);
+    if !is_rom_owner_or_admin && !rom_is_public {
+        room_resp.rom_title = "好友邀你一起玩".to_string();
+    }
 
     Ok(Json(JoinRoomResponse {
-        room: row.into_response(None, snapshot, is_host_or_admin),
+        room: room_resp,
         ticket,
     }))
 }
@@ -1693,13 +1733,55 @@ async fn room_ws(
     let client_id = query.client_id;
     let ticket = query.ticket;
     Ok(ws
-        .max_message_size(MAX_WS_MESSAGE_BYTES)
-        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .max_message_size(MAX_WS_HARD_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_HARD_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
             handle_room_ws(
                 socket, state, code, me, client_id, ticket, client_ip, ip_guard,
             )
         }))
+}
+
+async fn send_ws_error_and_close_split(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    reason: &str,
+    code: &str,
+    ws_close_code: u16,
+) {
+    let payload = rejection_error_with_code(reason, code);
+    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(payload.into()))).await;
+    let _ = tokio::time::timeout(
+        WS_SEND_TIMEOUT,
+        ws_tx.send(Message::Close(Some(CloseFrame {
+            code: ws_close_code,
+            reason: reason.to_string().into(),
+        }))),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), ws_tx.flush()).await;
+    // Briefly drain already-buffered inbound frames so closing the TCP socket on Windows
+    // does not emit a RST that discards the just-sent Close(4008) frame before the client reads it.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut drained = 0usize;
+    while drained < 256 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, ws_rx.next()).await {
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            Ok(Some(Ok(_))) => drained += 1,
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(200), ws_tx.close()).await;
+}
+
+fn is_ws_message_too_large_error(err: &axum::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("message too long")
+        || msg.contains("space limit exceeded")
+        || msg.contains("frame too large")
 }
 
 async fn send_ws_error_and_close(
@@ -1718,6 +1800,7 @@ async fn send_ws_error_and_close(
         }))),
     )
     .await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), socket.flush()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1736,8 +1819,10 @@ async fn handle_room_ws(
 
     let room_row: Result<Option<WsRoomRow>, sqlx::Error> = sqlx::query_as(
         r#"
-        SELECT r.host_user_id, r.allow_play, r.password_version, r.closed_at,
-               r.status, r.updated_at, rom.status AS rom_status, u.status AS host_status
+        SELECT r.host_user_id, r.is_public, r.allow_play, r.password_version, r.closed_at,
+               r.status, r.updated_at, rom.user_id AS rom_user_id,
+               rom.is_public AS rom_is_public, rom.status AS rom_status,
+               u.status AS host_status
         FROM rooms r
         INNER JOIN roms rom ON rom.id = r.rom_id
         INNER JOIN users u ON u.id = r.host_user_id
@@ -1776,7 +1861,16 @@ async fn handle_room_ws(
         }
     };
 
-    if room.status != 1 || room.closed_at.is_some() || room.rom_status != 1 || room.host_status != 1
+    let is_rom_owner_or_admin = me
+        .as_ref()
+        .is_some_and(|u| u.id == room.rom_user_id || u.role == "admin");
+    if room.status != 1
+        || room.closed_at.is_some()
+        || room.rom_status != 1
+        || room.host_status != 1
+        || (!room.rom_is_public
+            && !is_rom_owner_or_admin
+            && (room.is_public || room.host_user_id != room.rom_user_id))
     {
         send_ws_error_and_close(
             &mut socket,
@@ -1987,6 +2081,7 @@ async fn handle_room_ws(
                         reason: "room-closed".into(),
                     }))),
                 ).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), ws_tx.flush()).await;
                 break;
             }
             notice = &mut peer_ch.close_rx => {
@@ -2001,6 +2096,7 @@ async fn handle_room_ws(
                             reason: n.reason.into(),
                         }))),
                     ).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), ws_tx.flush()).await;
                 }
                 break;
             }
@@ -2030,27 +2126,25 @@ async fn handle_room_ws(
                     Some(Ok(Message::Text(t))) => {
                         last_activity = Instant::now();
                         if t.len() > MAX_WS_MESSAGE_BYTES {
-                            let err = rejection_error_with_code("message-too-large", "payload_too_large");
-                            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(err.into()))).await;
-                            let _ = tokio::time::timeout(
-                                WS_SEND_TIMEOUT,
-                                ws_tx.send(Message::Close(Some(CloseFrame {
-                                    code: close_code::RATE_LIMITED,
-                                    reason: "message-too-large".into(),
-                                }))),
-                            ).await;
+                            send_ws_error_and_close_split(
+                                &mut ws_tx,
+                                &mut ws_rx,
+                                "message-too-large",
+                                "payload_too_large",
+                                close_code::RATE_LIMITED,
+                            )
+                            .await;
                             break;
                         }
                         if msg_limiter.try_consume().is_err() {
-                            let err = rejection_error_with_code("rate-limited", "rate_limited");
-                            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(err.into()))).await;
-                            let _ = tokio::time::timeout(
-                                WS_SEND_TIMEOUT,
-                                ws_tx.send(Message::Close(Some(CloseFrame {
-                                    code: close_code::RATE_LIMITED,
-                                    reason: "rate-limited".into(),
-                                }))),
-                            ).await;
+                            send_ws_error_and_close_split(
+                                &mut ws_tx,
+                                &mut ws_rx,
+                                "rate-limited",
+                                "rate_limited",
+                                close_code::RATE_LIMITED,
+                            )
+                            .await;
                             break;
                         }
                         if state.room_hub().handle_client_text(&code, &peer_id, &t)
@@ -2059,10 +2153,37 @@ async fn handle_room_ws(
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) | Some(Ok(Message::Binary(_))) => {
+                    Some(Ok(Message::Binary(b))) => {
+                        last_activity = Instant::now();
+                        if b.len() > MAX_WS_MESSAGE_BYTES {
+                            send_ws_error_and_close_split(
+                                &mut ws_tx,
+                                &mut ws_rx,
+                                "message-too-large",
+                                "payload_too_large",
+                                close_code::RATE_LIMITED,
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) => {
                         last_activity = Instant::now();
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    Some(Err(err)) => {
+                        if is_ws_message_too_large_error(&err) {
+                            send_ws_error_and_close_split(
+                                &mut ws_tx,
+                                &mut ws_rx,
+                                "message-too-large",
+                                "payload_too_large",
+                                close_code::RATE_LIMITED,
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
                         break;
                     }
                 }

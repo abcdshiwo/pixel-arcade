@@ -1138,7 +1138,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
         json!({ "ok": true })
     );
 
-    // Deleting an already-deleted user returns 404 {"error": "not found"}
+    // Deleting an already-deleted user returns 404 {"error": "用户不存在", "code": "not_found"}
     let del_again = admin_client
         .delete(format!("{}/api/admin/users/{alice_id}", h.base_url))
         .send()
@@ -1147,7 +1147,7 @@ async fn admin_user_quota_role_management_and_immediate_ban_eviction() {
     assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         del_again.json::<Value>().await.unwrap(),
-        json!({ "error": "not found", "code": "not_found" })
+        json!({ "error": "用户不存在", "code": "not_found" })
     );
 
     // Alice's cached session is IMMEDIATELY invalidated!
@@ -1548,5 +1548,329 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
         .unwrap();
     assert_eq!(bob_login_again.status(), StatusCode::OK);
 
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn reserved_usernames_block_impersonation_without_breaking_existing_login() {
+    let h = TestHarness::spawn_with_config(|cfg| {
+        cfg.rate_limit_auth_per_min = 120;
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    for name in [
+        "admin_official",
+        "Admin1",
+        "official_staff",
+        "system_notice",
+        "my-admin-2",
+        "support99",
+        "root-0",
+        "moderator_1",
+        "ADMIN",
+        "test_official2",
+    ] {
+        let res = client
+            .post(format!("{}/api/auth/register", h.base_url))
+            .json(&json!({ "username": name, "password": "SafePassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected reserved impersonation username '{name}' to be rejected"
+        );
+    }
+
+    // Legitimate words that merely contain reserved substrings remain registerable.
+    for name in ["badminton", "systematic", "alice_123"] {
+        let res = client
+            .post(format!("{}/api/auth/register", h.base_url))
+            .json(&json!({ "username": name, "password": "SafePassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "expected normal username '{name}' to be allowed"
+        );
+    }
+
+    // Pre-existing users with reserved-like names MUST still be able to log in.
+    let pw_hash = pa_storage::hash_password("LegacyPass123!".to_string())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (username, password_hash, role, status) VALUES ('Admin1', $1, 'user', 1)",
+    )
+    .bind(&pw_hash)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let login_res = client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "Admin1", "password": "LegacyPass123!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+
+    // Default unauthenticated & forbidden responses MUST use Chinese text.
+    let unauth = client
+        .get(format!("{}/api/admin/stats", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let unauth_json: Value = unauth.json().await.unwrap();
+    assert_eq!(unauth_json["code"], "unauthorized");
+    assert_eq!(unauth_json["error"], "请先登录");
+
+    let alice_client = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let _ = alice_client
+        .post(format!("{}/api/auth/login", h.base_url))
+        .json(&json!({ "username": "alice_123", "password": "SafePassword123!" }))
+        .send()
+        .await
+        .unwrap();
+    let forbid = alice_client
+        .get(format!("{}/api/admin/stats", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid.status(), StatusCode::FORBIDDEN);
+    let forbid_json: Value = forbid.json().await.unwrap();
+    assert_eq!(forbid_json["code"], "forbidden");
+    assert_eq!(forbid_json["error"], "无权访问");
+
+    // StorageError::Conflict / NotFound / ASCII Validation must never leak English or object keys.
+    let conflict_err = pa_server::error::AppError::from(pa_storage::StorageError::Conflict(
+        "existing S3 CAS blob sha256/ab/abcdef has unexpected size 999 (expected 13)".into(),
+    ));
+    let (st, _, bytes) = {
+        use axum::response::IntoResponse;
+        use http_body_util::BodyExt;
+        let resp = conflict_err.into_response();
+        let st = resp.status();
+        let hdrs = resp.headers().clone();
+        let b = resp.into_body().collect().await.unwrap().to_bytes();
+        (st, hdrs, b)
+    };
+    assert_eq!(st, StatusCode::CONFLICT);
+    let conflict_json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(conflict_json["code"], "conflict");
+    let err_msg = conflict_json["error"].as_str().unwrap();
+    assert!(!err_msg.contains("S3"));
+    assert!(!err_msg.contains("sha256"));
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn bios_and_private_blobs_never_use_public_cdn_redirect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CdnSpyBlobStore {
+        inner: Arc<dyn BlobStore>,
+        bios_used_public_cdn: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for CdnSpyBlobStore {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        async fn put_cas_stream(
+            &self,
+            stream: pa_storage::ByteStream,
+            max_bytes: u64,
+            content_type: Option<&str>,
+        ) -> Result<pa_storage::StoredCasBlob, pa_storage::StorageError> {
+            self.inner
+                .put_cas_stream(stream, max_bytes, content_type)
+                .await
+        }
+
+        async fn put_keyed_bytes(
+            &self,
+            key: &str,
+            bytes: axum::body::Bytes,
+            content_type: Option<&str>,
+        ) -> Result<u64, pa_storage::StorageError> {
+            self.inner.put_keyed_bytes(key, bytes, content_type).await
+        }
+
+        async fn get_keyed_bytes(
+            &self,
+            key: &str,
+        ) -> Result<Option<axum::body::Bytes>, pa_storage::StorageError> {
+            self.inner.get_keyed_bytes(key).await
+        }
+
+        async fn key_exists(&self, key: &str) -> Result<bool, pa_storage::StorageError> {
+            self.inner.key_exists(key).await
+        }
+
+        async fn put_cas_bytes(
+            &self,
+            bytes: axum::body::Bytes,
+            expected_sha256: Option<&str>,
+            content_type: Option<&str>,
+        ) -> Result<pa_storage::StoredCasBlob, pa_storage::StorageError> {
+            self.inner
+                .put_cas_bytes(bytes, expected_sha256, content_type)
+                .await
+        }
+
+        async fn open_range(
+            &self,
+            key: &str,
+            range_header: Option<&str>,
+        ) -> Result<pa_storage::RangeSlice, pa_storage::StorageError> {
+            self.inner.open_range(key, range_header).await
+        }
+
+        async fn delete_key(&self, key: &str) -> Result<(), pa_storage::StorageError> {
+            self.inner.delete_key(key).await
+        }
+
+        fn redirect_download_url(
+            &self,
+            _key: &str,
+            _filename: Option<&str>,
+            _attachment: bool,
+            allow_public_cdn: bool,
+            _response_content_type: Option<&str>,
+        ) -> Result<Option<String>, pa_storage::StorageError> {
+            if allow_public_cdn {
+                self.bios_used_public_cdn.store(true, Ordering::SeqCst);
+                return Ok(Some("https://cdn.example.com/leaked-bios".into()));
+            }
+            Ok(None)
+        }
+    }
+
+    let h = TestHarness::spawn_with_config(|cfg| {
+        cfg.rate_limit_auth_per_min = 120;
+    })
+    .await;
+    let spy = Arc::new(CdnSpyBlobStore {
+        inner: h.state.blob_store().clone(),
+        bios_used_public_cdn: AtomicBool::new(false),
+    });
+    let spy_dyn: Arc<dyn BlobStore> = spy.clone();
+    let spy_state = AppState::new(h.state.config().clone(), h.pool.clone(), spy_dyn);
+    let app = pa_server::build_app(spy_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Seed BIOS asset and core artifact pointing to it.
+    let bios_bytes = axum::body::Bytes::from_static(b"fake-bios-payload");
+    let stored = h
+        .state
+        .blob_store()
+        .put_cas_bytes(bios_bytes, None, Some("application/octet-stream"))
+        .await
+        .unwrap();
+    let asset = pa_storage::ensure_asset_record(
+        &h.pool,
+        "bios",
+        "local",
+        &stored.key,
+        Some("application/octet-stream"),
+        stored.size as i64,
+        &stored.sha256,
+    )
+    .await
+    .unwrap();
+    let asset_id = asset.id;
+    let fp = "a".repeat(64);
+    let prov = json!({
+        "bios": {
+            "members": [{
+                "fileName": "test.bios",
+                "sha256": stored.sha256,
+                "assetId": asset_id
+            }]
+        }
+    });
+    sqlx::query(
+        "INSERT INTO core_artifacts (core_name, display_version, artifact_fingerprint, js_asset_id, js_sha256, wasm_asset_id, wasm_sha256, provenance_json)
+         VALUES ('testcore', '1.0', $1, $2, $3, $2, $4, $5)",
+    )
+    .bind(&fp)
+    .bind(asset_id)
+    .bind("b".repeat(64))
+    .bind("c".repeat(64))
+    .bind(&prov)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    // Enable guest play so unauthenticated request reaches serve_blob_asset.
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('guestPlayEnabled', '1')
+         ON CONFLICT (key) DO UPDATE SET value = '1'",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!(
+            "http://{addr}/api/bios/{fp}/{}/test.bios",
+            stored.sha256
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        !spy.bios_used_public_cdn.load(Ordering::SeqCst),
+        "BIOS endpoint MUST NEVER pass allow_public_cdn=true"
+    );
+
+    // Defense-in-depth in blob_http: private/no-store cache_control always disables public CDN.
+    let priv_resp = pa_server::blob_http::serve_blob_asset(
+        spy.as_ref(),
+        &http::HeaderMap::new(),
+        pa_server::blob_http::ServeBlobOptions {
+            key: &stored.key,
+            content_type: "application/octet-stream",
+            etag_sha256: Some(&stored.sha256),
+            cache_control: "private, no-store",
+            inline_filename: None,
+            attachment: false,
+            allow_public_cdn: true,
+            nosniff: true,
+            extra_headers: vec![],
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(priv_resp.status(), StatusCode::OK);
+    assert!(!spy.bios_used_public_cdn.load(Ordering::SeqCst));
+
+    task.abort();
     h.cleanup().await;
 }

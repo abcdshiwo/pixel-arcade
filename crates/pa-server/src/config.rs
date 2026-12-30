@@ -404,15 +404,34 @@ impl ServerConfig {
 
     /// Checks whether an HTTP `Origin` header is allowed against `PUBLIC_ORIGIN`,
     /// `ALLOWED_ORIGINS`, or the validated request `Host` header.
+    ///
+    /// When `PUBLIC_ORIGIN` is configured, scheme/host/port must match it (or an explicit
+    /// `ALLOWED_ORIGINS` entry) exactly; same-host origins with a mismatched scheme or port
+    /// are rejected so protocol downgrade requests (e.g. `http://` vs `https://`) cannot
+    /// bypass the check via the `Host` fallback.
+    ///
+    /// When `PUBLIC_ORIGIN` is NOT configured, the `Host` fallback deliberately does not
+    /// enforce scheme equality: behind a TLS-terminating reverse proxy without `PUBLIC_ORIGIN`
+    /// the server only observes plain HTTP locally, so forcing scheme equality there would
+    /// break legitimate HTTPS browser requests.
     pub fn is_allowed_origin(&self, raw_origin: &str, host_header: Option<&str>) -> bool {
         let Ok(parsed_origin) = parse_origin("Origin", raw_origin.trim()) else {
             return false;
         };
 
-        if let Some(public_origin) = &self.public_origin
-            && parsed_origin == *public_origin
-        {
-            return true;
+        if let Some(public_origin) = &self.public_origin {
+            if parsed_origin == *public_origin {
+                return true;
+            }
+            if let (Ok(origin_url), Ok(public_url)) =
+                (Url::parse(&parsed_origin), Url::parse(public_origin))
+                && origin_url
+                    .host_str()
+                    .zip(public_url.host_str())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return self.allowed_origins.iter().any(|o| o == &parsed_origin);
+            }
         }
 
         if self.allowed_origins.iter().any(|o| o == &parsed_origin) {
@@ -884,5 +903,32 @@ mod tests {
             "https://arcade.example.com:8443",
             Some("arcade.example.com")
         ));
+        // When PUBLIC_ORIGIN is set, same-host scheme downgrade MUST be rejected.
+        assert!(!cfg.is_allowed_origin("http://arcade.example.com", Some("arcade.example.com")));
+        assert!(!cfg.is_allowed_origin("http://arcade.example.com", Some("127.0.0.1:3000")));
+        assert!(!cfg.is_allowed_origin(
+            "http://arcade.example.com:8080",
+            Some("arcade.example.com:8080")
+        ));
+
+        let http_public_cfg = ServerConfig::from_map(&HashMap::from([(
+            "PUBLIC_ORIGIN".into(),
+            "http://127.0.0.1:3000".into(),
+        )]))
+        .unwrap();
+        assert!(http_public_cfg.is_allowed_origin("http://127.0.0.1:3000", Some("127.0.0.1:3000")));
+        assert!(
+            !http_public_cfg.is_allowed_origin("https://127.0.0.1:3000", Some("127.0.0.1:3000"))
+        );
+
+        // When PUBLIC_ORIGIN is NOT configured, Host fallback keeps allowing both schemes
+        // so TLS-terminating reverse proxies without PUBLIC_ORIGIN are not broken.
+        let no_public_cfg = ServerConfig::default();
+        assert!(
+            no_public_cfg.is_allowed_origin("https://play.example.com", Some("play.example.com"))
+        );
+        assert!(
+            no_public_cfg.is_allowed_origin("http://play.example.com", Some("play.example.com"))
+        );
     }
 }

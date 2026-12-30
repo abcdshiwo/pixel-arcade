@@ -998,7 +998,7 @@ async fn enforces_auth_validation_permissions_conflicts_and_size_limits() {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             res.json::<Value>().await.unwrap(),
-            json!({ "error": "unauthorized", "code": "unauthorized" })
+            json!({ "error": "请先登录", "code": "unauthorized" })
         );
     }
 

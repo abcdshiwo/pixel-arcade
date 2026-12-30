@@ -306,15 +306,28 @@ impl From<StorageError> for AppError {
                 let mb = (max_bytes as f64 / (1024.0 * 1024.0)).round().max(1.0) as u64;
                 Self::PayloadTooLarge(format!("文件超过 {mb}MB"))
             }
-            StorageError::NotFound(msg) => Self::NotFound(msg),
+            StorageError::NotFound(msg) => {
+                tracing::warn!(error = %msg, "storage object not found");
+                Self::NotFound("文件不存在".into())
+            }
             StorageError::RangeNotSatisfiable { total_size } => {
                 Self::RangeNotSatisfiable { total_size }
             }
             StorageError::HashMismatch { .. } => {
                 Self::Conflict("文件哈希校验失败，请重新上传".into())
             }
-            StorageError::Conflict(msg) => Self::Conflict(msg),
-            StorageError::Validation(msg) => Self::BadRequest(msg),
+            StorageError::Conflict(msg) => {
+                tracing::warn!(error = %msg, "storage conflict");
+                Self::Conflict("文件存储发生冲突，请稍后重试".into())
+            }
+            StorageError::Validation(msg) => {
+                if msg.is_ascii() {
+                    tracing::warn!(error = %msg, "storage validation error");
+                    Self::BadRequest("请求参数不合法".into())
+                } else {
+                    Self::BadRequest(msg)
+                }
+            }
             StorageError::Database(e) => map_sqlx_error(e),
             StorageError::Io(e) => Self::Internal(format!("storage I/O error: {e}")),
             StorageError::Http(e) => Self::Internal(format!("object storage HTTP error: {e}")),

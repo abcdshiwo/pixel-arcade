@@ -26,6 +26,10 @@ pub const CHANNEL_CAPACITY: usize = 256;
 pub const MAX_PEERS_PER_ROOM: usize = 8;
 pub const MAX_CONNECTIONS_PER_IP: usize = 20;
 pub const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
+/// Hard transport-level frame/message cap slightly above `MAX_WS_MESSAGE_BYTES` (128 KiB) so
+/// moderately oversized payloads reach the application handler and receive an explicit Close(4008),
+/// while multi-megabyte payloads are still dropped at the WebSocket layer to prevent OOM attacks.
+pub const MAX_WS_HARD_MESSAGE_BYTES: usize = 128 * 1024;
 pub const P2_RESERVATION_TTL: Duration = Duration::from_secs(15);
 pub const HOST_OFFLINE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -201,6 +205,7 @@ enum OutboundDelivery {
 struct P2Reservation {
     token: String,
     user_id: Option<i64>,
+    holder_key: Option<String>,
     expires_at: Instant,
 }
 
@@ -308,14 +313,20 @@ impl RoomState {
         self.peers.iter().any(|p| p.is_host)
     }
 
-    fn prune_expired_reservation(&mut self, now: Instant) {
+    fn take_expired_reservation(&mut self, now: Instant) -> Option<P2Reservation> {
         if self
             .p2_reservation
             .as_ref()
             .is_some_and(|r| r.is_expired(now))
         {
-            self.p2_reservation = None;
+            self.p2_reservation.take()
+        } else {
+            None
         }
+    }
+
+    fn prune_expired_reservation(&mut self, now: Instant) {
+        let _ = self.take_expired_reservation(now);
     }
 
     fn has_active_p2_reservation(&self, now: Instant) -> bool {
@@ -795,10 +806,14 @@ impl Drop for IpConnGuard {
 struct RoomHubInner {
     rooms: DashMap<String, RoomState>,
     ip_connections: Arc<DashMap<String, usize>>,
+    active_reservations: DashMap<String, (String, String)>,
+    reservation_lock: Mutex<()>,
     tickets: RoomTicketService,
     turn_ip_limiter: KeyedLimiter,
     turn_subject_limiter: KeyedLimiter,
     create_room_limiter: KeyedLimiter,
+    quick_match_ip_limiter: KeyedLimiter,
+    quick_match_user_limiter: KeyedLimiter,
     max_peers_per_room: usize,
     max_connections_per_ip: usize,
 }
@@ -824,10 +839,14 @@ impl RoomHub {
             inner: Arc::new(RoomHubInner {
                 rooms: DashMap::new(),
                 ip_connections: Arc::new(DashMap::new()),
+                active_reservations: DashMap::new(),
+                reservation_lock: Mutex::new(()),
                 tickets: RoomTicketService::new(),
                 turn_ip_limiter: KeyedLimiter::per_minute(10, 10),
                 turn_subject_limiter: KeyedLimiter::per_minute(10, 10),
                 create_room_limiter: KeyedLimiter::per_minute(15, 15),
+                quick_match_ip_limiter: KeyedLimiter::per_minute(10, 10),
+                quick_match_user_limiter: KeyedLimiter::per_minute(10, 10),
                 max_peers_per_room: max_peers_per_room.max(2),
                 max_connections_per_ip: max_connections_per_ip.max(1),
             }),
@@ -866,6 +885,28 @@ impl RoomHub {
         self.inner
             .create_room_limiter
             .check(&format!("u:{user_id}"))
+    }
+
+    /// Rate-limits quick-match requests by both user (when authenticated) and client IP.
+    pub fn check_quick_match_quota(&self, ip: &str, user_id: Option<i64>) -> Result<(), u64> {
+        let now = Instant::now();
+        self.inner
+            .quick_match_ip_limiter
+            .check_at(&format!("ip:{}", ip.trim()), now)?;
+        if let Some(uid) = user_id {
+            self.inner
+                .quick_match_user_limiter
+                .check_at(&format!("u:{uid}"), now)?;
+        }
+        Ok(())
+    }
+
+    fn clear_active_reservation_if_token(&self, holder_key: &Option<String>, token: &str) {
+        if let Some(hk) = holder_key {
+            self.inner
+                .active_reservations
+                .remove_if(hk, |_, (_, t)| t == token);
+        }
     }
 
     pub fn is_host_online(&self, code: &str) -> bool {
@@ -950,30 +991,99 @@ impl RoomHub {
         user_id: Option<i64>,
         now: Instant,
     ) -> Option<String> {
+        let holder_key = user_id.map(|id| format!("u:{id}"));
+        self.try_reserve_p2_seat_with_holder(code, user_id, holder_key.as_deref(), now)
+    }
+
+    /// Atomically reserves the vacant P2 seat in `code` for 15 seconds for `holder_key`
+    /// (e.g. `u:{user_id}` or `ip:{client_ip}`). Each holder may hold at most one active
+    /// reservation across the whole hub; reserving a new room releases the previous one.
+    pub fn try_reserve_p2_seat_for_holder(
+        &self,
+        code: &str,
+        user_id: Option<i64>,
+        holder_key: &str,
+        now: Instant,
+    ) -> Option<String> {
+        self.try_reserve_p2_seat_with_holder(code, user_id, Some(holder_key), now)
+    }
+
+    fn try_reserve_p2_seat_with_holder(
+        &self,
+        code: &str,
+        user_id: Option<i64>,
+        holder_key: Option<&str>,
+        now: Instant,
+    ) -> Option<String> {
+        let _guard = self
+            .inner
+            .reservation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let code = normalize_room_code(code);
-        let mut room = self.inner.rooms.get_mut(&code)?;
-        room.prune_expired_reservation(now);
-        if !room.has_online_host()
-            || !room.allow_play
-            || room.is_p2_occupied()
-            || room.peers.len() >= self.inner.max_peers_per_room
-        {
-            return None;
-        }
-        if room.p2_reservation.is_some() {
-            return None;
-        }
         let token = generate_reserve_token();
-        room.p2_reservation = Some(P2Reservation {
-            token: token.clone(),
-            user_id,
-            expires_at: now + P2_RESERVATION_TTL,
-        });
+        let prev = {
+            let mut room = self.inner.rooms.get_mut(&code)?;
+            if let Some(expired) = room.take_expired_reservation(now) {
+                self.clear_active_reservation_if_token(&expired.holder_key, &expired.token);
+            }
+            if !room.has_online_host()
+                || !room.allow_play
+                || room.is_p2_occupied()
+                || room.peers.len() >= self.inner.max_peers_per_room
+            {
+                return None;
+            }
+            if let Some(ref existing) = room.p2_reservation
+                && (holder_key.is_none() || existing.holder_key.as_deref() != holder_key)
+            {
+                return None;
+            }
+            room.p2_reservation.replace(P2Reservation {
+                token: token.clone(),
+                user_id,
+                holder_key: holder_key.map(str::to_string),
+                expires_at: now + P2_RESERVATION_TTL,
+            })
+        };
+        if let Some(old) = prev {
+            self.clear_active_reservation_if_token(&old.holder_key, &old.token);
+        }
+        if let Some(hk) = holder_key
+            && let Some((old_code, old_tok)) = self
+                .inner
+                .active_reservations
+                .insert(hk.to_string(), (code.clone(), token.clone()))
+            && old_code != code
+        {
+            self.release_p2_reservation_unlocked(&old_code, &old_tok);
+        }
         Some(token)
     }
 
+    pub fn release_p2_reservation_for_holder(&self, holder_key: &str) {
+        let _guard = self
+            .inner
+            .reservation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, (old_code, old_tok))) = self.inner.active_reservations.remove(holder_key) {
+            self.release_p2_reservation_unlocked(&old_code, &old_tok);
+        }
+    }
+
     pub fn release_p2_reservation(&self, code: &str, token: &str) {
+        let _guard = self
+            .inner
+            .reservation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.release_p2_reservation_unlocked(code, token);
+    }
+
+    fn release_p2_reservation_unlocked(&self, code: &str, token: &str) {
         let code = normalize_room_code(code);
+        let mut cleared_holder = None;
         if let Entry::Occupied(mut occ) = self.inner.rooms.entry(code) {
             let room = occ.get_mut();
             if room
@@ -981,12 +1091,13 @@ impl RoomHub {
                 .as_ref()
                 .is_some_and(|r| r.token == token)
             {
-                room.p2_reservation = None;
+                cleared_holder = room.p2_reservation.take().and_then(|r| r.holder_key);
             }
             if room.peers.is_empty() && room.p2_reservation.is_none() {
                 occ.remove();
             }
         }
+        self.clear_active_reservation_if_token(&cleared_holder, token);
     }
 
     pub fn ensure_room(&self, code: &str, host_user_id: i64, allow_play: bool) {
@@ -1013,6 +1124,7 @@ impl RoomHub {
     ) {
         let code = normalize_room_code(code);
         let mut deliveries = Vec::new();
+        let mut cleared = None;
         if let Some(mut room) = self.inner.rooms.get_mut(&code) {
             let should_apply = match (updated_at, room.config_updated_at) {
                 (Some(new_ts), Some(cur_ts)) => new_ts >= cur_ts,
@@ -1022,8 +1134,14 @@ impl RoomHub {
                 if updated_at.is_some() {
                     room.config_updated_at = updated_at;
                 }
+                if !allow_play {
+                    cleared = room.p2_reservation.clone();
+                }
                 room.set_allow_play(allow_play, &mut deliveries);
             }
+        }
+        if let Some(res) = cleared {
+            self.clear_active_reservation_if_token(&res.holder_key, &res.token);
         }
         deliver_all(deliveries);
     }
@@ -1049,6 +1167,9 @@ impl RoomHub {
             return 0;
         };
         let count = room.peers.len();
+        if let Some(res) = room.p2_reservation {
+            self.clear_active_reservation_if_token(&res.holder_key, &res.token);
+        }
         let closed_json = serde_json::json!({ "type": "room-closed" }).to_string();
         let deliveries: Vec<OutboundDelivery> = room
             .peers
@@ -1120,10 +1241,11 @@ impl RoomHub {
         let mut deliveries = Vec::new();
         let mut kicked = 0usize;
 
+        let mut cleared_reservation = None;
         if let Entry::Occupied(mut occ) = self.inner.rooms.entry(code) {
             let room = occ.get_mut();
             let host_user_id = room.host_user_id;
-            room.p2_reservation = None;
+            cleared_reservation = room.p2_reservation.take();
             let mut indices: Vec<usize> = room
                 .peers
                 .iter()
@@ -1152,6 +1274,10 @@ impl RoomHub {
             }
         }
 
+        if let Some(res) = cleared_reservation {
+            self.clear_active_reservation_if_token(&res.holder_key, &res.token);
+        }
+
         deliver_all(deliveries);
         kicked
     }
@@ -1177,7 +1303,9 @@ impl RoomHub {
         for code in codes {
             if let Entry::Occupied(mut occ) = self.inner.rooms.entry(code) {
                 let room = occ.get_mut();
-                room.prune_expired_reservation(now);
+                if let Some(expired) = room.take_expired_reservation(now) {
+                    self.clear_active_reservation_if_token(&expired.holder_key, &expired.token);
+                }
                 if room.peers.is_empty() && room.p2_reservation.is_none() {
                     occ.remove();
                 }
@@ -1189,6 +1317,12 @@ impl RoomHub {
             .prune_idle(LIMITER_IDLE_TTL, now);
         self.inner
             .create_room_limiter
+            .prune_idle(LIMITER_IDLE_TTL, now);
+        self.inner
+            .quick_match_ip_limiter
+            .prune_idle(LIMITER_IDLE_TTL, now);
+        self.inner
+            .quick_match_user_limiter
             .prune_idle(LIMITER_IDLE_TTL, now);
     }
 
@@ -1204,7 +1338,7 @@ impl RoomHub {
         let close_slot: CloseSlot = Arc::new(Mutex::new(Some(close_tx)));
         let mut deliveries = Vec::new();
 
-        let peer_id = {
+        let (peer_id, prev_res, new_res) = {
             let mut room = match self.inner.rooms.entry(code) {
                 Entry::Occupied(mut occ) => {
                     occ.get_mut().maybe_update_config(
@@ -1222,15 +1356,24 @@ impl RoomHub {
                     now,
                 )),
             };
-            room.add_peer(
+            let prev_res = room.p2_reservation.clone();
+            let peer_id = room.add_peer(
                 opts,
                 self.inner.max_peers_per_room,
                 now,
                 tx,
                 close_slot,
                 &mut deliveries,
-            )?
+            )?;
+            let new_res = room.p2_reservation.clone();
+            (peer_id, prev_res, new_res)
         };
+
+        if let Some(old) = prev_res
+            && new_res.as_ref().map(|r| r.token.as_str()) != Some(old.token.as_str())
+        {
+            self.clear_active_reservation_if_token(&old.holder_key, &old.token);
+        }
 
         deliver_all(deliveries);
         Ok((peer_id, PeerChannel { text_rx, close_rx }))
@@ -1904,5 +2047,71 @@ mod tests {
             }
         }
         assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn quick_match_holder_keeps_at_most_one_reservation_and_rate_limits() {
+        let hub = RoomHub::new();
+        let now = Instant::now();
+        let host = PeerUser {
+            id: 1,
+            username: "host".into(),
+        };
+        for code in ["ONE01", "ONE02", "ONE03"] {
+            let _ = hub
+                .add_peer(code, opts(1, true, Some(host.clone()), Some(code)))
+                .unwrap();
+        }
+
+        // Logged-in user reserving across 3 rooms only keeps the newest reservation.
+        let t1 = hub
+            .try_reserve_p2_seat_for_holder("ONE01", Some(42), "u:42", now)
+            .expect("reserve ONE01");
+        assert!(!hub.room_snapshot_at("ONE01", true, now).has_vacant_p2);
+        let t2 = hub
+            .try_reserve_p2_seat_for_holder("ONE02", Some(42), "u:42", now)
+            .expect("reserve ONE02");
+        assert_ne!(t1, t2);
+        assert!(
+            hub.room_snapshot_at("ONE01", true, now).has_vacant_p2,
+            "previous reservation must be released when holder reserves a new room"
+        );
+        assert!(!hub.room_snapshot_at("ONE02", true, now).has_vacant_p2);
+
+        // Guest holder keyed by IP cannot reserve more than one room at a time.
+        let _g1 = hub
+            .try_reserve_p2_seat_for_holder("ONE01", None, "ip:203.0.113.10", now)
+            .expect("guest reserve ONE01");
+        let _g2 = hub
+            .try_reserve_p2_seat_for_holder("ONE03", None, "ip:203.0.113.10", now)
+            .expect("guest reserve ONE03");
+        assert!(hub.room_snapshot_at("ONE01", true, now).has_vacant_p2);
+        assert!(!hub.room_snapshot_at("ONE03", true, now).has_vacant_p2);
+
+        // Explicit release by holder frees the room immediately.
+        hub.release_p2_reservation_for_holder("ip:203.0.113.10");
+        assert!(hub.room_snapshot_at("ONE03", true, now).has_vacant_p2);
+
+        // Rate limit: 10 requests/min allowed per IP/user, 11th rejected.
+        for i in 0..10 {
+            assert!(
+                hub.check_quick_match_quota("203.0.113.99", None).is_ok(),
+                "attempt {i} should pass"
+            );
+        }
+        assert!(hub.check_quick_match_quota("203.0.113.99", None).is_err());
+
+        for i in 0..10 {
+            assert!(
+                hub.check_quick_match_quota(&format!("198.51.100.{i}"), Some(77))
+                    .is_ok(),
+                "user attempt {i} from rotating IP should pass"
+            );
+        }
+        assert!(
+            hub.check_quick_match_quota("198.51.100.99", Some(77))
+                .is_err(),
+            "user quota must block rotating IPs"
+        );
     }
 }
