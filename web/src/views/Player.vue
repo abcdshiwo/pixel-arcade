@@ -1,5 +1,5 @@
 <template>
-  <div ref="playerRef" class="player-page" @click="onBackgroundClick">
+  <main ref="playerRef" class="player-page" @click="onBackgroundClick">
     <GameOverlay
       :title="displayName"
       :title-en="displayNameEn"
@@ -11,6 +11,7 @@
       :can-toggle-crt="isArcade"
       :crt-enabled="crtEnabled"
       :is-paused="emulatorPaused"
+      :status="playerStatus"
       :controls-open="showControls"
       :saves-open="showSaves"
       @back="goBack"
@@ -110,7 +111,8 @@
           :muted="audioMuted"
           :retroarch-config="retroarchConfig"
           @booted="onBooted"
-          @error="(err) => { fatalError = err?.message || '模拟器启动失败' }"
+          @progress="onEmulatorProgress"
+          @error="onEmulatorError"
         />
 
         <div v-else-if="isRoomMode && roomPasswordRequired" class="emu-error">
@@ -127,7 +129,7 @@
               @keydown.stop
               @keyup.stop
             />
-            <p v-if="roomPasswordError" class="room-pw-err">{{ roomPasswordError }}</p>
+            <p v-if="roomPasswordError" class="room-pw-err" role="alert">{{ roomPasswordError }}</p>
             <div class="room-pw-actions">
               <button type="button" class="btn" @click="goBack">返回大厅</button>
               <button
@@ -142,10 +144,32 @@
           </form>
         </div>
 
-        <div v-else-if="fatalError" class="emu-error">
+        <div v-else-if="fatalError" class="emu-error" role="alert">
           <div class="error-card">
             <p>{{ fatalError }}</p>
-            <button class="btn btn-primary" @click="goBack">{{ isRoomMode ? '返回大厅' : '返回列表' }}</button>
+            <div class="error-actions">
+              <button
+                v-if="fatalErrorNeedsLogin"
+                type="button"
+                class="btn btn-primary"
+                data-testid="error-login-btn"
+                @click="goToLogin"
+              >
+                去登录
+              </button>
+              <button
+                v-else-if="fatalErrorCanRetry"
+                type="button"
+                class="btn btn-primary"
+                data-testid="error-retry-btn"
+                @click="retryLoad"
+              >
+                重试
+              </button>
+              <button type="button" class="btn" :class="{ 'btn-primary': !fatalErrorNeedsLogin && !fatalErrorCanRetry }" @click="goBack">
+                {{ isRoomMode ? '返回大厅' : '返回列表' }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -178,28 +202,57 @@
           </button>
         </div>
 
-        <div v-else class="emu-loading">
+        <!-- Independent loading overlay: stays visible over EmulatorPortal until
+             onBooted() fires so core JS/WASM download never shows a black screen. -->
+        <div
+          v-if="!booted && !fatalError && !roomPasswordRequired && !(isRoomMode && !isHostMode)"
+          class="emu-loading"
+          data-testid="emulator-loading-overlay"
+          role="status"
+          aria-live="polite"
+        >
           <div class="loading-stack">
             <div class="loading-glow"></div>
             <div class="spinner"></div>
           </div>
           <p class="emu-loading-title">
             <span class="dot" style="--i:0"></span><span class="dot" style="--i:1"></span><span class="dot" style="--i:2"></span>
-            INSERT COIN
+            正在开机
           </p>
           <p class="emu-loading-game">{{ displayName }}</p>
           <p v-if="displayNameEn" class="emu-loading-game-en">{{ displayNameEn }}</p>
+          <div v-if="loadingProgress.percent.value !== null || loadingProgress.detailText.value" class="emu-progress-wrap">
+            <div
+              class="emu-progress-track"
+              role="progressbar"
+              :aria-valuenow="loadingProgress.percent.value ?? undefined"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-label="游戏与模拟器下载进度"
+            >
+              <div
+                class="emu-progress-bar"
+                :class="{ indeterminate: loadingProgress.percent.value === null }"
+                :style="loadingProgress.percent.value !== null ? { width: `${loadingProgress.percent.value}%` } : undefined"
+              ></div>
+            </div>
+            <p class="emu-progress-meta">
+              <span v-if="loadingProgress.percent.value !== null">{{ loadingProgress.percent.value }}%</span>
+              <span v-if="loadingProgress.detailText.value">{{ loadingProgress.detailText.value }}</span>
+            </p>
+          </div>
           <p class="emu-loading-sub">{{ loadingSub }}</p>
-          <button v-if="loadingSlow" class="btn btn-sm emu-loading-retry" @click="reloadPage">长时间未加载，点此刷新</button>
+          <button v-if="loadingSlow" type="button" class="btn btn-sm emu-loading-retry" @click="retryLoad">长时间未加载，点此重试</button>
         </div>
 
         <KeymapHintOverlay
           :open="showKeymapHint"
+          :force-visible="keymapHintManual"
           :platform="romMeta?.platform || 'arcade'"
           :keyboard-mapping="player1KeyMap"
           :can-save="canUseSaves"
           :show-fast-forward-hint="!isRoomMode"
-          @close="dismissKeymapHint"
+          @close="dismissKeymapHint({ markSeen: true })"
         />
       </div>
     </div>
@@ -212,7 +265,7 @@
     </Transition>
 
     <Transition name="hint">
-      <div v-if="toastText" class="toast">{{ toastText }}</div>
+      <div v-if="toastText" class="toast" role="status" aria-live="polite">{{ toastText }}</div>
     </Transition>
 
     <!-- Virtual pad: host/solo on touch devices, or guest that's allowed to play -->
@@ -311,7 +364,7 @@
       :live-preview-blob="sharePreviewBlob"
       @close="onCloseShareCard"
     />
-  </div>
+  </main>
 </template>
 
 <script>
@@ -344,6 +397,9 @@ import { setNativeGamepadMask } from '../utils/physicalGamepads.js'
 import { useAuth } from '../composables/useAuth.js'
 import { useSettings } from '../composables/useSettings.js'
 import { useRecentPlays } from '../composables/useRecentPlays.js'
+import { useDialog } from '../composables/useDialog.js'
+import { usePlayerLoading, formatPlayerError } from '../composables/usePlayerLoading.js'
+import { safeGetItem, safeSetItem } from '../utils/safeStorage.js'
 import { usePlayerRoom, formatRoomApiError } from '../composables/usePlayerRoom.js'
 import { useGamepads } from '../composables/useGamepads.js'
 import EmulatorPortal from '../components/emulator-portal/EmulatorPortal.vue'
@@ -365,6 +421,8 @@ const { retroarchConfig: inputCfg, mapping } = useInputMapping()
 const { user: authUser, isAuthed, loading: authLoading } = useAuth()
 const { settings } = useSettings()
 const { recordRecentPlay } = useRecentPlays()
+const dialog = useDialog()
+const loadingProgress = usePlayerLoading()
 const player1KeyMap = shallowRef({ ...(mapping.value?.players?.[1]?.keyboard || mapping.value?.keyboard || {}) })
 const player2KeyMap = shallowRef(buildPlayer2KeyMap(player1KeyMap.value))
 const localPlayerKeyMaps = shallowRef(
@@ -385,11 +443,14 @@ const showRoom = ref(false)
 const showSaves = ref(false)
 const showControls = ref(false)
 const showKeymapHint = ref(false)
+const keymapHintManual = ref(false)
 const busySaveSlot = ref(null)
 const applyingInput = ref(false)
 const settingCover = ref(false)
 const toastText = ref('')
 const fatalError = ref(null)
+const fatalErrorNeedsLogin = ref(false)
+const fatalErrorCanRetry = ref(true)
 const romMeta = ref(null)
 const VOLUME_STORAGE_KEY = 'player:volume'
 const MUTED_STORAGE_KEY = 'player:muted'
@@ -425,6 +486,10 @@ let sramSyncTimer = null
 let keymapHintTimer = null
 let toastTimer = null
 let rotateHintTimer = null
+let metaAbort = null
+let artifactAbort = null
+let metaLoadSeq = 0
+let exitConfirmOpen = false
 let unregisterRouterGuard = null
 let exiting = false
 const CONTROL_PULSE_MS = 150
@@ -667,6 +732,13 @@ const canUseSaves = computed(() => (
 const emulatorPaused = computed(() => Boolean(portalRef.value?.isPaused))
 const emulatorFastForward = computed(() => Boolean(portalRef.value?.isFastForward))
 const effectiveMuted = computed(() => (isGuestMode.value ? isMuted.value : audioMuted.value))
+const playerStatus = computed(() => {
+  if (fatalError.value) return 'error'
+  if (isRoomMode.value && roomPasswordRequired.value) return 'paused'
+  if (isRoomMode.value && !isHostMode.value) return remoteStreamActive.value ? 'playing' : 'loading'
+  if (!booted.value) return 'loading'
+  return emulatorPaused.value ? 'paused' : 'playing'
+})
 
 const saveManager = useSaveSlots({
   getIdentity: () => {
@@ -720,6 +792,8 @@ watch(emulatorReady, (ready, wasReady) => {
 
 async function resolveRuntimeArtifacts() {
   const generation = artifactGeneration.begin()
+  try { artifactAbort?.abort() } catch {}
+  artifactAbort = typeof AbortController === 'function' ? new AbortController() : null
   const build = romMeta.value?.activeBuild
   if (!build) {
     rom.value = null
@@ -728,19 +802,30 @@ async function resolveRuntimeArtifacts() {
     biosReady.value = false
     return
   }
+  loadingProgress.reset()
+  loadingProgress.setStage('rom')
   try {
     const [runtime, loadedSram] = await Promise.all([
-      resolveBuildArtifacts(build),
+      resolveBuildArtifacts(build, undefined, {
+        signal: artifactAbort?.signal,
+        onProgress: (info) => {
+          if (artifactGeneration.isCurrent(generation)) {
+            loadingProgress.reportProgress(info)
+          }
+        },
+      }),
       isGuestMode.value ? Promise.resolve(null) : saveManager.loadSram().catch(() => null),
     ])
     if (!artifactGeneration.isCurrent(generation)) return
     rom.value = runtime.rom.length === 1 ? runtime.rom[0] : runtime.rom
     bios.value = runtime.bios
     initialSram.value = loadedSram
+    loadingProgress.setStage('boot')
     biosReady.value = true
   } catch (err) {
-    if (!artifactGeneration.isCurrent(generation)) return
-    fatalError.value = `下载 ROM 失败：${err.message}`
+    if (!artifactGeneration.isCurrent(generation) || err?.aborted) return
+    console.error('[player] resolveRuntimeArtifacts failed', err)
+    setFatalErrorFrom(err)
     biosReady.value = false
   }
 }
@@ -777,43 +862,96 @@ const platformInfo = computed(() => getPlatformInfo(romMeta.value))
 // Human-readable loading hint — arcade takes much longer than NES/GBA
 // because FBNeo ships a ~2 MB core plus up to 5 MB of BIOS files.
 const loadingSub = computed(() => {
+  if (loadingProgress.percent.value !== null || loadingProgress.detailText.value) {
+    return loadingProgress.stageLabel.value
+  }
   const p = romMeta.value?.platform
   if (!p) return '正在获取游戏信息…'
-  if (p === 'arcade') return '街机核心首次加载较慢（10-30 秒），请耐心等待'
-  if (p === 'psx') return '核心较大，首次加载约需 10 秒'
-  return '核心与 ROM 下载中…'
+  if (p === 'arcade') return '街机模拟器首次加载较慢（10-30 秒），请耐心等待'
+  if (p === 'psx') return '模拟器较大，首次加载约需 10 秒'
+  return loadingProgress.stageLabel.value || '正在加载游戏与模拟器…'
 })
 
-function dismissKeymapHint() {
+function setFatalErrorFrom(err) {
+  const formatted = formatPlayerError(err, { isRoomMode: isRoomMode.value })
+  fatalError.value = formatted.message
+  fatalErrorNeedsLogin.value = formatted.needsLogin
+  fatalErrorCanRetry.value = formatted.canRetry
+}
+
+function clearFatalError() {
+  fatalError.value = null
+  fatalErrorNeedsLogin.value = false
+  fatalErrorCanRetry.value = true
+}
+
+function onEmulatorProgress(info) {
+  loadingProgress.reportProgress(info)
+}
+
+function onEmulatorError(err) {
+  console.error('[player] emulator error', err)
+  setFatalErrorFrom(err)
+}
+
+function restartSlowTimer() {
+  if (slowTimer) { clearTimeout(slowTimer); slowTimer = null }
+  loadingSlow.value = false
+  slowTimer = setTimeout(() => { if (!booted.value && !fatalError.value) loadingSlow.value = true }, 30000)
+}
+
+function retryLoad() {
+  clearFatalError()
+  loadingProgress.reset()
+  restartSlowTimer()
+  if (romMeta.value?.activeBuild && !isRoomMode.value) {
+    resolveRuntimeArtifacts()
+  } else {
+    loadMeta()
+  }
+}
+
+function goToLogin() {
+  const redirect = route?.fullPath || route?.path || `/play/${props.id}`
+  router.push({ path: '/auth', query: { redirect, reason: 'play' } })
+}
+
+function dismissKeymapHint({ markSeen = false } = {}) {
+  if (markSeen) {
+    const plat = romMeta.value?.platform || 'arcade'
+    safeSetItem('local', `player:keymap-hint-seen:${plat}`, '1')
+  }
   showKeymapHint.value = false
+  keymapHintManual.value = false
   if (keymapHintTimer) {
     clearTimeout(keymapHintTimer)
     keymapHintTimer = null
   }
 }
 
-function scheduleKeymapHint(durationMs = 4500) {
+function scheduleKeymapHint(durationMs = null, { manual = false } = {}) {
   dismissKeymapHint()
+  keymapHintManual.value = manual
   showKeymapHint.value = true
-  keymapHintTimer = setTimeout(() => {
-    showKeymapHint.value = false
-    keymapHintTimer = null
-  }, durationMs)
+  if (typeof durationMs === 'number' && durationMs > 0) {
+    keymapHintTimer = setTimeout(() => {
+      showKeymapHint.value = false
+      keymapHintManual.value = false
+      keymapHintTimer = null
+    }, durationMs)
+  }
 }
 
 function maybeShowFirstTimeKeymapHint() {
   if (typeof window === 'undefined' || window.innerWidth < 768) return
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse) and (hover: none)').matches) {
+    return
+  }
   const plat = romMeta.value?.platform || 'arcade'
   const seenKey = `player:keymap-hint-seen:${plat}`
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function') {
-      if (localStorage.getItem(seenKey) === '1') return
-    }
-    if (typeof localStorage !== 'undefined' && typeof localStorage?.setItem === 'function') {
-      localStorage.setItem(seenKey, '1')
-    }
-  } catch {}
-  scheduleKeymapHint(4500)
+  if (safeGetItem('local', seenKey) === '1') return
+  // Stay visible until user explicitly dismisses it so new players never miss controls.
+  scheduleKeymapHint(null, { manual: false })
 }
 
 function onBooted() {
@@ -825,7 +963,6 @@ function onBooted() {
   drainPendingGuestInvites()
 }
 
-function reloadPage() { window.location.reload() }
 const localizedRom = computed(() => {
   const meta = romMeta.value
   if (!meta) return null
@@ -841,8 +978,18 @@ const localizedRom = computed(() => {
   }
 })
 const localizedTitle = computed(() => localizedRom.value ? getArcadeTitle(localizedRom.value) : null)
-const displayName = computed(() => localizedTitle.value?.titleZh || (isGuestMode.value ? '连接中…' : '加载中…'))
-const displayNameEn = computed(() => localizedTitle.value?.showEnglish ? localizedTitle.value.titleEn : '')
+const displayName = computed(() => {
+  const fromBackend = romMeta.value?.localizedTitle?.zh
+  if (typeof fromBackend === 'string' && fromBackend.trim()) return fromBackend.trim()
+  return localizedTitle.value?.titleZh || (isGuestMode.value ? '连接中…' : '加载中…')
+})
+const displayNameEn = computed(() => {
+  const fromBackend = romMeta.value?.localizedTitle?.en
+  if (typeof fromBackend === 'string' && fromBackend.trim()) {
+    return fromBackend.trim() !== displayName.value ? fromBackend.trim() : ''
+  }
+  return localizedTitle.value?.showEnglish ? localizedTitle.value.titleEn : ''
+})
 const shareRomId = computed(() => romMeta.value?.id ?? (Number(props.id) || null))
 const shareGameTitle = computed(() => displayName.value || romMeta.value?.title || '')
 const shareGameTitleEn = computed(() => displayNameEn.value || '')
@@ -913,29 +1060,32 @@ const retroarchConfig = computed(() => {
 // -- Load ROM meta --
 async function loadMeta() {
   const id = Number(props.id)
+  const seq = ++metaLoadSeq
+  try { metaAbort?.abort() } catch {}
+  metaAbort = typeof AbortController === 'function' ? new AbortController() : null
+  const signalOpt = metaAbort?.signal ? { signal: metaAbort.signal } : undefined
   try {
     if (isRoomMode.value) {
       const found = await handleJoinRoomMeta()
+      if (seq !== metaLoadSeq || instanceUnmounted) return false
       romMeta.value = found
       siblings.value = [found]
       return true
     }
 
-    const [{ roms: mine }, { roms: pub }] = await Promise.all([
-      api.romsMine().catch(() => ({ roms: [] })),
-      api.romsPublic().catch(() => ({ roms: [] })),
-    ])
-    // /public only returns parents; fall back to the versions endpoint when
-    // landing directly on a child id (version switcher / bookmark).
-    let found = [...mine, ...pub].find((r) => r.id === id)
-    if (!found) {
-      try {
-        const { versions } = await api.romVersions(id)
-        found = versions.find((r) => r.id === id)
-      } catch {}
+    if (!Number.isInteger(id) || id <= 0) {
+      fatalError.value = '未找到该游戏或你无权访问'
+      fatalErrorNeedsLogin.value = false
+      fatalErrorCanRetry.value = false
+      return
     }
+
+    const found = await api.romDetail(id, signalOpt)
+    if (seq !== metaLoadSeq || instanceUnmounted) return
     if (!found) {
-      fatalError.value = 'ROM 未找到或无权访问 (id=' + id + ')'
+      fatalError.value = '未找到该游戏或你无权访问'
+      fatalErrorNeedsLogin.value = false
+      fatalErrorCanRetry.value = false
       return false
     }
     romMeta.value = found
@@ -944,13 +1094,16 @@ async function loadMeta() {
     // already fixed by the active build returned above.
     try {
       const seedId = found.parentRomId || found.id
-      const { versions } = await api.romVersions(seedId)
+      const { versions } = await api.romVersions(seedId, signalOpt)
+      if (seq !== metaLoadSeq || instanceUnmounted) return
       siblings.value = versions || []
     } catch {
+      if (seq !== metaLoadSeq || instanceUnmounted) return
       siblings.value = [found]
     }
     return true
   } catch (err) {
+    if (seq !== metaLoadSeq || instanceUnmounted || err?.aborted) return false
     if (
       isRoomMode.value
       && (
@@ -964,7 +1117,14 @@ async function loadMeta() {
       promptRoomPassword(hadPw ? formatRoomApiError(err, '房间密码不正确') : '')
       return false
     }
-    fatalError.value = isRoomMode.value ? formatRoomApiError(err) : err.message
+    console.error('[player] loadMeta failed', err)
+    if (isRoomMode.value) {
+      fatalError.value = formatRoomApiError(err)
+      fatalErrorNeedsLogin.value = err?.code === 'guest_play_disabled'
+      fatalErrorCanRetry.value = !['room_not_found', 'room_closed', 'guest_play_disabled', 'netplay_disabled'].includes(err?.code)
+    } else {
+      setFatalErrorFrom(err)
+    }
     return false
   }
 }
@@ -1005,24 +1165,24 @@ function legacySaveDecisionKey(key) {
   return key ? `state:legacy-reviewed:${key}` : null
 }
 
-function offerLegacySaveImport() {
+async function offerLegacySaveImport() {
   if (isRoomMode.value || typeof window === 'undefined') return
   const oldKey = legacySaveKey()
   const decisionKey = legacySaveDecisionKey(oldKey)
   const destinationKey = localKey.value
   if (!oldKey || !decisionKey || !destinationKey) return
   try {
-    if (typeof localStorage === 'undefined' || typeof localStorage?.getItem !== 'function') return
-    const legacyState = localStorage.getItem(oldKey)
-    if (!legacyState || localStorage.getItem(decisionKey)) return
-    const shouldImport = window.confirm('发现旧版未归属存档。是否手动导入到当前精确游戏版本？请确认它确实属于这个版本。')
-    if (typeof localStorage?.setItem === 'function') {
-      localStorage.setItem(decisionKey, shouldImport ? 'imported' : 'dismissed')
-      if (!shouldImport) return
-      localStorage.setItem(destinationKey, legacyState)
-    } else if (!shouldImport) {
-      return
-    }
+    const legacyState = safeGetItem('local', oldKey)
+    if (!legacyState || safeGetItem('local', decisionKey)) return
+    const shouldImport = await dialog.confirm({
+      title: '发现旧版存档',
+      message: '发现旧版未关联版本的存档。是否手动导入到当前游戏版本？请确认它确实属于这个版本。',
+      confirmText: '导入',
+      cancelText: '忽略',
+    })
+    safeSetItem('local', decisionKey, shouldImport ? 'imported' : 'dismissed')
+    if (!shouldImport) return
+    safeSetItem('local', destinationKey, legacyState)
     showToast('旧存档已导入，未自动读档')
   } catch {}
 }
@@ -1092,7 +1252,7 @@ const canSetCover = computed(() => Boolean(
 
 function openKeymapHintFromMenu() {
   showControls.value = false
-  scheduleKeymapHint(6000)
+  scheduleKeymapHint(null, { manual: true })
   refocusEmulatorCanvas()
 }
 
@@ -1387,7 +1547,33 @@ function showToast(text) {
   toastTimer = setTimeout(() => {
     toastText.value = ''
     toastTimer = null
-  }, 1600)
+  }, 1800)
+}
+
+function isEmulatorCanvasFocused() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null
+  const canvasEl = portalRef.value?.canvas
+  return Boolean(canvasEl && active === canvasEl)
+}
+
+async function confirmExitGame() {
+  if (exitConfirmOpen || exiting) return
+  exitConfirmOpen = true
+  try {
+    const ok = await dialog.confirm({
+      title: isRoomMode.value ? '离开房间' : '退出游戏',
+      message: isRoomMode.value
+        ? '确定要离开当前联机房间返回联机大厅吗？'
+        : '确定要退出当前游戏返回列表吗？未手动保存的进度可能会丢失。',
+      confirmText: isRoomMode.value ? '离开房间' : '退出游戏',
+      cancelText: '继续游玩',
+    })
+    if (ok) goBack()
+    else refocusEmulatorCanvas()
+  } finally {
+    exitConfirmOpen = false
+  }
+}
 }
 
 function onKeyDown(e) {
@@ -1396,7 +1582,7 @@ function onKeyDown(e) {
     return
   }
   if (e.key === 'Escape') {
-    if (showInput.value) return
+    if (showInput.value || exitConfirmOpen) return
     if (showShareCard.value) {
       e.preventDefault()
       showShareCard.value = false
@@ -1421,6 +1607,12 @@ function onKeyDown(e) {
       refocusEmulatorCanvas()
       return
     }
+    if (showKeymapHint.value) {
+      e.preventDefault()
+      dismissKeymapHint({ markSeen: true })
+      refocusEmulatorCanvas()
+      return
+    }
     if (showRoom.value) {
       e.preventDefault()
       showRoom.value = false
@@ -1428,7 +1620,10 @@ function onKeyDown(e) {
       return
     }
     const fullscreenEl = document.fullscreenElement || document.webkitFullscreenElement
-    if (!fullscreenEl) goBack()
+    if (!fullscreenEl) {
+      e.preventDefault()
+      confirmExitGame()
+    }
     return
   }
 
@@ -1441,7 +1636,10 @@ function onKeyDown(e) {
       ]
 
   const hk = resolvePlayerHotkey(e, {
-    inputModalOpen: showInput.value || showShareCard.value,
+    inputModalOpen: Boolean(
+      showInput.value || showShareCard.value || showSaves.value || showControls.value || versionMenuOpen.value,
+    ),
+    canvasFocused: isEmulatorCanvasFocused(),
     isRoomMode: isRoomMode.value,
     isGuestMode: Boolean(isGuestMode.value),
     canSave: canUseSaves.value,
@@ -1468,7 +1666,10 @@ function onKeyUp(e) {
         localPlayerKeyMaps.value?.[4],
       ]
   const hk = resolvePlayerHotkey(e, {
-    inputModalOpen: showInput.value || showShareCard.value,
+    inputModalOpen: Boolean(
+      showInput.value || showShareCard.value || showSaves.value || showControls.value || versionMenuOpen.value,
+    ),
+    canvasFocused: isEmulatorCanvasFocused(),
     isRoomMode: isRoomMode.value,
     isGuestMode: Boolean(isGuestMode.value),
     canSave: canUseSaves.value,
@@ -1562,11 +1763,13 @@ watch(() => props.id, (now, prev) => {
   lastRecordedGuestRecentRomId = null
   resetForRomChange()
   freezeBootMappings()
-  fatalError.value = null
-  loadingSlow.value = false
+  clearFatalError()
+  loadingProgress.reset()
+  restartSlowTimer()
   showSaves.value = false
   showControls.value = false
   versionMenuOpen.value = false
+  dismissKeymapHint()
   exiting = false
   romMeta.value = null
   siblings.value = []
@@ -1595,11 +1798,14 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('pagehide', onPageHide)
-  sramSyncTimer = setInterval(() => { syncDirtySram().catch(() => {}) }, 30_000)
+  sramSyncTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    syncDirtySram().catch(() => {})
+  }, 30_000)
   const metaPromise = loadMeta()
   // If the emulator still hasn't booted after 30 s, surface a "long load" hint
-  // so the user knows they can refresh instead of staring at a spinner.
-  slowTimer = setTimeout(() => { if (!booted.value) loadingSlow.value = true }, 30000)
+  // so the user knows they can retry instead of staring at a spinner.
+  restartSlowTimer()
   if (isRoomMode.value) {
     const handoff = consumePendingSoloShareHandoff()
     if (handoff) {
@@ -1642,6 +1848,10 @@ onBeforeUnmount(() => {
   if (slowTimer) { clearTimeout(slowTimer); slowTimer = null }
   if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
   if (rotateHintTimer) { clearTimeout(rotateHintTimer); rotateHintTimer = null }
+  try { metaAbort?.abort() } catch {}
+  metaAbort = null
+  try { artifactAbort?.abort() } catch {}
+  artifactAbort = null
   disposeRoom()
 })
 </script>
@@ -1861,33 +2071,88 @@ onBeforeUnmount(() => {
 }
 .emu-loading-sub {
   margin: 0;
-  color: rgba(255, 255, 255, 0.55);
+  color: rgba(255, 255, 255, 0.72);
   font-size: 12px;
-  max-width: 300px;
+  max-width: 320px;
   line-height: 1.55;
   letter-spacing: 0.01em;
+  position: relative;
+  z-index: 1;
+}
+.emu-progress-wrap {
+  width: min(260px, 78vw);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  position: relative;
+  z-index: 1;
+}
+.emu-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+.emu-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6366f1, #818cf8);
+  transition: width 0.18s ease;
+}
+.emu-progress-bar.indeterminate {
+  width: 38%;
+  animation: progress-slide 1.2s ease-in-out infinite;
+}
+@keyframes progress-slide {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+.emu-progress-meta {
+  margin: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.78);
+  font-variant-numeric: tabular-nums;
 }
 .emu-loading-retry {
   margin-top: 8px;
-  background: rgba(255, 255, 255, 0.08);
+  min-height: 36px;
+  background: rgba(255, 255, 255, 0.12);
   color: #F5F5F7;
-  border-color: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.24);
   position: relative; z-index: 1;
 }
 .emu-loading-retry:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.2);
   color: #fff;
 }
 .error-card {
   text-align: center;
-  padding: 28px 36px;
+  padding: 28px 32px;
   border-radius: 16px;
   background: #141416;
-  border: 1px solid rgba(255,255,255,0.08);
-  max-width: 320px;
+  border: 1px solid rgba(255,255,255,0.12);
+  max-width: min(360px, calc(100vw - 32px));
   color: #fff;
+  box-sizing: border-box;
 }
-.error-card p { color: rgba(255,255,255,0.75); font-size: 14px; margin: 0 0 16px; line-height: 1.5; }
+.error-card p { color: rgba(255,255,255,0.86); font-size: 14px; margin: 0 0 18px; line-height: 1.55; }
+.error-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.error-actions .btn {
+  min-height: 40px;
+  padding: 8px 16px;
+}
 
 .spinner {
   position: relative;
@@ -2035,24 +2300,28 @@ onBeforeUnmount(() => {
 .rotate-hint, .toast {
   position: fixed;
   left: 50%;
+  top: calc(64px + env(safe-area-inset-top));
   transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
   padding: 9px 16px;
   border-radius: 999px;
   color: #fff;
   font-size: 13px;
   font-weight: 500;
-  background: rgba(20, 20, 22, 0.85);
+  background: rgba(20, 20, 22, 0.92);
   backdrop-filter: blur(20px);
-  border: 1px solid rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.14);
   z-index: 100;
+  pointer-events: auto;
+  text-align: center;
 }
-.rotate-hint { top: calc(64px + env(safe-area-inset-top)); display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.rotate-hint { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .rotate-hint svg { animation: rotPhone 1.8s ease-in-out infinite; }
 @keyframes rotPhone {
   0%, 100% { transform: rotate(0); }
   50%      { transform: rotate(90deg); }
 }
-.toast { top: calc(64px + env(safe-area-inset-top)); }
+.toast { pointer-events: none; }
 
 .room-pw-card {
   display: flex;
@@ -2087,7 +2356,7 @@ onBeforeUnmount(() => {
   transition: opacity 0.25s var(--ease-out), transform 0.25s var(--ease-out);
 }
 .hint-enter-from, .hint-leave-to {
-  opacity: 0; transform: translateX(-50%) translateY(12px);
+  opacity: 0; transform: translateX(-50%) translateY(-10px);
 }
 
 @media (max-width: 768px) {
@@ -2102,13 +2371,13 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 380px) {
+@media (max-width: 480px) {
   .room-chip,
   .ver-btn,
   .solo-coop-btn {
-    width: 30px;
-    min-width: 30px;
-    height: 34px;
+    width: 28px;
+    min-width: 28px;
+    height: 36px;
     padding: 0;
     justify-content: center;
     border-radius: 6px;

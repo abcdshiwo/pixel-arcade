@@ -23,6 +23,7 @@ const harness = vi.hoisted(() => {
 
   return {
     api: {
+      romDetail: vi.fn(),
       romsPublic: vi.fn(),
       romsMine: vi.fn(),
       romsFavorites: vi.fn(),
@@ -555,6 +556,7 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
         },
       },
     }
+    harness.api.romDetail.mockResolvedValue(soloRom)
     harness.api.romsMine.mockResolvedValue({ roms: [soloRom] })
     harness.api.romsPublic.mockResolvedValue({ roms: [] })
     harness.api.romVersions.mockResolvedValue({ versions: [soloRom] })

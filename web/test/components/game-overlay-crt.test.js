@@ -68,7 +68,7 @@ describe('GameOverlay CRT control', () => {
 
   test('exposes control-menu-button and reflects paused status', async () => {
     const wrapper = mountOverlay({ isPaused: true })
-    expect(wrapper.text()).toContain('PAUSED')
+    expect(wrapper.text()).toContain('已暂停')
     const btn = wrapper.get('[data-testid="control-menu-button"]')
     expect(btn.attributes('aria-label')).toBe('控制菜单')
     await btn.trigger('click')

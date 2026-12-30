@@ -2,7 +2,7 @@ import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { api } from '../api/client.js'
 import { useRoomSignal } from './useRoomSignal.js'
 import { useWebRTC } from './useWebRTC.js'
-import { useToast } from './useDialog.js'
+import { useDialog, useToast } from './useDialog.js'
 import { normalizeKeyboardKey } from './useInputMapping.js'
 import { isEditableEventTarget } from '../utils/editableTarget.js'
 import { safeGetItem, safeGetJson, safeRemoveItem, safeSetItem } from '../utils/safeStorage.js'
@@ -207,6 +207,7 @@ export function usePlayerRoom({
   showLocalToast,
   isUnmounted,
 }) {
+  const dialog = useDialog()
   const toast = useToast()
   const activeRoomCode = ref(normalizeRoomCode(route?.query?.room) || null)
   const roomCode = computed(() => activeRoomCode.value)
@@ -1269,8 +1270,15 @@ export function usePlayerRoom({
   async function startSoloCoopRoom() {
     if (isRoomMode.value || !netplayEnabled.value) return
     if (!isAuthed?.value) {
+      const ok = await dialog.confirm({
+        title: '需登录后邀好友',
+        message: '创建联机房间需要先登录，跳转后当前未保存的游戏进度将会丢失。确定前往登录吗？',
+        confirmText: '去登录',
+        cancelText: '继续游玩',
+      })
+      if (!ok) return
       const redirectPath = route?.fullPath || route?.path || `/play/${romMeta.value?.id}`
-      router.push({ path: '/auth', query: { redirect: redirectPath } })
+      router.push({ path: '/auth', query: { redirect: redirectPath, reason: 'coop' } })
       return
     }
     if (creatingSoloRoom.value || !romMeta.value?.id) return
