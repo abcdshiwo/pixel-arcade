@@ -10,7 +10,7 @@ pub mod state;
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::response::{Html, IntoResponse};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -48,10 +48,13 @@ async fn spa_fallback(State(state): State<AppState>, req: Request) -> impl IntoR
 
         let index_path = dist_dir.join("index.html");
         if let Ok(index_html) = tokio::fs::read_to_string(&index_path).await {
-            let rendered =
-                routes::og_seo::render_spa_index_html(&state, &req_headers, &req_uri, &index_html)
-                    .await;
-            return Html(rendered).into_response();
+            return routes::og_seo::render_spa_index_response(
+                &state,
+                &req_headers,
+                &req_uri,
+                &index_html,
+            )
+            .await;
         }
     }
 
