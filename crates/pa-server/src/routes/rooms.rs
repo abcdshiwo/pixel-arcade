@@ -1,30 +1,47 @@
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
-use http::HeaderMap;
 use http::request::Parts;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 use pa_core::fingerprint::compute_compatibility_status;
 use pa_core::policy::{
     PublicationInputs, generate_room_code, is_manual_build_details, publication_mode,
 };
-use pa_netplay::{OutboundWs, PeerUser, RoomLiveSnapshot};
+use pa_netplay::{
+    AddPeerError, AddPeerOptions, HandleMessageOutcome, IpConnGuard, MAX_WS_MESSAGE_BYTES,
+    OutboundWs, PeerUser, RoomLiveSnapshot, TicketError, TokenBucket, WS_PING_INTERVAL,
+    WS_PONG_TIMEOUT, WS_SEND_TIMEOUT, close_code, generate_guest_id,
+    hub::rejection_error_with_code,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use url::Url;
 
 use crate::auth;
 use crate::cookie::extract_client_ip_with_hops;
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
+
+const DEFAULT_PAGE: i64 = 1;
+const DEFAULT_LIMIT: i64 = 60;
+const MAX_LIMIT: i64 = 100;
+const MAX_OPEN_ROOMS_PER_USER: i64 = 10;
+const MAX_OPEN_ROOMS_PER_ADMIN: i64 = 50;
+const WS_MSG_RATE_PER_SEC: f64 = 20.0;
+const WS_MSG_BURST: u32 = 40;
+const ROOM_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -36,6 +53,137 @@ pub fn router() -> Router<AppState> {
         .route("/api/rooms/{code}", patch(update_room).delete(close_room))
         .route("/api/rooms/{code}/ws", get(room_ws))
 }
+
+/// Room route error carrying a machine-readable `code` per CONTRACT.md §1
+/// without requiring cross-branch edits to `crates/pa-server/src/error.rs`.
+struct RoomApiError {
+    status: StatusCode,
+    code: Cow<'static, str>,
+    message: String,
+    needs_password: bool,
+    retry_after_secs: Option<u64>,
+}
+
+impl RoomApiError {
+    fn coded(
+        status: StatusCode,
+        code: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            needs_password: false,
+            retry_after_secs: None,
+        }
+    }
+
+    fn password_required(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: code.into(),
+            message: message.into(),
+            needs_password: true,
+            retry_after_secs: None,
+        }
+    }
+
+    fn rate_limited(
+        retry_after_secs: u64,
+        code: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: code.into(),
+            message: message.into(),
+            needs_password: false,
+            retry_after_secs: Some(retry_after_secs.max(1)),
+        }
+    }
+}
+
+impl From<AppError> for RoomApiError {
+    fn from(err: AppError) -> Self {
+        match err {
+            AppError::BadRequest(msg) => Self::coded(StatusCode::BAD_REQUEST, "bad_request", msg),
+            AppError::Unauthorized(msg) => {
+                Self::coded(StatusCode::UNAUTHORIZED, "unauthorized", msg)
+            }
+            AppError::RoomPasswordRequired(msg) => {
+                Self::password_required("room_password_required", msg)
+            }
+            AppError::Forbidden(msg) => Self::coded(StatusCode::FORBIDDEN, "forbidden", msg),
+            AppError::NotFound(msg) => Self::coded(StatusCode::NOT_FOUND, "not_found", msg),
+            AppError::NotFoundText => Self::coded(StatusCode::NOT_FOUND, "not_found", "资源不存在"),
+            AppError::Conflict(msg) => Self::coded(StatusCode::CONFLICT, "conflict", msg),
+            AppError::Gone(msg) => Self::coded(StatusCode::GONE, "room_closed", msg),
+            AppError::PayloadTooLarge(msg) => {
+                Self::coded(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", msg)
+            }
+            AppError::RangeNotSatisfiable { .. } => Self::coded(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "bad_request",
+                "请求范围不合法",
+            ),
+            AppError::RateLimited { retry_after_secs } => {
+                Self::rate_limited(retry_after_secs, "rate_limited", "请求过于频繁，请稍后再试")
+            }
+            AppError::ServiceUnavailable(msg) => {
+                Self::coded(StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg)
+            }
+            AppError::Internal(internal_msg) => {
+                tracing::error!(error = %internal_msg, "internal server error in rooms route");
+                Self::coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "服务器内部错误",
+                )
+            }
+            AppError::Coded {
+                status,
+                code,
+                message,
+                retry_after_secs,
+                ..
+            } => Self {
+                status,
+                code: Cow::Owned(code),
+                message,
+                needs_password: false,
+                retry_after_secs,
+            },
+        }
+    }
+}
+
+impl From<pa_storage::StorageError> for RoomApiError {
+    fn from(err: pa_storage::StorageError) -> Self {
+        Self::from(AppError::from(err))
+    }
+}
+
+impl IntoResponse for RoomApiError {
+    fn into_response(self) -> Response {
+        let mut body = json!({
+            "error": self.message,
+            "code": self.code,
+        });
+        if self.needs_password {
+            body["needsPassword"] = json!(true);
+        }
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
+    }
+}
+
+type RoomResult<T> = Result<T, RoomApiError>;
 
 struct OptionalPeerIp(Option<IpAddr>);
 
@@ -52,6 +200,230 @@ where
             .map(|ci| ci.0.ip());
         Ok(Self(ip))
     }
+}
+
+/// Validates the `Origin` header (when present) against `Host`, `PUBLIC_ORIGIN`,
+/// and `ALLOWED_ORIGINS` (comma-separated).
+fn check_origin(headers: &HeaderMap) -> RoomResult<()> {
+    let Some(origin_hdr) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin_str = origin_hdr
+        .to_str()
+        .map_err(|_| RoomApiError::coded(StatusCode::FORBIDDEN, "bad_origin", "请求来源不受信任"))?
+        .trim();
+    if origin_str.is_empty() || origin_str == "null" {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "bad_origin",
+            "请求来源不受信任",
+        ));
+    }
+    let origin_url = Url::parse(origin_str).map_err(|_| {
+        RoomApiError::coded(StatusCode::FORBIDDEN, "bad_origin", "请求来源不受信任")
+    })?;
+    let scheme = origin_url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "bad_origin",
+            "请求来源不受信任",
+        ));
+    }
+    let Some(origin_host) = origin_url.host_str() else {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "bad_origin",
+            "请求来源不受信任",
+        ));
+    };
+    let origin_port = origin_url.port_or_known_default();
+    let origin_normalized = format_normalized_origin(scheme, origin_host, origin_url.port());
+
+    // 1. Compare with Host header
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_trimmed = host_val.trim();
+        let probe = format!("{scheme}://{host_trimmed}");
+        if let Ok(host_url) = Url::parse(&probe)
+            && host_url
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(origin_host))
+            && host_url.port_or_known_default() == origin_port
+        {
+            return Ok(());
+        }
+    }
+
+    // 2. Compare with PUBLIC_ORIGIN
+    if let Ok(public_origin) = std::env::var("PUBLIC_ORIGIN")
+        && origin_matches_env_entry(&origin_normalized, &public_origin)
+    {
+        return Ok(());
+    }
+
+    // 3. Compare with ALLOWED_ORIGINS (comma-separated)
+    if let Ok(allowed) = std::env::var("ALLOWED_ORIGINS") {
+        for candidate in allowed.split(',') {
+            if origin_matches_env_entry(&origin_normalized, candidate) {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(RoomApiError::coded(
+        StatusCode::FORBIDDEN,
+        "bad_origin",
+        "请求来源不受信任",
+    ))
+}
+
+fn format_normalized_origin(scheme: &str, host: &str, explicit_port: Option<u16>) -> String {
+    let host_lc = host.to_ascii_lowercase();
+    match (scheme, explicit_port) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => format!("{scheme}://{host_lc}"),
+        (_, Some(p)) => format!("{scheme}://{host_lc}:{p}"),
+    }
+}
+
+fn origin_matches_env_entry(origin_normalized: &str, raw_entry: &str) -> bool {
+    let trimmed = raw_entry.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let normalized = format_normalized_origin(parsed.scheme(), host, parsed.port());
+    normalized == origin_normalized
+}
+
+async fn is_netplay_enabled(state: &AppState) -> RoomResult<bool> {
+    Ok(state.get_setting("netplayEnabled").await? == "1")
+}
+
+async fn is_guest_play_enabled(state: &AppState) -> RoomResult<bool> {
+    Ok(state.get_setting("guestPlayEnabled").await? == "1")
+}
+
+/// Closes all leftover open rooms in PostgreSQL when the server starts up.
+/// Must be called once before accepting traffic.
+pub async fn close_all_open_rooms_on_startup(state: &AppState) -> AppResult<u64> {
+    let res = sqlx::query(
+        r#"
+        UPDATE rooms
+        SET status = 0, closed_at = COALESCE(closed_at, NOW()), updated_at = NOW()
+        WHERE status = 1 AND closed_at IS NULL
+        "#,
+    )
+    .execute(state.pool())
+    .await
+    .map_err(map_sqlx_error)?;
+    let affected = res.rows_affected();
+    if affected > 0 {
+        tracing::info!(closed = affected, "closed leftover open rooms on startup");
+    }
+    Ok(affected)
+}
+
+/// Closes rooms whose host has been offline for more than 10 minutes (both DB and in-memory hub)
+/// and prunes expired P2 reservations / idle rate-limiter keys.
+pub async fn close_host_offline_rooms(state: &AppState) -> AppResult<u64> {
+    let hub = state.room_hub();
+    hub.prune_expired_state(Instant::now());
+
+    let candidate_codes: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT code
+        FROM rooms
+        WHERE status = 1
+          AND closed_at IS NULL
+          AND host_offline_since IS NOT NULL
+          AND host_offline_since <= NOW() - INTERVAL '10 minutes'
+        "#,
+    )
+    .fetch_all(state.pool())
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let mut closed = 0u64;
+    for code in candidate_codes {
+        // Double-check live hub state so a just-reconnected host isn't mistakenly evicted.
+        if hub.is_host_online(&code) {
+            let _ = sqlx::query(
+                "UPDATE rooms SET host_offline_since = NULL WHERE code = $1 AND status = 1 AND closed_at IS NULL",
+            )
+            .bind(&code)
+            .execute(state.pool())
+            .await;
+            continue;
+        }
+        let res = sqlx::query(
+            r#"
+            UPDATE rooms
+            SET status = 0, closed_at = NOW(), updated_at = NOW()
+            WHERE code = $1
+              AND status = 1
+              AND closed_at IS NULL
+              AND host_offline_since IS NOT NULL
+              AND host_offline_since <= NOW() - INTERVAL '10 minutes'
+            "#,
+        )
+        .bind(&code)
+        .execute(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        if res.rows_affected() > 0 {
+            closed += 1;
+            hub.close_room(&code, "host-offline-timeout");
+            state.notify_room_closed(&code);
+        }
+    }
+    if closed > 0 {
+        tracing::info!(closed, "auto-closed rooms with host offline > 10m");
+    }
+    Ok(closed)
+}
+
+/// Closes a room in both PostgreSQL and the in-memory `RoomHub` (for admin routes).
+pub async fn admin_force_close_room(
+    state: &AppState,
+    raw_code: &str,
+    reason: &str,
+) -> AppResult<bool> {
+    let code = raw_code.to_ascii_uppercase();
+    let res = sqlx::query(
+        r#"
+        UPDATE rooms
+        SET status = 0, closed_at = NOW(), updated_at = NOW()
+        WHERE code = $1 AND status = 1 AND closed_at IS NULL
+        "#,
+    )
+    .bind(&code)
+    .execute(state.pool())
+    .await
+    .map_err(map_sqlx_error)?;
+    state.room_hub().close_room(&code, reason);
+    state.notify_room_closed(&code);
+    Ok(res.rows_affected() > 0)
+}
+
+/// Background sweeper task that periodically closes host-offline rooms and prunes expired state.
+pub fn spawn_room_maintenance_task(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(ROOM_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate tick right after startup.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Err(err) = close_host_offline_rooms(&state).await {
+                tracing::warn!(error = %err, "room maintenance sweep failed");
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -191,10 +563,12 @@ struct JoinedRoomRow {
     is_public: bool,
     allow_play: bool,
     password_hash: Option<String>,
+    password_version: i32,
     status: i16,
     closed_at: Option<DateTime<Utc>>,
     host_user_id: i64,
     host_username: String,
+    host_status: i16,
     rom_id: i64,
     rom_build_id: i64,
     created_at: DateTime<Utc>,
@@ -204,6 +578,7 @@ struct JoinedRoomRow {
     rom_set_name: String,
     rom_version_label: Option<String>,
     rom_variant_kind: Option<String>,
+    rom_status: i16,
     build_fingerprint: String,
     content_manifest_sha256: String,
     archive_layout: String,
@@ -237,14 +612,20 @@ struct RoomLookupRow {
     password_hash: Option<String>,
     status: i16,
     closed_at: Option<DateTime<Utc>>,
+    rom_is_public: bool,
+    rom_status: i16,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct WsRoomRow {
     host_user_id: i64,
     allow_play: bool,
-    password_hash: Option<String>,
+    password_version: i32,
     closed_at: Option<DateTime<Utc>>,
+    status: i16,
+    updated_at: DateTime<Utc>,
+    rom_status: i16,
+    host_status: i16,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,10 +712,12 @@ SELECT
     r.is_public,
     r.allow_play,
     r.password_hash,
+    r.password_version,
     r.status,
     r.closed_at,
     r.host_user_id,
     u.username AS host_username,
+    u.status AS host_status,
     r.rom_id,
     r.rom_build_id,
     r.created_at,
@@ -344,6 +727,7 @@ SELECT
     rom.set_name_normalized AS rom_set_name,
     rom.version_label AS rom_version_label,
     rom.variant_kind AS rom_variant_kind,
+    rom.status AS rom_status,
     b.build_fingerprint,
     b.content_manifest_sha256,
     b.archive_layout,
@@ -357,62 +741,176 @@ INNER JOIN rom_builds b ON b.id = r.rom_build_id AND b.rom_id = r.rom_id
 INNER JOIN core_artifacts c ON c.id = b.core_artifact_id
 "#;
 
-#[derive(Debug, Serialize)]
-struct RoomsListResponse {
-    rooms: Vec<RoomResponse>,
+#[derive(Debug, Default, Deserialize)]
+struct RoomListQuery {
+    page: Option<i64>,
+    limit: Option<i64>,
+    platform: Option<String>,
 }
 
-async fn list_public_rooms(State(state): State<AppState>) -> AppResult<Json<RoomsListResponse>> {
-    let sql = format!(
-        "{JOINED_ROOM_SELECT} WHERE r.status = 1 AND r.closed_at IS NULL AND r.is_public = TRUE ORDER BY r.created_at DESC, r.id DESC"
+fn normalize_pagination(q: &RoomListQuery) -> (i64, i64, i64) {
+    let page = q.page.unwrap_or(DEFAULT_PAGE).max(1);
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let offset = (page - 1).saturating_mul(limit);
+    (page, limit, offset)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoomsListResponse {
+    rooms: Vec<RoomResponse>,
+    total: i64,
+    page: i64,
+    limit: i64,
+    has_more: bool,
+}
+
+async fn list_public_rooms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RoomListQuery>,
+) -> RoomResult<Json<RoomsListResponse>> {
+    let me = auth::optional_user(&state, &headers).await?;
+    if me.is_none() && !is_guest_play_enabled(&state).await? {
+        return Err(RoomApiError::coded(
+            StatusCode::UNAUTHORIZED,
+            "guest_play_disabled",
+            "请先登录后再查看联机大厅",
+        ));
+    }
+
+    let (page, limit, offset) = normalize_pagination(&query);
+    let platform_filter = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut count_qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+        r#"
+        SELECT COUNT(*)::BIGINT
+        FROM rooms r
+        INNER JOIN users u ON u.id = r.host_user_id
+        INNER JOIN roms rom ON rom.id = r.rom_id
+        WHERE r.status = 1
+          AND r.closed_at IS NULL
+          AND r.is_public = TRUE
+          AND rom.status = 1
+          AND rom.is_public = TRUE
+          AND u.status = 1
+        "#,
     );
-    let rows: Vec<JoinedRoomRow> = sqlx::query_as(&sql)
+    if let Some(p) = platform_filter {
+        count_qb.push(" AND rom.platform = ");
+        count_qb.push_bind(p);
+    }
+    let total: i64 = count_qb
+        .build_query_scalar()
+        .fetch_one(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+
+    let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(JOINED_ROOM_SELECT);
+    qb.push(
+        " WHERE r.status = 1 AND r.closed_at IS NULL AND r.is_public = TRUE AND rom.status = 1 AND rom.is_public = TRUE AND u.status = 1",
+    );
+    if let Some(p) = platform_filter {
+        qb.push(" AND rom.platform = ");
+        qb.push_bind(p);
+    }
+    qb.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
+    qb.push_bind(limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(offset);
+
+    let rows: Vec<JoinedRoomRow> = qb
+        .build_query_as()
         .fetch_all(state.pool())
         .await
         .map_err(map_sqlx_error)?;
 
     let hub = state.room_hub();
-    let rooms = rows
+    let rooms: Vec<RoomResponse> = rows
         .into_iter()
         .map(|row| {
             let snapshot = hub.room_snapshot(&row.code, row.allow_play);
             row.into_response(None, snapshot)
         })
         .collect();
+    let has_more = offset.saturating_add(rooms.len() as i64) < total;
 
-    Ok(Json(RoomsListResponse { rooms }))
+    Ok(Json(RoomsListResponse {
+        rooms,
+        total,
+        page,
+        limit,
+        has_more,
+    }))
 }
 
 async fn list_my_rooms(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> AppResult<Json<RoomsListResponse>> {
+    Query(query): Query<RoomListQuery>,
+) -> RoomResult<Json<RoomsListResponse>> {
     let me = auth::require_user(&state, &headers).await?;
+    let (page, limit, offset) = normalize_pagination(&query);
+
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::BIGINT
+        FROM rooms r
+        INNER JOIN roms rom ON rom.id = r.rom_id
+        WHERE r.status = 1 AND r.closed_at IS NULL AND r.host_user_id = $1 AND rom.status = 1
+        "#,
+    )
+    .bind(me.id)
+    .fetch_one(state.pool())
+    .await
+    .map_err(map_sqlx_error)?;
 
     let sql = format!(
-        "{JOINED_ROOM_SELECT} WHERE r.status = 1 AND r.closed_at IS NULL AND r.host_user_id = $1 ORDER BY r.created_at DESC, r.id DESC"
+        "{JOINED_ROOM_SELECT} WHERE r.status = 1 AND r.closed_at IS NULL AND r.host_user_id = $1 AND rom.status = 1 ORDER BY r.created_at DESC, r.id DESC LIMIT $2 OFFSET $3"
     );
     let rows: Vec<JoinedRoomRow> = sqlx::query_as(&sql)
         .bind(me.id)
+        .bind(limit)
+        .bind(offset)
         .fetch_all(state.pool())
         .await
         .map_err(map_sqlx_error)?;
 
     let hub = state.room_hub();
-    let rooms = rows
+    let rooms: Vec<RoomResponse> = rows
         .into_iter()
         .map(|row| {
             let snapshot = hub.room_snapshot(&row.code, row.allow_play);
             row.into_response(None, snapshot)
         })
         .collect();
+    let has_more = offset.saturating_add(rooms.len() as i64) < total;
 
-    Ok(Json(RoomsListResponse { rooms }))
+    Ok(Json(RoomsListResponse {
+        rooms,
+        total,
+        page,
+        limit,
+        has_more,
+    }))
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct QuickMatchResponse {
     room: RoomResponse,
+    ticket: String,
+    reserve_token: String,
+}
+
+#[derive(Debug, Serialize)]
+struct JoinRoomResponse {
+    room: RoomResponse,
+    ticket: String,
 }
 
 struct ParsedQuickMatch {
@@ -420,7 +918,7 @@ struct ParsedQuickMatch {
     rom_id: Option<i64>,
 }
 
-fn parse_quick_match_body(body: &Bytes) -> AppResult<ParsedQuickMatch> {
+fn parse_quick_match_body(body: &Bytes) -> RoomResult<ParsedQuickMatch> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(ParsedQuickMatch {
             platform: None,
@@ -428,7 +926,7 @@ fn parse_quick_match_body(body: &Bytes) -> AppResult<ParsedQuickMatch> {
         });
     }
 
-    let bad_req = || AppError::BadRequest("参数不合法".into());
+    let bad_req = || RoomApiError::coded(StatusCode::BAD_REQUEST, "bad_request", "参数不合法");
     let val: Value = serde_json::from_slice(body).map_err(|_| bad_req())?;
     if val.is_null() {
         return Ok(ParsedQuickMatch {
@@ -478,20 +976,45 @@ async fn quick_match_room(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<Json<QuickMatchResponse>> {
+) -> RoomResult<Json<QuickMatchResponse>> {
+    check_origin(&headers)?;
     let me = auth::optional_user(&state, &headers).await?;
 
-    if state.get_setting("netplayEnabled").await? != "1"
-        && me.as_ref().map(|u| u.role.as_str()) != Some("admin")
-    {
-        return Err(AppError::Forbidden("管理员已关闭对战功能".into()));
+    let is_admin = me.as_ref().is_some_and(|u| u.role == "admin");
+    if !is_netplay_enabled(&state).await? && !is_admin {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "netplay_disabled",
+            "管理员已关闭对战功能",
+        ));
+    }
+    if me.is_none() && !is_guest_play_enabled(&state).await? {
+        return Err(RoomApiError::coded(
+            StatusCode::UNAUTHORIZED,
+            "guest_play_disabled",
+            "请先登录后再快速匹配",
+        ));
     }
 
     let filter = parse_quick_match_body(&body)?;
+    let hub = state.room_hub();
+    let now_instant = Instant::now();
+    // Query candidate rooms directly from RoomHub so older live rooms are never hidden
+    // behind a LIMIT 100 slice of stale offline rooms in PostgreSQL.
+    let candidate_codes = hub.candidate_rooms_for_quick_match(now_instant);
+    if candidate_codes.is_empty() {
+        return Err(RoomApiError::coded(
+            StatusCode::NOT_FOUND,
+            "no_vacant_room",
+            "当前暂无在线缺 2P 的公开房间，快去开一间吧",
+        ));
+    }
 
     let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(JOINED_ROOM_SELECT);
+    qb.push(" WHERE r.code = ANY(");
+    qb.push_bind(&candidate_codes);
     qb.push(
-        " WHERE r.status = 1 AND r.closed_at IS NULL AND r.is_public = TRUE AND r.password_hash IS NULL",
+        ") AND r.status = 1 AND r.closed_at IS NULL AND r.is_public = TRUE AND r.password_hash IS NULL AND rom.status = 1 AND rom.is_public = TRUE AND u.status = 1",
     );
     if let Some(ref platform) = filter.platform {
         qb.push(" AND rom.platform = ");
@@ -501,7 +1024,7 @@ async fn quick_match_room(
         qb.push(" AND r.rom_id = ");
         qb.push_bind(rom_id);
     }
-    qb.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT 100");
+    qb.push(" ORDER BY r.created_at DESC, r.id DESC");
 
     let rows: Vec<JoinedRoomRow> = qb
         .build_query_as()
@@ -509,54 +1032,44 @@ async fn quick_match_room(
         .await
         .map_err(map_sqlx_error)?;
 
-    let hub = state.room_hub();
     let my_user_id = me.as_ref().map(|u| u.id);
-
-    let mut best: Option<(u8, JoinedRoomRow, RoomLiveSnapshot)> = None;
     for row in rows {
-        let snapshot = hub.room_snapshot(&row.code, row.allow_play);
-        if my_user_id == Some(row.host_user_id) && snapshot.online_count <= 1 {
+        if my_user_id == Some(row.host_user_id) {
             continue;
         }
-
-        let tier: u8 = if snapshot.host_online && snapshot.has_vacant_p2 {
-            0
-        } else if !snapshot.host_online && snapshot.has_vacant_p2 {
-            1
-        } else if snapshot.host_online {
-            2
-        } else {
-            3
-        };
-
-        let should_replace = match &best {
-            None => true,
-            Some((best_tier, best_row, _)) => {
-                (
-                    tier,
-                    std::cmp::Reverse(row.created_at),
-                    std::cmp::Reverse(row.id),
-                ) < (
-                    *best_tier,
-                    std::cmp::Reverse(best_row.created_at),
-                    std::cmp::Reverse(best_row.id),
-                )
-            }
-        };
-        if should_replace {
-            best = Some((tier, row, snapshot));
+        let snapshot_before = hub.room_snapshot_at(&row.code, row.allow_play, now_instant);
+        if !snapshot_before.host_online || !snapshot_before.has_vacant_p2 {
+            continue;
+        }
+        // Atomically reserve the P2 seat for 15s; on race loss try the next candidate room.
+        if let Some(reserve_token) = hub.try_reserve_p2_seat(&row.code, my_user_id, Instant::now())
+        {
+            let guest_id = if my_user_id.is_none() {
+                Some(generate_guest_id())
+            } else {
+                None
+            };
+            let ticket = hub.tickets().issue(
+                &row.code,
+                row.password_version,
+                my_user_id,
+                guest_id,
+                Some(reserve_token.clone()),
+                Utc::now().timestamp(),
+            );
+            return Ok(Json(QuickMatchResponse {
+                room: row.into_response(None, snapshot_before),
+                ticket,
+                reserve_token,
+            }));
         }
     }
 
-    let Some((_, row, snapshot)) = best else {
-        return Err(AppError::NotFound(
-            "当前暂无可直接加入的公开房间，快去开一间吧".into(),
-        ));
-    };
-
-    Ok(Json(QuickMatchResponse {
-        room: row.into_response(None, snapshot),
-    }))
+    Err(RoomApiError::coded(
+        StatusCode::NOT_FOUND,
+        "no_vacant_room",
+        "当前暂无在线缺 2P 的公开房间，快去开一间吧",
+    ))
 }
 
 struct ParsedCreateRoom {
@@ -567,8 +1080,8 @@ struct ParsedCreateRoom {
     password: Option<String>,
 }
 
-fn parse_create_room_body(body: &Bytes) -> AppResult<ParsedCreateRoom> {
-    let bad_req = || AppError::BadRequest("参数不合法".into());
+fn parse_create_room_body(body: &Bytes) -> RoomResult<ParsedCreateRoom> {
+    let bad_req = || RoomApiError::coded(StatusCode::BAD_REQUEST, "bad_request", "参数不合法");
     let val: Value = serde_json::from_slice(body).map_err(|_| bad_req())?;
     let Some(obj) = val.as_object() else {
         return Err(bad_req());
@@ -628,16 +1141,61 @@ fn parse_create_room_body(body: &Bytes) -> AppResult<ParsedCreateRoom> {
 
 async fn create_room(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<Json<RoomResponse>> {
+) -> RoomResult<Json<RoomResponse>> {
+    check_origin(&headers)?;
     let me = auth::require_user(&state, &headers).await?;
 
-    if me.role != "admin" && state.get_setting("netplayEnabled").await? != "1" {
-        return Err(AppError::Forbidden("管理员已关闭对战功能".into()));
+    if me.role != "admin" && !is_netplay_enabled(&state).await? {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "netplay_disabled",
+            "管理员已关闭对战功能",
+        ));
+    }
+
+    if let Err(retry_after_secs) = state.room_hub().check_create_room_quota(me.id) {
+        return Err(RoomApiError::rate_limited(
+            retry_after_secs,
+            "rate_limited",
+            "建房过于频繁，请稍后再试",
+        ));
     }
 
     let input = parse_create_room_body(&body)?;
+
+    if input.password.is_some() {
+        let client_ip = state.client_ip(&headers, peer_ip);
+        if let Err(retry_after_secs) = state.inner.auth_limiter.check(&client_ip) {
+            return Err(RoomApiError::rate_limited(
+                retry_after_secs,
+                "rate_limited",
+                "请求过于频繁，请稍后再试",
+            ));
+        }
+    }
+
+    let max_open_rooms = if me.role == "admin" {
+        MAX_OPEN_ROOMS_PER_ADMIN
+    } else {
+        MAX_OPEN_ROOMS_PER_USER
+    };
+    let open_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM rooms WHERE host_user_id = $1 AND status = 1 AND closed_at IS NULL",
+    )
+    .bind(me.id)
+    .fetch_one(state.pool())
+    .await
+    .map_err(map_sqlx_error)?;
+    if open_count >= max_open_rooms {
+        return Err(RoomApiError::coded(
+            StatusCode::CONFLICT,
+            "too_many_rooms",
+            format!("最多同时开启 {max_open_rooms} 个房间，请先关闭不用的房间"),
+        ));
+    }
 
     let rom: Option<RomForRoomRow> = sqlx::query_as(
         r#"
@@ -654,11 +1212,27 @@ async fn create_room(
     .map_err(map_sqlx_error)?;
 
     let Some(rom) = rom else {
-        return Err(AppError::NotFound("ROM 不存在".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "游戏不存在",
+        ));
     };
 
     if rom.user_id != me.id && !rom.is_public && me.role != "admin" {
-        return Err(AppError::Forbidden("无权使用该 ROM".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "无权使用该游戏",
+        ));
+    }
+
+    if !rom.is_public && input.is_public {
+        return Err(RoomApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "private_rom_public_room",
+            "私密游戏不能创建公开房间",
+        ));
     }
 
     let Some(ready) = ready_active_build(
@@ -668,7 +1242,11 @@ async fn create_room(
     )
     .await?
     else {
-        return Err(AppError::Conflict("ROM 当前构建尚未通过验证".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::CONFLICT,
+            "conflict",
+            "该游戏当前版本尚未通过验证",
+        ));
     };
 
     let password_hash = match input.password {
@@ -683,9 +1261,9 @@ async fn create_room(
             r#"
             INSERT INTO rooms (
                 code, host_user_id, rom_id, rom_build_id,
-                name, is_public, allow_play, password_hash
+                name, is_public, allow_play, password_hash, host_offline_since
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
             RETURNING id, code, host_user_id, rom_id, rom_build_id,
                       name, is_public, allow_play, password_hash, created_at
             "#,
@@ -709,17 +1287,15 @@ async fn create_room(
             Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() && attempt < 4 => {
                 continue;
             }
-            Err(err) => return Err(map_sqlx_error(err)),
+            Err(err) => return Err(map_sqlx_error(err).into()),
         }
     }
 
     let inserted = inserted_opt
         .ok_or_else(|| AppError::Internal("failed to allocate unique room code".into()))?;
 
-    state
-        .room_hub()
-        .ensure_room(&inserted.code, me.id, inserted.allow_play);
-
+    // Do NOT pre-insert empty RoomState into RoomHub here; add_peer creates it on demand
+    // when the first WebSocket connects, preventing empty-room memory leaks.
     Ok(Json(RoomResponse {
         id: inserted.id,
         code: inserted.code,
@@ -758,12 +1334,39 @@ async fn join_room(
     OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<Json<RoomResponse>> {
+) -> RoomResult<Json<JoinRoomResponse>> {
+    check_origin(&headers)?;
     let code = raw_code.to_ascii_uppercase();
-    let password = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("password").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
+
+    let me = auth::optional_user(&state, &headers).await?;
+    let is_admin = me.as_ref().is_some_and(|u| u.role == "admin");
+    if !is_netplay_enabled(&state).await? && !is_admin {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "netplay_disabled",
+            "管理员已关闭对战功能",
+        ));
+    }
+    if me.is_none() && !is_guest_play_enabled(&state).await? {
+        return Err(RoomApiError::coded(
+            StatusCode::UNAUTHORIZED,
+            "guest_play_disabled",
+            "请先登录后再加入房间",
+        ));
+    }
+
+    let parsed_body = serde_json::from_slice::<Value>(&body).ok();
+    let password = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("password").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let reserve_token = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("reserveToken").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
 
     let sql = format!("{JOINED_ROOM_SELECT} WHERE r.code = $1 LIMIT 1");
     let row: Option<JoinedRoomRow> = sqlx::query_as(&sql)
@@ -773,41 +1376,75 @@ async fn join_room(
         .map_err(map_sqlx_error)?;
 
     let Some(row) = row else {
-        return Err(AppError::NotFound("房间不存在或已关闭".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::NOT_FOUND,
+            "room_not_found",
+            "房间不存在",
+        ));
     };
-    if row.closed_at.is_some() || row.status != 1 {
-        return Err(AppError::NotFound("房间不存在或已关闭".into()));
+    if row.closed_at.is_some() || row.status != 1 || row.rom_status != 1 || row.host_status != 1 {
+        return Err(RoomApiError::coded(
+            StatusCode::GONE,
+            "room_closed",
+            "房间已关闭",
+        ));
     }
 
-    let me = auth::optional_user(&state, &headers).await?;
     let is_host_or_admin = me
         .as_ref()
         .is_some_and(|u| u.id == row.host_user_id || u.role == "admin");
 
-    if let Some(hash) = &row.password_hash {
-        if !is_host_or_admin {
-            let client_ip = extract_client_ip_with_hops(
-                &headers,
-                peer_ip,
-                state.config().trust_proxy_headers,
-                state.config().trusted_proxy_hops,
-            );
-            if let Err(retry_after_secs) = state.inner.auth_limiter.check(&client_ip) {
-                return Err(AppError::RateLimited { retry_after_secs });
-            }
-            if password.is_empty() {
-                return Err(AppError::RoomPasswordRequired("此房间需要密码".into()));
-            }
-            let verified = pa_storage::verify_password(password, hash.clone()).await?;
-            if !verified.valid {
-                return Err(AppError::RoomPasswordRequired("密码不正确".into()));
-            }
+    if let Some(hash) = &row.password_hash
+        && !is_host_or_admin
+    {
+        let client_ip = extract_client_ip_with_hops(
+            &headers,
+            peer_ip,
+            state.config().trust_proxy_headers,
+            state.config().trusted_proxy_hops,
+        );
+        if let Err(retry_after_secs) = state.inner.auth_limiter.check(&client_ip) {
+            return Err(RoomApiError::rate_limited(
+                retry_after_secs,
+                "rate_limited",
+                "请求过于频繁，请稍后再试",
+            ));
+        }
+        if password.is_empty() {
+            return Err(RoomApiError::password_required(
+                "room_password_required",
+                "此房间需要密码",
+            ));
+        }
+        let verified = pa_storage::verify_password(password, hash.clone()).await?;
+        if !verified.valid {
+            return Err(RoomApiError::password_required(
+                "bad_room_password",
+                "密码不正确",
+            ));
         }
     }
 
+    let user_id = me.as_ref().map(|u| u.id);
+    let guest_id = if user_id.is_none() {
+        Some(generate_guest_id())
+    } else {
+        None
+    };
+    let ticket = state.room_hub().tickets().issue(
+        &code,
+        row.password_version,
+        user_id,
+        guest_id,
+        reserve_token,
+        Utc::now().timestamp(),
+    );
     let snapshot = state.room_hub().room_snapshot(&code, row.allow_play);
 
-    Ok(Json(row.into_response(None, snapshot)))
+    Ok(Json(JoinRoomResponse {
+        room: row.into_response(None, snapshot),
+        ticket,
+    }))
 }
 
 struct ParsedPatchRoom {
@@ -818,8 +1455,8 @@ struct ParsedPatchRoom {
     password: Option<Option<String>>,
 }
 
-fn parse_patch_room_body(body: &Bytes) -> AppResult<ParsedPatchRoom> {
-    let bad_req = || AppError::BadRequest("参数不合法".into());
+fn parse_patch_room_body(body: &Bytes) -> RoomResult<ParsedPatchRoom> {
+    let bad_req = || RoomApiError::coded(StatusCode::BAD_REQUEST, "bad_request", "参数不合法");
     let val: Value = serde_json::from_slice(body).map_err(|_| bad_req())?;
     let Some(obj) = val.as_object() else {
         return Err(bad_req());
@@ -888,16 +1525,19 @@ async fn update_room(
     Path(raw_code): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<Json<RoomResponse>> {
+) -> RoomResult<Json<RoomResponse>> {
+    check_origin(&headers)?;
     let me = auth::require_user(&state, &headers).await?;
     let code = raw_code.to_ascii_uppercase();
 
     let row: Option<RoomLookupRow> = sqlx::query_as(
         r#"
-        SELECT id, host_user_id, rom_id, name, is_public, allow_play,
-               password_hash, status, closed_at
-        FROM rooms
-        WHERE code = $1
+        SELECT r.id, r.host_user_id, r.rom_id, r.name, r.is_public, r.allow_play,
+               r.password_hash, r.status, r.closed_at,
+               rom.is_public AS rom_is_public, rom.status AS rom_status
+        FROM rooms r
+        INNER JOIN roms rom ON rom.id = r.rom_id
+        WHERE r.code = $1
         LIMIT 1
         "#,
     )
@@ -907,25 +1547,45 @@ async fn update_room(
     .map_err(map_sqlx_error)?;
 
     let Some(row) = row else {
-        return Err(AppError::NotFound("房间不存在".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::NOT_FOUND,
+            "room_not_found",
+            "房间不存在",
+        ));
     };
-    if row.status != 1 {
-        return Err(AppError::NotFound("房间不存在".into()));
-    }
-    if row.closed_at.is_some() {
-        return Err(AppError::Gone("房间已关闭".into()));
+    if row.status != 1 || row.closed_at.is_some() || row.rom_status != 1 {
+        return Err(RoomApiError::coded(
+            StatusCode::GONE,
+            "room_closed",
+            "房间已关闭",
+        ));
     }
     if row.host_user_id != me.id && me.role != "admin" {
-        return Err(AppError::Forbidden("无权修改该房间".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "无权修改该房间",
+        ));
     }
 
     let patch = parse_patch_room_body(&body)?;
-    if let Some(requested_rom_id) = patch.rom_id {
-        if requested_rom_id != row.rom_id {
-            return Err(AppError::Conflict(
-                "房间游戏和版本已锁定，请关闭后重新建房".into(),
-            ));
-        }
+    if let Some(requested_rom_id) = patch.rom_id
+        && requested_rom_id != row.rom_id
+    {
+        return Err(RoomApiError::coded(
+            StatusCode::CONFLICT,
+            "conflict",
+            "房间游戏和版本已锁定，请关闭后重新建房",
+        ));
+    }
+
+    let new_is_public = patch.is_public.unwrap_or(row.is_public);
+    if new_is_public && !row.rom_is_public {
+        return Err(RoomApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "private_rom_public_room",
+            "私密游戏不能设为公开房间",
+        ));
     }
 
     let has_changes = patch.name.is_some()
@@ -934,41 +1594,61 @@ async fn update_room(
         || patch.password.is_some();
 
     let allow_play_in_patch = patch.allow_play;
+    let password_changed = patch.password.is_some();
+    let password_set_or_rotated = matches!(patch.password, Some(Some(_)));
 
     if has_changes {
         let new_name = patch.name.unwrap_or(row.name);
-        let new_is_public = patch.is_public.unwrap_or(row.is_public);
         let new_allow_play = patch.allow_play.unwrap_or(row.allow_play);
         let new_password_hash = match patch.password {
             None => row.password_hash,
             Some(None) => None,
             Some(Some(pw)) => Some(pa_storage::hash_password(pw).await?),
         };
+        let version_delta: i32 = if password_changed { 1 } else { 0 };
 
-        sqlx::query(
+        let updated_at_opt: Option<(DateTime<Utc>,)> = sqlx::query_as(
             r#"
             UPDATE rooms
             SET name = $1,
                 is_public = $2,
                 allow_play = $3,
                 password_hash = $4,
-                updated_at = NOW()
-            WHERE id = $5
+                password_version = password_version + $5,
+                updated_at = GREATEST(NOW(), updated_at + INTERVAL '1 microsecond')
+            WHERE id = $6 AND status = 1 AND closed_at IS NULL
+            RETURNING updated_at
             "#,
         )
         .bind(&new_name)
         .bind(new_is_public)
         .bind(new_allow_play)
         .bind(new_password_hash.as_deref())
+        .bind(version_delta)
         .bind(row.id)
-        .execute(state.pool())
+        .fetch_optional(state.pool())
         .await
         .map_err(map_sqlx_error)?;
+
+        let Some((updated_at,)) = updated_at_opt else {
+            return Err(RoomApiError::coded(
+                StatusCode::GONE,
+                "room_closed",
+                "房间已关闭",
+            ));
+        };
 
         if let Some(updated_allow_play) = allow_play_in_patch {
             state
                 .room_hub()
-                .set_room_allow_play(&code, updated_allow_play);
+                .set_room_allow_play(&code, updated_allow_play, Some(updated_at));
+        }
+        if password_set_or_rotated {
+            state.room_hub().kick_non_privileged_peers(
+                &code,
+                close_code::FORBIDDEN,
+                "password-changed",
+            );
         }
     }
 
@@ -987,7 +1667,8 @@ async fn close_room(
     State(state): State<AppState>,
     Path(raw_code): Path<String>,
     headers: HeaderMap,
-) -> AppResult<Json<Value>> {
+) -> RoomResult<Json<Value>> {
+    check_origin(&headers)?;
     let me = auth::require_user(&state, &headers).await?;
     let code = raw_code.to_ascii_uppercase();
 
@@ -999,21 +1680,30 @@ async fn close_room(
             .map_err(map_sqlx_error)?;
 
     let Some((host_user_id,)) = row else {
-        return Err(AppError::NotFound("房间不存在".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::NOT_FOUND,
+            "room_not_found",
+            "房间不存在",
+        ));
     };
 
     if host_user_id != me.id && me.role != "admin" {
-        return Err(AppError::Forbidden("无权关闭该房间".into()));
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "无权关闭该房间",
+        ));
     }
 
     sqlx::query(
-        "UPDATE rooms SET closed_at = NOW(), status = 0, updated_at = NOW() WHERE code = $1",
+        "UPDATE rooms SET closed_at = COALESCE(closed_at, NOW()), status = 0, updated_at = NOW() WHERE code = $1",
     )
     .bind(&code)
     .execute(state.pool())
     .await
     .map_err(map_sqlx_error)?;
 
+    state.room_hub().close_room(&code, "room-closed");
     state.notify_room_closed(&code);
 
     Ok(Json(json!({ "ok": true })))
@@ -1021,166 +1711,413 @@ async fn close_room(
 
 #[derive(Debug, Default, Deserialize)]
 struct WsQuery {
-    password: Option<String>,
     #[serde(rename = "clientId")]
     client_id: Option<String>,
+    ticket: Option<String>,
 }
 
 async fn room_ws(
     State(state): State<AppState>,
     Path(raw_code): Path<String>,
     Query(query): Query<WsQuery>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
-) -> AppResult<Response> {
+) -> RoomResult<Response> {
+    check_origin(&headers)?;
     let code = raw_code.to_ascii_uppercase();
     let me = auth::optional_user(&state, &headers).await?;
 
-    let netplay_enabled = state.get_setting("netplayEnabled").await? == "1";
     let is_admin = me.as_ref().is_some_and(|u| u.role == "admin");
+    let netplay_enabled = is_netplay_enabled(&state).await?;
+    if !netplay_enabled && !is_admin {
+        return Err(RoomApiError::coded(
+            StatusCode::FORBIDDEN,
+            "netplay_disabled",
+            "管理员已关闭对战功能",
+        ));
+    }
+    let guest_play_enabled = is_guest_play_enabled(&state).await?;
+    if me.is_none() && !guest_play_enabled {
+        return Err(RoomApiError::coded(
+            StatusCode::UNAUTHORIZED,
+            "guest_play_disabled",
+            "请先登录后再连接房间",
+        ));
+    }
 
-    let mut room_meta: Option<WsRoomRow> = None;
-    let reject_reason: Option<&'static str> = if !netplay_enabled && !is_admin {
-        Some("netplay-disabled")
-    } else {
-        let row: Option<WsRoomRow> = sqlx::query_as(
-            r#"
-            SELECT host_user_id, allow_play, password_hash, closed_at
-            FROM rooms
-            WHERE code = $1 AND status = 1
-            LIMIT 1
-            "#,
-        )
-        .bind(&code)
-        .fetch_optional(state.pool())
-        .await
-        .map_err(map_sqlx_error)?;
-
-        match row {
-            None => Some("room-not-found"),
-            Some(r) if r.closed_at.is_some() => Some("room-not-found"),
-            Some(r) => {
-                let is_host_or_admin = me
-                    .as_ref()
-                    .is_some_and(|u| u.id == r.host_user_id || u.role == "admin");
-                if let Some(hash) = &r.password_hash {
-                    if !is_host_or_admin {
-                        let pw = query.password.unwrap_or_default();
-                        let verified = pa_storage::verify_password(pw, hash.clone()).await?;
-                        if !verified.valid {
-                            Some("bad-password")
-                        } else {
-                            room_meta = Some(r);
-                            None
-                        }
-                    } else {
-                        room_meta = Some(r);
-                        None
-                    }
-                } else {
-                    room_meta = Some(r);
-                    None
-                }
-            }
-        }
+    let client_ip = state.client_ip(&headers, peer_ip);
+    let Some(ip_guard) = state.room_hub().try_acquire_ip_slot(&client_ip) else {
+        return Err(RoomApiError::rate_limited(
+            5,
+            "too_many_connections",
+            "当前 IP 连接数已达上限",
+        ));
     };
 
     let client_id = query.client_id;
-    Ok(ws.on_upgrade(move |socket| {
-        handle_room_ws(socket, state, code, me, client_id, room_meta, reject_reason)
-    }))
+    let ticket = query.ticket;
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
+            handle_room_ws(
+                socket, state, code, me, client_id, ticket, client_ip, ip_guard,
+            )
+        }))
 }
 
+async fn send_ws_error_and_close(
+    socket: &mut WebSocket,
+    reason: &str,
+    code: &str,
+    ws_close_code: u16,
+) {
+    let payload = rejection_error_with_code(reason, code);
+    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(payload.into()))).await;
+    let _ = tokio::time::timeout(
+        WS_SEND_TIMEOUT,
+        socket.send(Message::Close(Some(CloseFrame {
+            code: ws_close_code,
+            reason: reason.to_string().into(),
+        }))),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_room_ws(
     mut socket: WebSocket,
     state: AppState,
     code: String,
     me: Option<AuthenticatedUser>,
     client_id: Option<String>,
-    room_meta: Option<WsRoomRow>,
-    reject_reason: Option<&'static str>,
+    ticket_raw: Option<String>,
+    client_ip: String,
+    _ip_guard: IpConnGuard,
 ) {
-    if let Some(reason) = reject_reason {
-        let err_json = pa_netplay::rejection_error_json(reason);
-        let _ = socket.send(Message::Text(err_json.into())).await;
-        let _ = socket.send(Message::Close(None)).await;
+    // Subscribe BEFORE querying DB so any concurrent close_room() is guaranteed to notify us.
+    let mut room_close_rx = state.subscribe_room_close(&code);
+
+    let room_row: Result<Option<WsRoomRow>, sqlx::Error> = sqlx::query_as(
+        r#"
+        SELECT r.host_user_id, r.allow_play, r.password_version, r.closed_at,
+               r.status, r.updated_at, rom.status AS rom_status, u.status AS host_status
+        FROM rooms r
+        INNER JOIN roms rom ON rom.id = r.rom_id
+        INNER JOIN users u ON u.id = r.host_user_id
+        WHERE r.code = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(state.pool())
+    .await;
+
+    let room = match room_row {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            send_ws_error_and_close(
+                &mut socket,
+                "room-not-found",
+                "room_not_found",
+                close_code::ROOM_CLOSED,
+            )
+            .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, room = %code, "failed to query room on WS connect");
+            send_ws_error_and_close(&mut socket, "internal", "internal", close_code::ROOM_CLOSED)
+                .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        }
+    };
+
+    if room.status != 1 || room.closed_at.is_some() || room.rom_status != 1 || room.host_status != 1
+    {
+        send_ws_error_and_close(
+            &mut socket,
+            "room-closed",
+            "room_closed",
+            close_code::ROOM_CLOSED,
+        )
+        .await;
+        state.prune_room_close_channel_if_idle(&code);
         return;
     }
 
-    let Some(room) = room_meta else {
-        return;
-    };
+    let is_host_or_admin = me
+        .as_ref()
+        .is_some_and(|u| u.id == room.host_user_id || u.role == "admin");
+    let is_admin = me.as_ref().is_some_and(|u| u.role == "admin");
 
+    // Non-host, non-admin connections (including passwordless rooms) MUST present a valid HMAC ticket.
+    let mut guest_id: Option<String> = None;
+    let mut reserve_token: Option<String> = None;
+    if !is_host_or_admin {
+        let Some(ref raw_ticket) = ticket_raw else {
+            send_ws_error_and_close(
+                &mut socket,
+                "ticket-required",
+                "invalid_ticket",
+                close_code::INVALID_TICKET,
+            )
+            .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        };
+        let claims =
+            match state
+                .room_hub()
+                .tickets()
+                .verify(raw_ticket, &code, Utc::now().timestamp())
+            {
+                Ok(c) => c,
+                Err(TicketError::Expired) => {
+                    send_ws_error_and_close(
+                        &mut socket,
+                        "ticket-expired",
+                        "invalid_ticket",
+                        close_code::INVALID_TICKET,
+                    )
+                    .await;
+                    state.prune_room_close_channel_if_idle(&code);
+                    return;
+                }
+                Err(_) => {
+                    send_ws_error_and_close(
+                        &mut socket,
+                        "invalid-ticket",
+                        "invalid_ticket",
+                        close_code::INVALID_TICKET,
+                    )
+                    .await;
+                    state.prune_room_close_channel_if_idle(&code);
+                    return;
+                }
+            };
+        if claims.password_version != room.password_version {
+            send_ws_error_and_close(
+                &mut socket,
+                "password-changed",
+                "password_changed",
+                close_code::FORBIDDEN,
+            )
+            .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        }
+        let caller_user_id = me.as_ref().map(|u| u.id);
+        if claims.user_id != caller_user_id {
+            send_ws_error_and_close(
+                &mut socket,
+                "ticket-identity-mismatch",
+                "invalid_ticket",
+                close_code::INVALID_TICKET,
+            )
+            .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        }
+        if claims.user_id.is_none() && !is_guest_play_enabled(&state).await.unwrap_or(false) {
+            send_ws_error_and_close(
+                &mut socket,
+                "guest-play-disabled",
+                "guest_play_disabled",
+                close_code::FORBIDDEN,
+            )
+            .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        }
+        guest_id = claims.guest_id;
+        reserve_token = claims.reserve_token;
+    }
+
+    // Issue short-lived Coturn credentials only to authenticated users or valid ticket holders,
+    // strictly rate-limited per IP and per user/guest identity.
     let ice_servers = if let Some(turn) = &state.config().turn {
-        let who = me
-            .as_ref()
-            .map(|u| u.id.to_string())
-            .unwrap_or_else(|| "guest".to_string());
-        let subject = format!("room-{code}-{who}");
-        turn.issue_ice_servers(&subject, Utc::now().timestamp())
+        let (who, subject_key) = if let Some(ref u) = me {
+            (u.id.to_string(), format!("u:{}", u.id))
+        } else if let Some(ref gid) = guest_id {
+            let short: String = gid.chars().take(12).collect();
+            (format!("g-{short}"), format!("g:{gid}"))
+        } else {
+            // Unreachable because non-host/admin requires a valid ticket
+            ("anon".to_string(), format!("ip:{client_ip}"))
+        };
+        if state.room_hub().check_turn_quota(&client_ip, &subject_key) {
+            let subject = format!("room-{code}-{who}");
+            turn.issue_ice_servers(&subject, Utc::now().timestamp())
+        } else {
+            tracing::warn!(room = %code, ip = %client_ip, "TURN credential quota exceeded; omitting TURN servers");
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
 
+    let caller_is_host_user = me.as_ref().is_some_and(|u| u.id == room.host_user_id);
     let peer_user = me.map(|u| PeerUser {
         id: u.id,
         username: u.username,
     });
 
-    let mut close_rx = state.subscribe_room_close(&code);
-    let (peer_id, mut outbound_rx) = state.room_hub().add_peer(
+    let added = state.room_hub().add_peer(
         &code,
-        room.host_user_id,
-        room.allow_play,
-        peer_user,
-        client_id,
-        ice_servers,
+        AddPeerOptions {
+            host_user_id: room.host_user_id,
+            allow_play: room.allow_play,
+            config_updated_at: Some(room.updated_at),
+            user: peer_user,
+            is_admin,
+            guest_id,
+            client_id,
+            reserve_token,
+            ice_servers,
+        },
     );
 
+    let (peer_id, mut peer_ch) = match added {
+        Ok(pair) => pair,
+        Err(AddPeerError::RoomFull) => {
+            send_ws_error_and_close(&mut socket, "room-full", "room_full", close_code::ROOM_FULL)
+                .await;
+            state.prune_room_close_channel_if_idle(&code);
+            return;
+        }
+    };
+
+    if caller_is_host_user && state.room_hub().is_host_online(&code) {
+        let pool = state.pool().clone();
+        let code_cl = code.clone();
+        tokio::spawn(async move {
+            let _ = sqlx::query(
+                "UPDATE rooms SET host_offline_since = NULL WHERE code = $1 AND status = 1 AND closed_at IS NULL",
+            )
+            .bind(&code_cl)
+            .execute(&pool)
+            .await;
+        });
+    }
+
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the first ping fires after 20s.
+    ping_interval.tick().await;
+    let mut last_activity = Instant::now();
+    let mut msg_limiter = TokenBucket::new(WS_MSG_RATE_PER_SEC, WS_MSG_BURST);
+
     loop {
         tokio::select! {
             biased;
-            _ = close_rx.recv() => {
+            _ = room_close_rx.recv() => {
                 let closed_json = json!({ "type": "room-closed" }).to_string();
-                let _ = ws_tx.send(Message::Text(closed_json.into())).await;
-                let _ = ws_tx.send(Message::Close(None)).await;
+                let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(closed_json.into()))).await;
+                let _ = tokio::time::timeout(
+                    WS_SEND_TIMEOUT,
+                    ws_tx.send(Message::Close(Some(CloseFrame {
+                        code: close_code::ROOM_CLOSED,
+                        reason: "room-closed".into(),
+                    }))),
+                ).await;
                 break;
             }
-            cmd = outbound_rx.recv() => {
+            notice = &mut peer_ch.close_rx => {
+                if let Ok(n) = notice {
+                    if let Some(final_text) = n.final_text {
+                        let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(final_text.into()))).await;
+                    }
+                    let _ = tokio::time::timeout(
+                        WS_SEND_TIMEOUT,
+                        ws_tx.send(Message::Close(Some(CloseFrame {
+                            code: n.code,
+                            reason: n.reason.into(),
+                        }))),
+                    ).await;
+                }
+                break;
+            }
+            cmd = peer_ch.text_rx.recv() => {
                 match cmd {
                     Some(OutboundWs::Text(t)) => {
-                        if ws_tx.send(Message::Text(t.into())).await.is_err() {
-                            break;
+                        match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(t.into()))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
                         }
                     }
-                    Some(OutboundWs::Close { code: c, reason }) => {
-                        let _ = ws_tx
-                            .send(Message::Close(Some(CloseFrame {
-                                code: c,
-                                reason: reason.into(),
-                            })))
-                            .await;
-                        break;
-                    }
                     None => break,
+                }
+            }
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= WS_PONG_TIMEOUT {
+                    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Close(None))).await;
+                    break;
+                }
+                match tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Ping(Bytes::new()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(t))) => {
-                        state.room_hub().handle_client_text(&code, &peer_id, &t);
+                        last_activity = Instant::now();
+                        if t.len() > MAX_WS_MESSAGE_BYTES {
+                            let err = rejection_error_with_code("message-too-large", "payload_too_large");
+                            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(err.into()))).await;
+                            let _ = tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_tx.send(Message::Close(Some(CloseFrame {
+                                    code: close_code::RATE_LIMITED,
+                                    reason: "message-too-large".into(),
+                                }))),
+                            ).await;
+                            break;
+                        }
+                        if msg_limiter.try_consume().is_err() {
+                            let err = rejection_error_with_code("rate-limited", "rate_limited");
+                            let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(Message::Text(err.into()))).await;
+                            let _ = tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                ws_tx.send(Message::Close(Some(CloseFrame {
+                                    code: close_code::RATE_LIMITED,
+                                    reason: "rate-limited".into(),
+                                }))),
+                            ).await;
+                            break;
+                        }
+                        if state.room_hub().handle_client_text(&code, &peer_id, &t)
+                            == HandleMessageOutcome::Leave
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Ping(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_activity = Instant::now();
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         break;
                     }
-                    _ => {}
                 }
             }
         }
     }
 
-    drop(close_rx);
-    state.room_hub().remove_peer(&code, &peer_id);
+    drop(room_close_rx);
+    let rm = state.room_hub().remove_peer(&code, &peer_id);
     state.prune_room_close_channel_if_idle(&code);
+
+    if rm.was_host && !rm.host_still_online && !state.room_hub().is_host_online(&code) {
+        let _ = sqlx::query(
+            "UPDATE rooms SET host_offline_since = NOW(), updated_at = NOW() WHERE code = $1 AND status = 1 AND closed_at IS NULL",
+        )
+        .bind(&code)
+        .execute(state.pool())
+        .await;
+    }
 }

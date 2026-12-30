@@ -660,25 +660,45 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
     assert_friendly_coop_copy(&join_html);
 
     // Simulate 2 online peers in RoomHub -> seat_hint transitions to "多人同房游玩中"
-    let (_p1, _rx1) = h.state.room_hub().add_peer(
-        "AB23CD",
-        host_user.id,
-        true,
-        Some(PeerUser {
-            id: host_user.id,
-            username: host_user.username.clone(),
-        }),
-        Some("tab-1".into()),
-        Vec::new(),
-    );
-    let (_p2, _rx2) = h.state.room_hub().add_peer(
-        "AB23CD",
-        host_user.id,
-        true,
-        None,
-        Some("tab-2".into()),
-        Vec::new(),
-    );
+    let (_p1, _rx1) = h
+        .state
+        .room_hub()
+        .add_peer(
+            "AB23CD",
+            pa_netplay::AddPeerOptions {
+                host_user_id: host_user.id,
+                allow_play: true,
+                config_updated_at: None,
+                user: Some(PeerUser {
+                    id: host_user.id,
+                    username: host_user.username.clone(),
+                }),
+                is_admin: false,
+                guest_id: None,
+                client_id: Some("tab-1".into()),
+                reserve_token: None,
+                ice_servers: Vec::new(),
+            },
+        )
+        .expect("add host peer");
+    let (_p2, _rx2) = h
+        .state
+        .room_hub()
+        .add_peer(
+            "AB23CD",
+            pa_netplay::AddPeerOptions {
+                host_user_id: host_user.id,
+                allow_play: true,
+                config_updated_at: None,
+                user: None,
+                is_admin: false,
+                guest_id: Some("guest-test-2".into()),
+                client_id: Some("tab-2".into()),
+                reserve_token: None,
+                ice_servers: Vec::new(),
+            },
+        )
+        .expect("add guest peer");
 
     let play_with_room_html = h
         .client

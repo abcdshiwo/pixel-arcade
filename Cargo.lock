@@ -1752,11 +1752,15 @@ dependencies = [
 name = "pa-netplay"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "dashmap",
+ "hmac",
  "pa-core",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

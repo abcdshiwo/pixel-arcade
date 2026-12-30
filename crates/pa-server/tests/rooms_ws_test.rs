@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,9 +6,13 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use pa_core::turn::TurnConfig;
+use pa_netplay::{MAX_CONNECTIONS_PER_IP, MAX_WS_MESSAGE_BYTES, close_code};
 use pa_server::auth::create_session;
 use pa_server::build_app;
 use pa_server::config::ServerConfig;
+use pa_server::routes::rooms::{
+    admin_force_close_room, close_all_open_rooms_on_startup, close_host_offline_rooms,
+};
 use pa_server::state::{AppState, AuthenticatedUser};
 use pa_storage::{
     BlobStore, LocalFsBlobStore, connect_pool, ensure_asset_record, hash_password, run_migrations,
@@ -35,12 +40,13 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start(rate_limit_auth_per_min: u32, with_turn: bool) -> Self {
-        let admin_db_url = std::env::var("TEST_DATABASE_URL")
+        let admin_db_url = std::env::var("PA_TEST_PG_ADMIN_URL")
+            .or_else(|_| std::env::var("TEST_DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:25432/postgres".to_string());
 
         let mut rnd = [0u8; 6];
         rand::thread_rng().fill_bytes(&mut rnd);
-        let db_name = format!("pa_srv_d_{}", hex::encode(rnd));
+        let db_name = format!("pa_srv_r_{}", hex::encode(rnd));
 
         let admin_pool = connect_pool(&admin_db_url, 2)
             .await
@@ -48,13 +54,13 @@ impl TestHarness {
         sqlx::query(&format!("CREATE DATABASE {db_name}"))
             .execute(&admin_pool)
             .await
-            .expect("create isolated pa_srv_d_* test DB");
+            .expect("create isolated test DB");
         admin_pool.close().await;
 
         let mut db_url = Url::parse(&admin_db_url).expect("parse admin DB URL");
         db_url.set_path(&format!("/{db_name}"));
 
-        let pool = connect_pool(db_url.as_str(), 8)
+        let pool = connect_pool(db_url.as_str(), 12)
             .await
             .expect("connect to isolated test DB");
         run_migrations(&pool).await.expect("run migrations");
@@ -66,18 +72,22 @@ impl TestHarness {
             .expect("create asset root");
         let blob_store: Arc<dyn BlobStore> = Arc::new(LocalFsBlobStore::new(&asset_root));
 
-        let mut config = ServerConfig::default();
-        config.database_url = db_url.to_string();
-        config.asset_root = asset_root;
-        config.cores_dir = temp_dir.path().join("cores");
-        config.bios_dir = temp_dir.path().join("bios");
-        config.saves_dir = temp_dir.path().join("saves");
-        config.web_dist_dir = temp_dir.path().join("dist");
-        config.rate_limit_auth_per_min = rate_limit_auth_per_min;
-        config.trust_proxy_headers = true;
+        let mut config = ServerConfig {
+            database_url: db_url.to_string(),
+            asset_root,
+            cores_dir: temp_dir.path().join("cores"),
+            bios_dir: temp_dir.path().join("bios"),
+            saves_dir: temp_dir.path().join("saves"),
+            web_dist_dir: temp_dir.path().join("dist"),
+            rate_limit_auth_per_min,
+            trust_proxy_headers: true,
+            ..ServerConfig::default()
+        };
         if with_turn {
             config.turn = TurnConfig::from_env_values(
-                Some("turn:203.0.113.10:3478?transport=udp, turns:turn.example.com:5349?transport=tcp"),
+                Some(
+                    "turn:203.0.113.10:3478?transport=udp, turns:arcade.example.com:5349?transport=tcp",
+                ),
                 Some("arcade-turn-shared-secret"),
                 Some("600"),
             )
@@ -110,6 +120,18 @@ impl TestHarness {
             server_task,
             _temp_dir: temp_dir,
         }
+    }
+
+    async fn set_setting(&self, key: &str, value: &str) {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await
+        .expect("upsert setting");
+        self.state.invalidate_settings_cache().await;
     }
 
     async fn create_user_with_cookie(
@@ -202,10 +224,7 @@ impl TestHarness {
         core_id
     }
 
-    /// Seeds a ROM + active complete build in one of three publication states:
-    /// - `"manual"`: manual upload (`static_failure_details_json = {"sourceKind":"manual"}`)
-    /// - `"verified"`: batch-imported build with an accepted `passed` validation run
-    /// - `"unverified_batch"`: batch-imported build without an accepted validation run
+    #[allow(clippy::too_many_arguments)]
     async fn seed_rom_with_build(
         &self,
         owner_id: i64,
@@ -348,6 +367,38 @@ impl TestHarness {
         (rom_id, build_id)
     }
 
+    async fn create_room(&self, client: &reqwest::Client, cookie: &str, body: Value) -> Value {
+        let res = client
+            .post(format!("{}/api/rooms", self.base_url))
+            .header("Cookie", cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "create_room failed");
+        res.json().await.unwrap()
+    }
+
+    async fn join_ticket(
+        &self,
+        client: &reqwest::Client,
+        code: &str,
+        cookie: Option<&str>,
+        body: Value,
+    ) -> (Value, String) {
+        let mut req = client
+            .post(format!("{}/api/rooms/{code}/join", self.base_url))
+            .json(&body);
+        if let Some(c) = cookie {
+            req = req.header("Cookie", c);
+        }
+        let res = req.send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "join_room failed for {code}");
+        let v: Value = res.json().await.unwrap();
+        let ticket = v["ticket"].as_str().expect("ticket string").to_string();
+        (v["room"].clone(), ticket)
+    }
+
     async fn cleanup(self) {
         self.server_task.abort();
         let _ = self.server_task.await;
@@ -395,911 +446,96 @@ async fn recv_ws_json(ws: &mut WsStream) -> Value {
     }
 }
 
+async fn expect_ws_close_code(ws: &mut WsStream, expected_code: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = tokio::time::timeout(rem, ws.next())
+            .await
+            .expect("timed out waiting for WS close frame");
+        match next {
+            Some(Ok(tungstenite::Message::Close(Some(cf)))) => {
+                assert_eq!(u16::from(cf.code), expected_code);
+                return;
+            }
+            Some(Ok(tungstenite::Message::Text(_))) | Some(Ok(tungstenite::Message::Ping(_))) => {
+                continue;
+            }
+            other => panic!("expected Close({expected_code}), got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
-async fn rooms_crud_build_gating_live_patch_seat_broadcast_and_delete() {
-    let harness = TestHarness::start(60, false).await;
+async fn ticket_flow_password_versioning_and_error_codes() {
+    let harness = TestHarness::start(3, false).await;
+    harness.set_setting("guestPlayEnabled", "1").await;
     let client = reqwest::Client::new();
 
-    let (admin, admin_cookie) = harness.create_user_with_cookie("admin", "admin").await;
-    let (alice, alice_cookie) = harness.create_user_with_cookie("alice", "user").await;
-    let (_bob, bob_cookie) = harness.create_user_with_cookie("bob", "user").await;
-
-    let core_id = harness.seed_core_artifact("fceumm", "2024.10", 'a').await;
-
-    let (manual_rom_id, manual_build_id) = harness
+    let (host, host_cookie) = harness.create_user_with_cookie("t_host", "user").await;
+    let (_alice, alice_cookie) = harness.create_user_with_cookie("t_alice", "user").await;
+    let (_admin, admin_cookie) = harness.create_user_with_cookie("t_admin", "admin").await;
+    let core_id = harness.seed_core_artifact("fbneo", "1.0.0.3", 'a').await;
+    let (pub_rom, _) = harness
         .seed_rom_with_build(
-            alice.id,
-            core_id,
-            "魂斗罗 手动上传",
-            "nes",
-            "contra_manual",
-            false,
-            "manual",
-            0x10,
-        )
-        .await;
-    let (verified_rom_id, verified_build_id) = harness
-        .seed_rom_with_build(
-            admin.id,
+            host.id,
             core_id,
             "拳皇 97",
             "arcade",
-            "kof97",
+            "kof97t",
             true,
             "verified",
-            0x20,
+            0x11,
         )
         .await;
-    let (unverified_rom_id, _) = harness
-        .seed_rom_with_build(
-            admin.id,
-            core_id,
-            "未验证街机",
-            "arcade",
-            "unverified99",
-            true,
-            "unverified_batch",
-            0x30,
-        )
-        .await;
-
-    // 1. Unverified batch build MUST be rejected with 409
-    let unverified_res = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "未验证房间",
-            "romId": unverified_rom_id,
-            "isPublic": true,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unverified_res.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        unverified_res.json::<Value>().await.unwrap(),
-        json!({ "error": "ROM 当前构建尚未通过验证", "code": "conflict" })
-    );
-
-    // 2. Private ROM owned by Alice cannot be used by Bob (403)
-    let forbidden_rom_res = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .json(&json!({
-            "name": "偷用私有ROM",
-            "romId": manual_rom_id,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden_rom_res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        forbidden_rom_res.json::<Value>().await.unwrap(),
-        json!({ "error": "无权使用该 ROM", "code": "forbidden" })
-    );
-
-    // 3. Malformed JSON / invalid name returns 400 参数不合法
-    let bad_body_res = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .header("Content-Type", "application/json")
-        .body("{not-valid-json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_body_res.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        bad_body_res.json::<Value>().await.unwrap(),
-        json!({ "error": "参数不合法", "code": "bad_request" })
-    );
-
-    // 4. Alice creates a PRIVATE room with her manual build -> 200 publicationMode = "manual"
-    let manual_room_res = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "  Alice 私密魂斗罗  ",
-            "romId": manual_rom_id,
-            "isPublic": false,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(manual_room_res.status(), StatusCode::OK);
-    let manual_room: Value = manual_room_res.json().await.unwrap();
-    let manual_code = manual_room["code"].as_str().unwrap().to_string();
-    assert_eq!(manual_code.len(), 6);
-    assert_eq!(manual_room["name"], "Alice 私密魂斗罗");
-    assert_eq!(manual_room["isPublic"], false);
-    assert_eq!(manual_room["allowPlay"], true);
-    assert_eq!(manual_room["hasPassword"], false);
-    assert_eq!(manual_room["hostUserId"], alice.id);
-    assert_eq!(manual_room["hostUsername"], "alice");
-    assert_eq!(manual_room["romId"], manual_rom_id);
-    assert_eq!(manual_room["romBuildId"], manual_build_id);
-    assert_eq!(manual_room["romTitle"], "魂斗罗 手动上传");
-    assert_eq!(manual_room["romPlatform"], "nes");
-    assert_eq!(manual_room["romSetName"], "contra_manual");
-    assert_eq!(manual_room["coreName"], "fceumm");
-    assert_eq!(manual_room["coreVersion"], "2024.10");
-    assert_eq!(manual_room["publicationMode"], "manual");
-
-    // 5. Alice creates a PUBLIC room with verified build -> 200 publicationMode = "verified"
-    let verified_room_res = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "拳皇公开对战",
-            "romId": verified_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(verified_room_res.status(), StatusCode::OK);
-    let verified_room: Value = verified_room_res.json().await.unwrap();
-    let verified_code = verified_room["code"].as_str().unwrap().to_string();
-    assert_eq!(verified_room["romBuildId"], verified_build_id);
-    assert_eq!(verified_room["publicationMode"], "verified");
-
-    // 6. GET /api/rooms lists ONLY the public room with publicationMode: null, hostOnline: false, onlineCount: 0
-    let public_list: Value = client
-        .get(format!("{}/api/rooms", harness.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let pub_rooms = public_list["rooms"].as_array().unwrap();
-    assert_eq!(pub_rooms.len(), 1);
-    assert_eq!(pub_rooms[0]["code"], verified_code);
-    assert_eq!(pub_rooms[0]["publicationMode"], Value::Null);
-    assert_eq!(pub_rooms[0]["hostOnline"], false);
-    assert_eq!(pub_rooms[0]["onlineCount"], 0);
-
-    // 7. GET /api/rooms/mine lists BOTH Alice's public and private rooms
-    let mine_list: Value = client
-        .get(format!("{}/api/rooms/mine", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let my_rooms = mine_list["rooms"].as_array().unwrap();
-    assert_eq!(my_rooms.len(), 2);
-    assert_eq!(my_rooms[0]["code"], verified_code);
-    assert_eq!(my_rooms[1]["code"], manual_code);
-
-    // 8. Connect Alice (Host) and Bob (2P Guest) via WS to verified_code, then PATCH allowPlay=false
-    //    and verify live `seat-updated` broadcast + locked romId 409!
-    let mut host_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{verified_code}/ws?clientId=alice-host",
-            harness.ws_base_url
-        ),
-        Some(&alice_cookie),
-    )
-    .await;
-    let host_welcome = recv_ws_json(&mut host_ws).await;
-    assert_eq!(host_welcome["type"], "welcome");
-    assert_eq!(host_welcome["isHost"], true);
-
-    let mut bob_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{verified_code}/ws?clientId=bob-p2",
-            harness.ws_base_url
-        ),
-        Some(&bob_cookie),
-    )
-    .await;
-    let bob_welcome = recv_ws_json(&mut bob_ws).await;
-    let bob_peer_id = bob_welcome["peerId"].as_str().unwrap().to_string();
-    assert_eq!(bob_welcome["isHost"], false);
-    assert_eq!(bob_welcome["p2PeerId"], bob_peer_id);
-
-    let host_joined = recv_ws_json(&mut host_ws).await;
-    assert_eq!(host_joined["type"], "peer-joined");
-    assert_eq!(host_joined["p2PeerId"], bob_peer_id);
-
-    // Locked romId PATCH -> 409
-    let locked_rom_res = client
-        .patch(format!("{}/api/rooms/{verified_code}", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({ "romId": manual_rom_id }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(locked_rom_res.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        locked_rom_res.json::<Value>().await.unwrap(),
-        json!({ "error": "房间游戏和版本已锁定，请关闭后重新建房", "code": "conflict" })
-    );
-
-    // Non-owner Bob cannot PATCH Alice's room -> 403
-    let bob_patch_res = client
-        .patch(format!("{}/api/rooms/{verified_code}", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .json(&json!({ "name": "篡改房名" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bob_patch_res.status(), StatusCode::FORBIDDEN);
-
-    // Alice PATCHes allowPlay=false and renames room -> revokes Bob's P2 seat over live WS!
-    let patch_res = client
-        .patch(format!("{}/api/rooms/{verified_code}", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "拳皇纯观战房",
-            "allowPlay": false,
-            "romId": verified_rom_id,
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(patch_res.status(), StatusCode::OK);
-    let patched_body: Value = patch_res.json().await.unwrap();
-    assert_eq!(patched_body["name"], "拳皇纯观战房");
-    assert_eq!(patched_body["allowPlay"], false);
-    assert_eq!(patched_body["onlineCount"], 2);
-
-    let host_seat_evt = recv_ws_json(&mut host_ws).await;
-    let bob_seat_evt = recv_ws_json(&mut bob_ws).await;
-    let expected_seat_evt = json!({
-        "type": "seat-updated",
-        "p2PeerId": null,
-        "allowPlay": false,
-    });
-    assert_eq!(host_seat_evt, expected_seat_evt);
-    assert_eq!(bob_seat_evt, expected_seat_evt);
-
-    let _ = host_ws.close(None).await;
-    let _ = bob_ws.close(None).await;
-
-    // 9. Netplay kill-switch blocks non-admin room creation & WS, while admin bypasses
-    sqlx::query("INSERT INTO settings (key, value) VALUES ('netplayEnabled', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
-        .execute(&harness.pool)
-        .await
-        .unwrap();
-    harness.state.invalidate_settings_cache().await;
-
-    let killswitch_create = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({ "name": "被禁建房", "romId": verified_rom_id }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(killswitch_create.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        killswitch_create.json::<Value>().await.unwrap(),
-        json!({ "error": "管理员已关闭对战功能", "code": "forbidden" })
-    );
-
-    let mut disabled_ws = connect_ws(
-        &format!("{}/api/rooms/{verified_code}/ws", harness.ws_base_url),
-        Some(&alice_cookie),
-    )
-    .await;
-    let disabled_err = recv_ws_json(&mut disabled_ws).await;
-    assert_eq!(
-        disabled_err,
-        json!({ "type": "error", "reason": "netplay-disabled" })
-    );
-
-    // Admin bypasses netplayEnabled = 0!
-    let admin_create = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({ "name": "管理员特权房", "romId": verified_rom_id }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(admin_create.status(), StatusCode::OK);
-
-    // Re-enable netplay
-    sqlx::query("UPDATE settings SET value = '1' WHERE key = 'netplayEnabled'")
-        .execute(&harness.pool)
-        .await
-        .unwrap();
-    harness.state.invalidate_settings_cache().await;
-
-    // 10. DELETE /api/rooms/{code}: Bob gets 403, Alice deletes -> 200 {"ok": true},
-    //     subsequent join -> 404, subsequent WS -> room-not-found!
-    let bob_del = client
-        .delete(format!("{}/api/rooms/{verified_code}", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bob_del.status(), StatusCode::FORBIDDEN);
-
-    let alice_del = client
-        .delete(format!("{}/api/rooms/{verified_code}", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(alice_del.status(), StatusCode::OK);
-    assert_eq!(
-        alice_del.json::<Value>().await.unwrap(),
-        json!({ "ok": true })
-    );
-
-    let join_closed = client
-        .post(format!(
-            "{}/api/rooms/{verified_code}/join",
-            harness.base_url
-        ))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(join_closed.status(), StatusCode::NOT_FOUND);
-
-    let mut closed_ws = connect_ws(
-        &format!("{}/api/rooms/{verified_code}/ws", harness.ws_base_url),
-        None,
-    )
-    .await;
-    assert_eq!(
-        recv_ws_json(&mut closed_ws).await,
-        json!({ "type": "error", "reason": "room-not-found" })
-    );
-
-    harness.cleanup().await;
-}
-
-#[tokio::test]
-async fn password_room_guest_enforcement_host_bypass_ws_rejection_and_rate_limit() {
-    // Configure auth_limiter to 3 attempts/min to verify 429 rate limiting on password brute-force
-    let harness = TestHarness::start(3, false).await;
-    let client = reqwest::Client::new();
-
-    let (host, host_cookie) = harness.create_user_with_cookie("host_user", "user").await;
-    let (_admin, admin_cookie) = harness.create_user_with_cookie("root_admin", "admin").await;
-    let core_id = harness.seed_core_artifact("fbneo", "1.0.0.3", 'b').await;
-    let (rom_id, _) = harness
+    let (priv_rom, _) = harness
         .seed_rom_with_build(
             host.id,
             core_id,
-            "合金弹头 X",
+            "绝密私游",
             "arcade",
-            "mslugx",
-            true,
+            "privt",
+            false,
             "manual",
-            0x40,
+            0x12,
         )
         .await;
 
-    let create_res = client
+    // 1. Private ROM cannot open a public room
+    let priv_pub = client
         .post(format!("{}/api/rooms", harness.base_url))
         .header("Cookie", &host_cookie)
-        .json(&json!({
-            "name": "密码开黑房",
-            "romId": rom_id,
-            "isPublic": true,
-            "password": "2p-secret-password",
-        }))
+        .json(&json!({ "name": "leak", "romId": priv_rom, "isPublic": true }))
         .send()
         .await
         .unwrap();
-    assert_eq!(create_res.status(), StatusCode::OK);
-    let room: Value = create_res.json().await.unwrap();
-    assert_eq!(room["hasPassword"], true);
-    let code = room["code"].as_str().unwrap().to_lowercase(); // test case-insensitive path handling too!
+    assert_eq!(priv_pub.status(), StatusCode::BAD_REQUEST);
+    let body: Value = priv_pub.json().await.unwrap();
+    assert_eq!(body["code"], "private_rom_public_room");
 
-    // 1. Host POST /join without password -> 200 bypass (and does NOT consume guest rate-limit bucket!)
-    let host_join = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("Cookie", &host_cookie)
-        .body("")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(host_join.status(), StatusCode::OK);
-    let host_join_body: Value = host_join.json().await.unwrap();
-    assert_eq!(host_join_body["hasPassword"], true);
-    assert_eq!(host_join_body["hostOnline"], false);
-
-    // Admin also bypasses password on POST /join
-    let admin_join = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(admin_join.status(), StatusCode::OK);
-
-    // 2. Guest POST /join without password -> 401 {"error":"此房间需要密码","needsPassword":true} (attempt 1 of 3 for IP 198.51.100.7)
-    let guest_no_pw = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("X-Forwarded-For", "198.51.100.7")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(guest_no_pw.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        guest_no_pw.json::<Value>().await.unwrap(),
-        json!({
-            "error": "此房间需要密码",
-            "code": "unauthorized",
-            "needsPassword": true,
-        })
-    );
-
-    // 3. Guest POST /join with wrong password -> 401 {"error":"密码不正确","needsPassword":true} (attempt 2 of 3)
-    let guest_wrong_pw = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("X-Forwarded-For", "198.51.100.7")
-        .json(&json!({ "password": "wrong-password" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(guest_wrong_pw.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        guest_wrong_pw.json::<Value>().await.unwrap(),
-        json!({
-            "error": "密码不正确",
-            "code": "unauthorized",
-            "needsPassword": true,
-        })
-    );
-
-    // 4. Guest POST /join with right password -> 200 (attempt 3 of 3)
-    let guest_right_pw = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("X-Forwarded-For", "198.51.100.7")
-        .json(&json!({ "password": "2p-secret-password" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(guest_right_pw.status(), StatusCode::OK);
-
-    // 5. 4th immediate password check from same IP -> 429 Too Many Requests!
-    let guest_rate_limited = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("X-Forwarded-For", "198.51.100.7")
-        .json(&json!({ "password": "wrong" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(guest_rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(
-        guest_rate_limited
-            .headers()
-            .contains_key(http::header::RETRY_AFTER)
-    );
-
-    // 6. Guest WS with wrong password -> receives {"type":"error","reason":"bad-password"} and closes cleanly!
-    let mut bad_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{code}/ws?password=wrong-password&clientId=g1",
-            harness.ws_base_url
-        ),
-        None,
-    )
-    .await;
-    let err_frame = recv_ws_json(&mut bad_ws).await;
-    assert_eq!(
-        err_frame,
-        json!({
-            "type": "error",
-            "reason": "bad-password",
-        })
-    );
-    // Next frame must be a clean Close (or None after Close)
-    let close_msg = tokio::time::timeout(Duration::from_secs(5), bad_ws.next())
-        .await
-        .expect("timed out waiting for WS close");
-    match close_msg {
-        Some(Ok(tungstenite::Message::Close(_))) | None => {}
-        other => panic!("expected clean WS close after bad-password, got {other:?}"),
-    }
-
-    // 7. Host WS WITHOUT password query param succeeds via session cookie bypass!
-    let mut host_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{code}/ws?clientId=host-tab",
-            harness.ws_base_url
-        ),
-        Some(&host_cookie),
-    )
-    .await;
-    let host_welcome = recv_ws_json(&mut host_ws).await;
-    assert_eq!(host_welcome["type"], "welcome");
-    assert_eq!(host_welcome["isHost"], true);
-    let _ = host_ws.close(None).await;
-
-    // 8. PATCH password: null clears room password so fresh guest IP joins without password
-    let clear_pw_res = client
-        .patch(format!("{}/api/rooms/{code}", harness.base_url))
-        .header("Cookie", &host_cookie)
-        .json(&json!({ "password": null }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(clear_pw_res.status(), StatusCode::OK);
-    assert_eq!(
-        clear_pw_res.json::<Value>().await.unwrap()["hasPassword"],
-        false
-    );
-
-    let unlocked_join = client
-        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
-        .header("X-Forwarded-For", "198.51.100.88")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unlocked_join.status(), StatusCode::OK);
-
-    harness.cleanup().await;
-}
-
-#[tokio::test]
-async fn live_tcp_ws_multi_tab_signaling_chat_supersede_offline_host_and_coturn_ice() {
-    let harness = TestHarness::start(60, true).await;
-    let client = reqwest::Client::new();
-
-    let (admin, admin_cookie) = harness.create_user_with_cookie("admin", "admin").await;
-    let core_id = harness.seed_core_artifact("snes9x", "1.62.3", 'c').await;
-    let (rom_id, _) = harness
-        .seed_rom_with_build(
-            admin.id,
-            core_id,
-            "街头霸王 II Turbo",
-            "snes",
-            "sf2turbo",
-            true,
-            "verified",
-            0x50,
+    // Create a private room on private ROM and confirm it cannot be patched to public
+    let priv_room = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "私密房", "romId": priv_rom, "isPublic": false }),
         )
         .await;
-
-    // =========================================================================
-    // Part A: Same account two browser tabs (?clientId=tabA & ?clientId=tabB)
-    // =========================================================================
-    let room_a: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({
-            "name": "同账号双开联机测试",
-            "romId": rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let code_a = room_a["code"].as_str().unwrap().to_string();
-
-    let mut tab_a = connect_ws(
-        &format!(
-            "{}/api/rooms/{code_a}/ws?clientId=tabA",
-            harness.ws_base_url
-        ),
-        Some(&admin_cookie),
-    )
-    .await;
-    let welcome_a = recv_ws_json(&mut tab_a).await;
-    let peer_a = welcome_a["peerId"].as_str().unwrap().to_string();
-    assert_eq!(welcome_a["type"], "welcome");
-    assert_eq!(welcome_a["isHost"], true);
-    assert_eq!(welcome_a["p2PeerId"], Value::Null);
-    assert_eq!(welcome_a["peers"][0]["username"], "admin");
-    assert_eq!(welcome_a["peers"][0]["isHost"], true);
-    // Verify Coturn iceServers in welcome
-    let ice_a = welcome_a["iceServers"].as_array().unwrap();
-    assert_eq!(ice_a.len(), 1);
-    assert!(
-        ice_a[0]["username"]
-            .as_str()
-            .unwrap()
-            .ends_with(&format!(":room-{code_a}-{}", admin.id))
-    );
-    assert!(!ice_a[0]["credential"].as_str().unwrap().is_empty());
-
-    // Second tab of SAME account connects with ?clientId=tabB -> admin (2P) auto-claims P2!
-    let mut tab_b = connect_ws(
-        &format!(
-            "{}/api/rooms/{code_a}/ws?clientId=tabB",
-            harness.ws_base_url
-        ),
-        Some(&admin_cookie),
-    )
-    .await;
-    let welcome_b = recv_ws_json(&mut tab_b).await;
-    let peer_b = welcome_b["peerId"].as_str().unwrap().to_string();
-    assert_ne!(peer_a, peer_b);
-    assert_eq!(welcome_b["type"], "welcome");
-    assert_eq!(welcome_b["isHost"], false);
-    assert_eq!(welcome_b["p2PeerId"], peer_b);
-    assert_eq!(welcome_b["peers"].as_array().unwrap().len(), 2);
-    assert_eq!(welcome_b["peers"][0]["username"], "admin");
-    assert_eq!(welcome_b["peers"][1]["username"], "admin (2P)");
-
-    // Tab A receives peer-joined (and is NOT kicked!)
-    let joined_on_a = recv_ws_json(&mut tab_a).await;
-    assert_eq!(joined_on_a["type"], "peer-joined");
-    assert_eq!(joined_on_a["peer"]["id"], peer_b);
-    assert_eq!(joined_on_a["peer"]["username"], "admin (2P)");
-    assert_eq!(joined_on_a["p2PeerId"], peer_b);
-
-    // Exchange WebRTC offer / answer / ice frames in real time!
-    tab_a
-        .send(tungstenite::Message::Text(
-            json!({
-                "type": "offer",
-                "to": peer_b,
-                "sdp": { "type": "offer", "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n" },
-                "negotiationId": "neg-42",
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let offer_on_b = recv_ws_json(&mut tab_b).await;
-    assert_eq!(
-        offer_on_b,
-        json!({
-            "type": "offer",
-            "from": peer_a,
-            "sdp": { "type": "offer", "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n" },
-            "negotiationId": "neg-42",
-        })
-    );
-
-    tab_b
-        .send(tungstenite::Message::Text(
-            json!({
-                "type": "answer",
-                "to": peer_a,
-                "sdp": { "type": "answer", "sdp": "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n" },
-                "negotiationId": "neg-42",
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let answer_on_a = recv_ws_json(&mut tab_a).await;
-    assert_eq!(
-        answer_on_a,
-        json!({
-            "type": "answer",
-            "from": peer_b,
-            "sdp": { "type": "answer", "sdp": "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n" },
-            "negotiationId": "neg-42",
-        })
-    );
-
-    tab_a
-        .send(tungstenite::Message::Text(
-            json!({
-                "type": "ice",
-                "to": peer_b,
-                "candidate": { "candidate": "candidate:1 1 UDP 2122252543 127.0.0.1 54321 typ host" },
-                "negotiationId": "neg-42",
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let ice_on_b = recv_ws_json(&mut tab_b).await;
-    assert_eq!(ice_on_b["type"], "ice");
-    assert_eq!(ice_on_b["from"], peer_a);
-    assert_eq!(ice_on_b["negotiationId"], "neg-42");
-
-    // Real-time chat broadcast to both tabs
-    tab_b
-        .send(tungstenite::Message::Text(
-            json!({
-                "type": "chat",
-                "text": "2P 已就绪，发波！",
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let chat_on_a = recv_ws_json(&mut tab_a).await;
-    let chat_on_b = recv_ws_json(&mut tab_b).await;
-    assert_eq!(chat_on_a["type"], "chat");
-    assert_eq!(chat_on_a["from"], peer_b);
-    assert_eq!(chat_on_a["fromName"], "admin (2P)");
-    assert_eq!(chat_on_a["text"], "2P 已就绪，发波！");
-    assert_eq!(chat_on_b, chat_on_a);
-
-    // Tab A refreshes with same ?clientId=tabA -> old tabA receives Close(4000, "superseded")
-    let mut tab_a_refreshed = connect_ws(
-        &format!(
-            "{}/api/rooms/{code_a}/ws?clientId=tabA",
-            harness.ws_base_url
-        ),
-        Some(&admin_cookie),
-    )
-    .await;
-    let old_a_close = tokio::time::timeout(Duration::from_secs(5), tab_a.next())
-        .await
-        .expect("timed out waiting for superseded close")
-        .expect("expected Close frame");
-    match old_a_close.expect("clean close frame") {
-        tungstenite::Message::Close(Some(cf)) => {
-            assert_eq!(u16::from(cf.code), 4000);
-            assert_eq!(cf.reason.as_str(), "superseded");
-        }
-        other => panic!("expected Close(4000, superseded), got {other:?}"),
-    }
-
-    let welcome_a2 = recv_ws_json(&mut tab_a_refreshed).await;
-    assert_eq!(welcome_a2["isHost"], true);
-    assert_eq!(welcome_a2["p2PeerId"], peer_b);
-    assert_eq!(welcome_a2["chat"][0]["text"], "2P 已就绪，发波！");
-
-    let _ = tab_a_refreshed.close(None).await;
-    let _ = tab_b.close(None).await;
-
-    // =========================================================================
-    // Part B: Guest joins while host is offline (hostOnline: false), then host arrives later
-    // =========================================================================
-    let room_b: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({
-            "name": "房主稍后上线房间",
-            "romId": rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let code_b = room_b["code"].as_str().unwrap().to_string();
-
-    // Anonymous guest calls POST /join before host WS connects -> 200 with hostOnline: false
-    let guest_join: Value = client
-        .post(format!("{}/api/rooms/{code_b}/join", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(guest_join["code"], code_b);
-    assert_eq!(guest_join["hostOnline"], false);
-    assert_eq!(guest_join["onlineCount"], 0);
-
-    // Anonymous guest connects WS first -> auto-claims P2 & gets guest Coturn credentials
-    let mut guest_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{code_b}/ws?clientId=guest-early",
-            harness.ws_base_url
-        ),
-        None,
-    )
-    .await;
-    let guest_welcome = recv_ws_json(&mut guest_ws).await;
-    let guest_peer_id = guest_welcome["peerId"].as_str().unwrap().to_string();
-    assert_eq!(guest_welcome["isHost"], false);
-    assert_eq!(guest_welcome["p2PeerId"], guest_peer_id);
-    assert_eq!(guest_welcome["peers"][0]["isGuest"], true);
-    assert!(
-        guest_welcome["iceServers"][0]["username"]
-            .as_str()
-            .unwrap()
-            .ends_with(&format!(":room-{code_b}-guest"))
-    );
-
-    // Host connects WS later -> receives welcome with isHost: true AND guest already in p2PeerId!
-    let mut late_host_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{code_b}/ws?clientId=host-late",
-            harness.ws_base_url
-        ),
-        Some(&admin_cookie),
-    )
-    .await;
-    let late_host_welcome = recv_ws_json(&mut late_host_ws).await;
-    assert_eq!(late_host_welcome["type"], "welcome");
-    assert_eq!(late_host_welcome["isHost"], true);
-    assert_eq!(late_host_welcome["p2PeerId"], guest_peer_id);
-    assert_eq!(late_host_welcome["peers"].as_array().unwrap().len(), 2);
-    assert!(
-        late_host_welcome["iceServers"][0]["username"]
-            .as_str()
-            .unwrap()
-            .ends_with(&format!(":room-{code_b}-{}", admin.id))
-    );
-
-    let guest_saw_host = recv_ws_json(&mut guest_ws).await;
-    assert_eq!(guest_saw_host["type"], "peer-joined");
-    assert_eq!(guest_saw_host["peer"]["isHost"], true);
-    assert_eq!(guest_saw_host["p2PeerId"], guest_peer_id);
-
-    // Verify GET /api/rooms reflects live hostOnline: true & onlineCount: 2
-    let live_join: Value = client
-        .post(format!("{}/api/rooms/{code_b}/join", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(live_join["hostOnline"], true);
-    assert_eq!(live_join["onlineCount"], 2);
-
-    let _ = late_host_ws.close(None).await;
-    let _ = guest_ws.close(None).await;
-
-    harness.cleanup().await;
-}
-
-#[tokio::test]
-async fn public_rooms_alias_and_live_ws_room_closed_broadcast_on_delete() {
-    let harness = TestHarness::start(60, false).await;
-    let client = reqwest::Client::new();
-
-    let (host, host_cookie) = harness.create_user_with_cookie("close_host", "user").await;
-    let (_guest, guest_cookie) = harness.create_user_with_cookie("close_guest", "user").await;
-    let core_id = harness.seed_core_artifact("fbneo", "1.0.0.3", 'd').await;
-    let (rom_id, _) = harness
-        .seed_rom_with_build(
-            host.id,
-            core_id,
-            "三国战纪",
-            "arcade",
-            "kov",
-            true,
-            "verified",
-            0x60,
-        )
-        .await;
-
-    let created: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
+    let priv_code = priv_room["code"].as_str().unwrap().to_string();
+    let patch_pub = client
+        .patch(format!("{}/api/rooms/{priv_code}", harness.base_url))
         .header("Cookie", &host_cookie)
-        .json(&json!({
-            "name": "三国战纪联机房",
-            "romId": rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
+        .json(&json!({ "isPublic": true }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    let code = created["code"].as_str().unwrap().to_string();
-
-    // 1. GET /api/rooms/public alias matches GET /api/rooms
-    let list_root: Value = client
-        .get(format!("{}/api/rooms", harness.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let list_public: Value = client
+    assert_eq!(patch_pub.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        patch_pub.json::<Value>().await.unwrap()["code"],
+        "private_rom_public_room"
+    );
+    // Must not appear in public list
+    let pub_list: Value = client
         .get(format!("{}/api/rooms/public", harness.base_url))
         .send()
         .await
@@ -1307,567 +543,630 @@ async fn public_rooms_alias_and_live_ws_room_closed_broadcast_on_delete() {
         .json()
         .await
         .unwrap();
-    assert_eq!(list_public, list_root);
-    assert_eq!(list_public["rooms"].as_array().unwrap().len(), 1);
-    assert_eq!(list_public["rooms"][0]["code"], code);
+    assert_eq!(pub_list["total"], 0);
+    assert_eq!(pub_list["rooms"], json!([]));
 
-    // 2. Connect both Host and Guest over WS
+    // 2. Non-existent room returns room_not_found
+    let missing_join = client
+        .post(format!("{}/api/rooms/ZZZZZZ/join", harness.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_join.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing_join.json::<Value>().await.unwrap()["code"],
+        "room_not_found"
+    );
+
+    // 3. Create passwordless public room — non-host STILL needs a ticket on WS!
+    let room = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "无密房", "romId": pub_rom, "isPublic": true }),
+        )
+        .await;
+    let code = room["code"].as_str().unwrap().to_string();
+    assert_eq!(harness.state.room_hub().active_room_count(), 0); // no empty-room leak!
+
+    // Host connects WITHOUT ticket
     let mut host_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{code}/ws?clientId=host-c1",
-            harness.ws_base_url
-        ),
+        &format!("{}/api/rooms/{code}/ws?clientId=h1", harness.ws_base_url),
         Some(&host_cookie),
     )
     .await;
-    let host_welcome = recv_ws_json(&mut host_ws).await;
-    assert_eq!(host_welcome["type"], "welcome");
-    assert_eq!(host_welcome["isHost"], true);
+    let hw = recv_ws_json(&mut host_ws).await;
+    assert_eq!(hw["isHost"], true);
 
-    let mut guest_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{code}/ws?clientId=guest-c2",
-            harness.ws_base_url
-        ),
-        Some(&guest_cookie),
+    // Admin connects WITHOUT ticket
+    let mut admin_ws = connect_ws(
+        &format!("{}/api/rooms/{code}/ws?clientId=adm1", harness.ws_base_url),
+        Some(&admin_cookie),
     )
     .await;
-    let guest_welcome = recv_ws_json(&mut guest_ws).await;
-    assert_eq!(guest_welcome["type"], "welcome");
-    assert_eq!(guest_welcome["isHost"], false);
+    assert_eq!(recv_ws_json(&mut admin_ws).await["type"], "welcome");
+    let _ = recv_ws_json(&mut host_ws).await; // peer-joined
 
-    let joined_evt = recv_ws_json(&mut host_ws).await;
-    assert_eq!(joined_evt["type"], "peer-joined");
+    // Alice tries WS WITHOUT ticket -> Close(4001)
+    let mut no_ticket_ws = connect_ws(
+        &format!("{}/api/rooms/{code}/ws?clientId=a1", harness.ws_base_url),
+        Some(&alice_cookie),
+    )
+    .await;
+    expect_ws_close_code(&mut no_ticket_ws, close_code::INVALID_TICKET).await;
 
-    // 3. Host deletes room while both peers are connected -> both receive {"type":"room-closed"} + clean Close
-    let del_res = client
+    // Alice gets ticket via POST /join and connects
+    let (_jr, alice_ticket) = harness
+        .join_ticket(&client, &code, Some(&alice_cookie), json!({}))
+        .await;
+    let mut alice_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=a1&ticket={alice_ticket}",
+            harness.ws_base_url
+        ),
+        Some(&alice_cookie),
+    )
+    .await;
+    assert_eq!(recv_ws_json(&mut alice_ws).await["type"], "welcome");
+
+    // 4. Setting a password kicks Alice (Close 4003) and invalidates her old ticket!
+    let set_pw = client
+        .patch(format!("{}/api/rooms/{code}", harness.base_url))
+        .header("Cookie", &host_cookie)
+        .json(&json!({ "password": "secret-pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_pw.status(), StatusCode::OK);
+    expect_ws_close_code(&mut alice_ws, close_code::FORBIDDEN).await;
+
+    let mut old_ticket_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=a2&ticket={alice_ticket}",
+            harness.ws_base_url
+        ),
+        Some(&alice_cookie),
+    )
+    .await;
+    expect_ws_close_code(&mut old_ticket_ws, close_code::FORBIDDEN).await;
+
+    // WS ?password=secret-pw WITHOUT ticket is rejected (password only via POST)
+    let mut pw_in_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?password=secret-pw",
+            harness.ws_base_url
+        ),
+        Some(&alice_cookie),
+    )
+    .await;
+    expect_ws_close_code(&mut pw_in_ws, close_code::INVALID_TICKET).await;
+
+    // POST /join password rate limit still works (limit = 3)
+    for _ in 0..3 {
+        let r = client
+            .post(format!("{}/api/rooms/{code}/join", harness.base_url))
+            .header("X-Forwarded-For", "198.51.100.77")
+            .json(&json!({ "password": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let rl = client
+        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
+        .header("X-Forwarded-For", "198.51.100.77")
+        .json(&json!({ "password": "wrong" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 5. Closing room sends 4004, subsequent /join returns 410 room_closed
+    let del = client
         .delete(format!("{}/api/rooms/{code}", harness.base_url))
         .header("Cookie", &host_cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(del_res.status(), StatusCode::OK);
+    assert_eq!(del.status(), StatusCode::OK);
+    expect_ws_close_code(&mut host_ws, close_code::ROOM_CLOSED).await;
+    expect_ws_close_code(&mut admin_ws, close_code::ROOM_CLOSED).await;
+    assert_eq!(harness.state.room_hub().active_room_count(), 0);
 
-    assert_eq!(
-        recv_ws_json(&mut host_ws).await,
-        json!({ "type": "room-closed" })
-    );
-    assert_eq!(
-        recv_ws_json(&mut guest_ws).await,
-        json!({ "type": "room-closed" })
-    );
-
-    for ws in [&mut host_ws, &mut guest_ws] {
-        let next_frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .expect("timed out waiting for WS close after room-closed");
-        match next_frame {
-            Some(Ok(tungstenite::Message::Close(_))) | None => {}
-            other => panic!("expected clean WS close after room-closed, got {other:?}"),
-        }
-    }
-
-    let list_after: Value = client
-        .get(format!("{}/api/rooms/public", harness.base_url))
+    let join_closed = client
+        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
+        .json(&json!({}))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(list_after["rooms"], json!([]));
+    assert_eq!(join_closed.status(), StatusCode::GONE);
+    assert_eq!(
+        join_closed.json::<Value>().await.unwrap()["code"],
+        "room_closed"
+    );
 
     harness.cleanup().await;
 }
 
-#[tokio::test]
-async fn seat_snapshot_fields_and_quick_match_tier_prioritization() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quick_match_20_concurrent_one_seat_and_two_seats_plus_zombie_immunity() {
     let harness = TestHarness::start(60, false).await;
+    harness.set_setting("guestPlayEnabled", "1").await;
     let client = reqwest::Client::new();
 
-    let (admin, admin_cookie) = harness.create_user_with_cookie("qm_admin", "admin").await;
-    let (_alice, alice_cookie) = harness.create_user_with_cookie("qm_alice", "user").await;
-    let (_bob, bob_cookie) = harness.create_user_with_cookie("qm_bob", "user").await;
-    let (_carol, carol_cookie) = harness.create_user_with_cookie("qm_carol", "user").await;
-
-    let arcade_core = harness.seed_core_artifact("fbneo", "1.0.0.3", '7').await;
-    let nes_core = harness.seed_core_artifact("fceumm", "2024.10", '8').await;
-
-    let (arcade_rom_id, _) = harness
+    let (host1, host1_cookie) = harness.create_user_with_cookie("qm_h1", "user").await;
+    let (_host2, host2_cookie) = harness.create_user_with_cookie("qm_h2", "user").await;
+    let (zombie_owner, _) = harness.create_user_with_cookie("qm_zombie", "user").await;
+    let core_id = harness.seed_core_artifact("fceumm", "2024.10", 'b').await;
+    let (rom_id, _) = harness
         .seed_rom_with_build(
-            admin.id,
-            arcade_core,
-            "合金弹头 3",
-            "arcade",
-            "mslug3",
-            true,
-            "verified",
-            0x71,
-        )
-        .await;
-    let (nes_rom_id, _) = harness
-        .seed_rom_with_build(
-            admin.id,
-            nes_core,
-            "双截龙 II",
+            host1.id,
+            core_id,
+            "双截龙",
             "nes",
-            "dd2",
+            "dd2qm",
             true,
             "verified",
-            0x78,
+            0x22,
         )
         .await;
 
-    // 1. Empty lobby -> 404 friendly co-op message (both empty body and {})
-    let empty_qm = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .body("")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(empty_qm.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        empty_qm.json::<Value>().await.unwrap(),
-        json!({ "error": "当前暂无可直接加入的公开房间，快去开一间吧", "code": "not_found" })
-    );
-
-    // 2. Private, password-protected, and closed public rooms are all excluded from quick-match
-    let _private_room: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "私密一起玩",
-            "romId": arcade_rom_id,
-            "isPublic": false,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    let _pw_room: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "加密一起玩",
-            "romId": arcade_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-            "password": "coop-password",
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    let closed_room: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "即将关闭房间",
-            "romId": arcade_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let closed_code = closed_room["code"].as_str().unwrap();
-    let del_closed = client
-        .delete(format!("{}/api/rooms/{closed_code}", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(del_closed.status(), StatusCode::OK);
-
-    let still_none = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(still_none.status(), StatusCode::NOT_FOUND);
-
-    // 3. Create Tier 3 room (offline spectator-only: allowPlay = false, host offline)
-    let tier3_room: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({
-            "name": "离线纯围观房",
-            "romId": arcade_rom_id,
-            "isPublic": true,
-            "allowPlay": false,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let tier3_code = tier3_room["code"].as_str().unwrap().to_string();
-
-    let qm_tier3: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_tier3["room"]["code"], tier3_code);
-    assert_eq!(qm_tier3["room"]["hostOnline"], false);
-    assert_eq!(qm_tier3["room"]["p2Occupied"], false);
-    assert_eq!(qm_tier3["room"]["hasVacantP2"], false);
-
-    // 4. Create full 2P room (Tier 2: hostOnline = true, p2Occupied = true, hasVacantP2 = false)
-    //    and verify live p2Occupied / hasVacantP2 transitions on GET /api/rooms, /mine, /join, PATCH!
-    let full_room: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({
-            "name": "双人同乐已满房",
-            "romId": arcade_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let full_code = full_room["code"].as_str().unwrap().to_string();
-
-    // Before WS connects: p2Occupied = false, hasVacantP2 = true
-    let join_before_ws: Value = client
-        .post(format!("{}/api/rooms/{full_code}/join", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(join_before_ws["hostOnline"], false);
-    assert_eq!(join_before_ws["onlineCount"], 0);
-    assert_eq!(join_before_ws["p2Occupied"], false);
-    assert_eq!(join_before_ws["hasVacantP2"], true);
-
-    // Host connects -> hostOnline = true, p2Occupied = false, hasVacantP2 = true
-    let mut full_host_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{full_code}/ws?clientId=admin-h",
-            harness.ws_base_url
-        ),
-        Some(&admin_cookie),
+    // 1. Live vacant room A (host1 online)
+    let room_a = harness
+        .create_room(
+            &client,
+            &host1_cookie,
+            json!({ "name": "在线房 A", "romId": rom_id, "isPublic": true, "allowPlay": true }),
+        )
+        .await;
+    let code_a = room_a["code"].as_str().unwrap().to_string();
+    let mut host1_ws = connect_ws(
+        &format!("{}/api/rooms/{code_a}/ws?clientId=h1", harness.ws_base_url),
+        Some(&host1_cookie),
     )
     .await;
-    let _ = recv_ws_json(&mut full_host_ws).await;
+    let _ = recv_ws_json(&mut host1_ws).await;
 
-    let list_host_only: Value = client
-        .get(format!("{}/api/rooms", harness.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
+    // Insert 105 newer offline zombie rooms directly in DB (must NOT hide live room A!)
+    let build_id: i64 = sqlx::query_scalar("SELECT active_build_id FROM roms WHERE id = $1")
+        .bind(rom_id)
+        .fetch_one(&harness.pool)
         .await
         .unwrap();
-    let full_in_list = list_host_only["rooms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["code"] == full_code)
-        .expect("full_code in public rooms");
-    assert_eq!(full_in_list["hostOnline"], true);
-    assert_eq!(full_in_list["onlineCount"], 1);
-    assert_eq!(full_in_list["p2Occupied"], false);
-    assert_eq!(full_in_list["hasVacantP2"], true);
-
-    // Carol joins as 2P -> p2Occupied = true, hasVacantP2 = false
-    let mut full_p2_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{full_code}/ws?clientId=carol-p2",
-            harness.ws_base_url
-        ),
-        Some(&carol_cookie),
-    )
-    .await;
-    let _ = recv_ws_json(&mut full_p2_ws).await;
-    let _ = recv_ws_json(&mut full_host_ws).await; // peer-joined
-
-    let list_with_p2: Value = client
-        .get(format!("{}/api/rooms", harness.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let full_occupied = list_with_p2["rooms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["code"] == full_code)
-        .unwrap();
-    assert_eq!(full_occupied["hostOnline"], true);
-    assert_eq!(full_occupied["onlineCount"], 2);
-    assert_eq!(full_occupied["p2Occupied"], true);
-    assert_eq!(full_occupied["hasVacantP2"], false);
-
-    // Verify GET /api/rooms/mine and PATCH /api/rooms/{code} also expose p2Occupied & hasVacantP2
-    let admin_mine: Value = client
-        .get(format!("{}/api/rooms/mine", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let full_in_mine = admin_mine["rooms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["code"] == full_code)
-        .unwrap();
-    assert_eq!(full_in_mine["p2Occupied"], true);
-    assert_eq!(full_in_mine["hasVacantP2"], false);
-
-    let patched_full: Value = client
-        .patch(format!("{}/api/rooms/{full_code}", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({ "name": "双人同乐满员房" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(patched_full["p2Occupied"], true);
-    assert_eq!(patched_full["hasVacantP2"], false);
-
-    // Quick-match now picks Tier 2 (full_code) over Tier 3 (tier3_code)
-    let qm_tier2: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_tier2["room"]["code"], full_code);
-    assert_eq!(qm_tier2["room"]["p2Occupied"], true);
-    assert_eq!(qm_tier2["room"]["hasVacantP2"], false);
-
-    // 5. Create Tier 1 room (host offline, allowPlay = true -> !hostOnline && hasVacantP2)
-    let tier1_room: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({
-            "name": "Alice 缺 2P 等人房",
-            "romId": nes_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let tier1_code = tier1_room["code"].as_str().unwrap().to_string();
-
-    // Bob quick-matches -> Tier 1 (tier1_code) beats Tier 2 (full_code)!
-    let qm_for_bob: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_for_bob["room"]["code"], tier1_code);
-    assert_eq!(qm_for_bob["room"]["hostOnline"], false);
-    assert_eq!(qm_for_bob["room"]["hasVacantP2"], true);
-
-    // Alice quick-matches -> skips her own empty room (online_count == 0 <= 1) and lands in full_code!
-    let qm_for_alice: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_for_alice["room"]["code"], full_code);
-
-    // And if Alice filters to platform="nes" where only her own empty room exists -> 404!
-    let qm_alice_nes = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &alice_cookie)
-        .json(&json!({ "platform": "nes" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(qm_alice_nes.status(), StatusCode::NOT_FOUND);
-
-    // 6. Create Tier 0 room (hostOnline && hasVacantP2) -> beats Tier 1, Tier 2, and Tier 3!
-    let tier0_older: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &admin_cookie)
-        .json(&json!({
-            "name": "在线缺 2P 一起玩 A",
-            "romId": arcade_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let tier0_older_code = tier0_older["code"].as_str().unwrap().to_string();
-    let mut tier0_older_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{tier0_older_code}/ws?clientId=t0-old",
-            harness.ws_base_url
-        ),
-        Some(&admin_cookie),
-    )
-    .await;
-    let _ = recv_ws_json(&mut tier0_older_ws).await;
-
-    let qm_tier0_first: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_tier0_first["room"]["code"], tier0_older_code);
-    assert_eq!(qm_tier0_first["room"]["hostOnline"], true);
-    assert_eq!(qm_tier0_first["room"]["p2Occupied"], false);
-    assert_eq!(qm_tier0_first["room"]["hasVacantP2"], true);
-
-    // Newer Tier 0 room wins tie-break by newest created_at DESC
-    let tier0_newer: Value = client
-        .post(format!("{}/api/rooms", harness.base_url))
-        .header("Cookie", &carol_cookie)
-        .json(&json!({
-            "name": "在线缺 2P 一起玩 B",
-            "romId": arcade_rom_id,
-            "isPublic": true,
-            "allowPlay": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let tier0_newer_code = tier0_newer["code"].as_str().unwrap().to_string();
-    let mut tier0_newer_ws = connect_ws(
-        &format!(
-            "{}/api/rooms/{tier0_newer_code}/ws?clientId=t0-new",
-            harness.ws_base_url
-        ),
-        Some(&carol_cookie),
-    )
-    .await;
-    let _ = recv_ws_json(&mut tier0_newer_ws).await;
-
-    let qm_tier0_newer: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_tier0_newer["room"]["code"], tier0_newer_code);
-
-    // Filter by platform="nes" or romId=nes_rom_id selects the NES room for Bob
-    let qm_nes_filter: Value = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &bob_cookie)
-        .json(&json!({ "platform": "nes", "romId": nes_rom_id }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(qm_nes_filter["room"]["code"], tier1_code);
-
-    // When Carol leaves full_code's 2P seat, full_code transitions back to p2Occupied = false, hasVacantP2 = true
-    let _ = full_p2_ws.close(None).await;
-    let left_evt = recv_ws_json(&mut full_host_ws).await;
-    assert_eq!(left_evt["type"], "peer-left");
-
-    let after_leave_join: Value = client
-        .post(format!("{}/api/rooms/{full_code}/join", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(after_leave_join["onlineCount"], 1);
-    assert_eq!(after_leave_join["p2Occupied"], false);
-    assert_eq!(after_leave_join["hasVacantP2"], true);
-
-    // 7. Netplay kill-switch blocks non-admin quick-match with 403 while admin bypasses
-    sqlx::query("INSERT INTO settings (key, value) VALUES ('netplayEnabled', '0') ON CONFLICT (key) DO UPDATE SET value = '0'")
+    for i in 0..105 {
+        sqlx::query(
+            r#"
+            INSERT INTO rooms (code, host_user_id, rom_id, rom_build_id, name, is_public, allow_play, status)
+            VALUES ($1, $2, $3, $4, 'zombie', TRUE, TRUE, 1)
+            "#,
+        )
+        .bind(format!("ZMB{i:03}"))
+        .bind(zombie_owner.id)
+        .bind(rom_id)
+        .bind(build_id)
         .execute(&harness.pool)
         .await
         .unwrap();
-    harness.state.invalidate_settings_cache().await;
+    }
 
-    let disabled_qm = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(disabled_qm.status(), StatusCode::FORBIDDEN);
+    // 2. 20 concurrent players race for the 1 vacant seat in room A!
+    let mut handles = Vec::new();
+    let base = harness.base_url.clone();
+    for _ in 0..20 {
+        let c = client.clone();
+        let u = format!("{base}/api/rooms/quick-match");
+        handles.push(tokio::spawn(async move {
+            let res = c.post(u).json(&json!({})).send().await.unwrap();
+            let status = res.status();
+            let body: Value = res.json().await.unwrap();
+            (status, body)
+        }));
+    }
+
+    let mut wins = Vec::new();
+    let mut misses = 0;
+    for h in handles {
+        let (status, body) = h.await.unwrap();
+        if status == StatusCode::OK {
+            assert_eq!(body["room"]["code"], code_a);
+            wins.push(body);
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["code"], "no_vacant_room");
+            misses += 1;
+        }
+    }
+    assert_eq!(wins.len(), 1, "exactly 1 out of 20 must win the seat");
+    assert_eq!(misses, 19);
+
+    // Non-winner joining directly during reservation lands as spectator
+    let (_jr, intruder_ticket) = harness.join_ticket(&client, &code_a, None, json!({})).await;
+    let mut intruder_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=intr&ticket={intruder_ticket}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let intr_welcome = recv_ws_json(&mut intruder_ws).await;
+    assert_eq!(intr_welcome["p2PeerId"], Value::Null);
+
+    // Winner joins with quick-match ticket and claims P2!
+    let winner_ticket = wins[0]["ticket"].as_str().unwrap();
+    let mut winner_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code_a}/ws?clientId=win&ticket={winner_ticket}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let win_welcome = recv_ws_json(&mut winner_ws).await;
+    assert_eq!(win_welcome["p2PeerId"], win_welcome["peerId"]);
+
+    // 3. Open 2 fresh vacant rooms and race 20 players -> exactly 2 win, 1 per room!
+    let _ = winner_ws.close(None).await;
+    let _ = intruder_ws.close(None).await;
+    let _ = host1_ws.close(None).await;
+
+    let room_b = harness
+        .create_room(
+            &client,
+            &host1_cookie,
+            json!({ "name": "在线房 B", "romId": rom_id, "isPublic": true, "allowPlay": true }),
+        )
+        .await;
+    let room_c = harness
+        .create_room(
+            &client,
+            &host2_cookie,
+            json!({ "name": "在线房 C", "romId": rom_id, "isPublic": true, "allowPlay": true }),
+        )
+        .await;
+    let code_b = room_b["code"].as_str().unwrap().to_string();
+    let code_c = room_c["code"].as_str().unwrap().to_string();
+
+    let mut hb = connect_ws(
+        &format!("{}/api/rooms/{code_b}/ws?clientId=hb", harness.ws_base_url),
+        Some(&host1_cookie),
+    )
+    .await;
+    let mut hc = connect_ws(
+        &format!("{}/api/rooms/{code_c}/ws?clientId=hc", harness.ws_base_url),
+        Some(&host2_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut hb).await;
+    let _ = recv_ws_json(&mut hc).await;
+
+    let mut handles2 = Vec::new();
+    for _ in 0..20 {
+        let c = client.clone();
+        let u = format!("{base}/api/rooms/quick-match");
+        handles2.push(tokio::spawn(async move {
+            let res = c.post(u).json(&json!({})).send().await.unwrap();
+            (res.status(), res.json::<Value>().await.unwrap())
+        }));
+    }
+    let mut won_codes = HashSet::new();
+    let mut win_count2 = 0;
+    let mut miss_count2 = 0;
+    for h in handles2 {
+        let (st, body) = h.await.unwrap();
+        if st == StatusCode::OK {
+            win_count2 += 1;
+            won_codes.insert(body["room"]["code"].as_str().unwrap().to_string());
+        } else {
+            assert_eq!(st, StatusCode::NOT_FOUND);
+            assert_eq!(body["code"], "no_vacant_room");
+            miss_count2 += 1;
+        }
+    }
+    assert_eq!(win_count2, 2);
+    assert_eq!(miss_count2, 18);
+    assert_eq!(won_codes.len(), 2);
+    assert!(won_codes.contains(&code_b) && won_codes.contains(&code_c));
+
+    let _ = hb.close(None).await;
+    let _ = hc.close(None).await;
+    harness.cleanup().await;
+}
+
+#[tokio::test]
+async fn guest_play_disabled_origin_check_limits_and_cleanup_helpers() {
+    let harness = TestHarness::start(60, true).await;
+    // guestPlayEnabled defaults to 0!
+    let client = reqwest::Client::new();
+
+    let (host, host_cookie) = harness.create_user_with_cookie("g_host", "user").await;
+    let (user2, user2_cookie) = harness.create_user_with_cookie("g_u2", "user").await;
+    let core_id = harness.seed_core_artifact("snes9x", "1.62.3", 'c').await;
+    let (rom_id, _) = harness
+        .seed_rom_with_build(
+            host.id,
+            core_id,
+            "马里奥",
+            "snes",
+            "smw",
+            true,
+            "verified",
+            0x33,
+        )
+        .await;
+
+    let room = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "访客关闭测试", "romId": rom_id, "isPublic": true }),
+        )
+        .await;
+    let code = room["code"].as_str().unwrap().to_string();
+
+    // 1. guestPlayEnabled=0 blocks guest list/quick-match/join/ws
     assert_eq!(
-        disabled_qm.json::<Value>().await.unwrap(),
-        json!({ "error": "管理员已关闭对战功能", "code": "forbidden" })
+        client
+            .get(format!("{}/api/rooms", harness.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/rooms/quick-match", harness.base_url))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/rooms/{code}/join", harness.base_url))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut gws_req = format!("{}/api/rooms/{code}/ws", harness.ws_base_url)
+        .into_client_request()
+        .unwrap();
+    gws_req
+        .headers_mut()
+        .insert("X-Forwarded-For", "198.51.100.1".parse().unwrap());
+    let gws_err = tokio_tungstenite::connect_async(gws_req).await;
+    assert!(
+        gws_err.is_err(),
+        "guest WS must be rejected when guestPlayEnabled=0"
     );
 
-    let admin_qm = client
-        .post(format!("{}/api/rooms/quick-match", harness.base_url))
-        .header("Cookie", &admin_cookie)
+    // 2. Evil Origin header rejected with 403 bad_origin on HTTP write and WS upgrade
+    let evil_http = client
+        .post(format!("{}/api/rooms/{code}/join", harness.base_url))
+        .header("Cookie", &user2_cookie)
+        .header("Origin", "https://evil.example")
         .json(&json!({}))
         .send()
         .await
         .unwrap();
-    assert_eq!(admin_qm.status(), StatusCode::OK);
+    assert_eq!(evil_http.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        evil_http.json::<Value>().await.unwrap()["code"],
+        "bad_origin"
+    );
 
-    let _ = full_host_ws.close(None).await;
-    let _ = tier0_older_ws.close(None).await;
-    let _ = tier0_newer_ws.close(None).await;
+    let mut evil_ws_req = format!("{}/api/rooms/{code}/ws", harness.ws_base_url)
+        .into_client_request()
+        .unwrap();
+    evil_ws_req
+        .headers_mut()
+        .insert("Cookie", host_cookie.parse().unwrap());
+    evil_ws_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(evil_ws_req).await.is_err());
+
+    // 3. Room capacity (8 -> 4009) and per-IP connection limit (20 -> HTTP 429) across 3 rooms
+    let room2 = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "限流测试房2", "romId": rom_id, "isPublic": true }),
+        )
+        .await;
+    let room3 = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "限流测试房3", "romId": rom_id, "isPublic": true }),
+        )
+        .await;
+    let code2 = room2["code"].as_str().unwrap().to_string();
+    let code3 = room3["code"].as_str().unwrap().to_string();
+
+    let mut ip_sockets = Vec::new();
+    for (idx, rcode) in [code.as_str(), code2.as_str(), code3.as_str()]
+        .iter()
+        .enumerate()
+    {
+        let target = if idx < 2 { 8 } else { 4 }; // 8 + 8 + 4 = 20 live connections
+        for i in 0..target {
+            let mut req = format!(
+                "{}/api/rooms/{rcode}/ws?clientId=h-{idx}-{i}",
+                harness.ws_base_url
+            )
+            .into_client_request()
+            .unwrap();
+            req.headers_mut()
+                .insert("Cookie", host_cookie.parse().unwrap());
+            req.headers_mut()
+                .insert("X-Forwarded-For", "203.0.113.99".parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            let _ = recv_ws_json(&mut ws).await; // welcome
+            ip_sockets.push(ws);
+        }
+    }
+    assert_eq!(ip_sockets.len(), MAX_CONNECTIONS_PER_IP);
+
+    let mut req_21 = format!("{}/api/rooms/{code3}/ws?clientId=h-21", harness.ws_base_url)
+        .into_client_request()
+        .unwrap();
+    req_21
+        .headers_mut()
+        .insert("Cookie", host_cookie.parse().unwrap());
+    req_21
+        .headers_mut()
+        .insert("X-Forwarded-For", "203.0.113.99".parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(req_21).await.is_err(),
+        "21st WS connection from same IP must be rejected"
+    );
+
+    // 9th peer on full room `code` (from a different IP) gets Close(4009)
+    let mut req_full = format!("{}/api/rooms/{code}/ws?clientId=h-9th", harness.ws_base_url)
+        .into_client_request()
+        .unwrap();
+    req_full
+        .headers_mut()
+        .insert("Cookie", host_cookie.parse().unwrap());
+    req_full
+        .headers_mut()
+        .insert("X-Forwarded-For", "198.51.100.55".parse().unwrap());
+    let (mut full_ws, _) = tokio_tungstenite::connect_async(req_full).await.unwrap();
+    expect_ws_close_code(&mut full_ws, close_code::ROOM_FULL).await;
+
+    for mut s in ip_sockets {
+        let _ = s.close(None).await;
+    }
+    // Wait briefly for server tasks to release ip_guards
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = admin_force_close_room(&harness.state, &code2, "cleanup").await;
+    let _ = admin_force_close_room(&harness.state, &code3, "cleanup").await;
+
+    // 4. Guest TURN subjects are isolated (not shared "guest"), max message size 64 KiB & rate limit 4008
+    harness.set_setting("guestPlayEnabled", "1").await;
+    let (_jr1, gt1) = harness.join_ticket(&client, &code, None, json!({})).await;
+    let (_jr2, gt2) = harness.join_ticket(&client, &code, None, json!({})).await;
+    let mut g1_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=g1&ticket={gt1}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let mut g2_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=g2&ticket={gt2}",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let g1_w = recv_ws_json(&mut g1_ws).await;
+    let g2_w = recv_ws_json(&mut g2_ws).await;
+    let s1 = g1_w["iceServers"][0]["username"].as_str().unwrap();
+    let s2 = g2_w["iceServers"][0]["username"].as_str().unwrap();
+    assert_ne!(s1, s2, "guests must receive distinct TURN subjects");
+    assert!(!s1.ends_with("-guest"));
+
+    // Flood beyond burst (40) -> Close(4008)
+    for i in 0..60 {
+        let _ = g1_ws
+            .send(tungstenite::Message::Text(
+                json!({ "type": "chat", "text": format!("spam-{i}") })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+    }
+    expect_ws_close_code(&mut g1_ws, close_code::RATE_LIMITED).await;
+
+    // Oversized message (> 64 KiB) dropped/closed
+    let huge = format!(
+        r#"{{"type":"chat","text":"{}"}}"#,
+        "A".repeat(MAX_WS_MESSAGE_BYTES + 1024)
+    );
+    let _ = g2_ws.send(tungstenite::Message::Text(huge.into())).await;
+    let huge_res = tokio::time::timeout(Duration::from_secs(5), g2_ws.next())
+        .await
+        .expect("server must close or reject oversized frame");
+    match huge_res {
+        Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => {}
+        Some(Ok(tungstenite::Message::Text(t))) => {
+            assert!(!t.contains("AAA"), "oversized payload must never be echoed");
+        }
+        other => panic!("unexpected response to oversized message: {other:?}"),
+    }
+
+    // 5. disconnect_user disconnects user2 with 4010
+    let (_jr3, u2_ticket) = harness
+        .join_ticket(&client, &code, Some(&user2_cookie), json!({}))
+        .await;
+    let mut u2_ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=u2&ticket={u2_ticket}",
+            harness.ws_base_url
+        ),
+        Some(&user2_cookie),
+    )
+    .await;
+    let _ = recv_ws_json(&mut u2_ws).await;
+    assert_eq!(
+        harness.state.room_hub().disconnect_user(
+            user2.id,
+            close_code::ACCOUNT_DISABLED,
+            "account-disabled"
+        ),
+        1
+    );
+    expect_ws_close_code(&mut u2_ws, close_code::ACCOUNT_DISABLED).await;
+
+    // 6. Host offline > 10m auto-close & startup leftover room cleanup
+    let stale_room = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "离线超时房", "romId": rom_id, "isPublic": true }),
+        )
+        .await;
+    let stale_code = stale_room["code"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE rooms SET host_offline_since = NOW() - INTERVAL '11 minutes' WHERE code = $1",
+    )
+    .bind(&stale_code)
+    .execute(&harness.pool)
+    .await
+    .unwrap();
+    let swept = close_host_offline_rooms(&harness.state).await.unwrap();
+    assert_eq!(swept, 1);
+
+    // room `code` is still open; admin_force_close_room closes it cleanly
+    assert!(
+        admin_force_close_room(&harness.state, &code, "admin")
+            .await
+            .unwrap()
+    );
+
+    // Startup cleanup closes any remaining open rooms in DB
+    let _leftover = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "重启遗留房", "romId": rom_id, "isPublic": true }),
+        )
+        .await;
+    let startup_closed = close_all_open_rooms_on_startup(&harness.state)
+        .await
+        .unwrap();
+    assert_eq!(startup_closed, 1);
+
     harness.cleanup().await;
 }

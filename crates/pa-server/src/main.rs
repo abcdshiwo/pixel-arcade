@@ -88,6 +88,9 @@ async fn main() -> anyhow::Result<()> {
     .await?;
 
     let state = AppState::new(config.clone(), pool, blob_store);
+    if let Err(err) = pa_server::routes::rooms::close_all_open_rooms_on_startup(&state).await {
+        tracing::warn!(error = %err, "failed to close leftover open rooms on startup");
+    }
     let scheduler = spawn_background_tasks(state.clone());
 
     let app = build_app(state);
