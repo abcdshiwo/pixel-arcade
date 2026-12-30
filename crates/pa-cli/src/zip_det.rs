@@ -570,28 +570,19 @@ fn verify_single_archive_target(target: &ArchiveVerificationTarget) -> anyhow::R
     )
     .map_err(|e| anyhow!(e))?;
 
-    let meta = fs::symlink_metadata(&target.path).with_context(|| {
-        format!(
-            "missing archive file for {}: {}",
-            target.label,
-            target.path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!(
-            "archive for {} must be a regular non-symlink file: {}",
-            target.label,
-            target.path.display()
-        );
-    }
-    if meta.len() != target.expected_archive_size {
-        bail!(
-            "archive outer file size mismatch for {}: expected {}, got {}",
-            target.label,
-            target.expected_archive_size,
-            meta.len()
-        );
-    }
+    crate::fs_safe::ensure_regular_non_symlink_file(&target.path, &target.label).and_then(
+        |meta| {
+            if meta.len() != target.expected_archive_size {
+                bail!(
+                    "archive outer file size mismatch for {}: expected {}, got {}",
+                    target.label,
+                    target.expected_archive_size,
+                    meta.len()
+                );
+            }
+            Ok(())
+        },
+    )?;
 
     let bytes = fs::read(&target.path).with_context(|| {
         format!(
@@ -643,14 +634,7 @@ pub fn verify_manifest_archives_parallel(
     batch_root: &Path,
     manifest: &crate::manifest::ImportBatchManifest,
 ) -> anyhow::Result<usize> {
-    let root_meta = fs::symlink_metadata(batch_root)
-        .with_context(|| format!("failed to stat batch root {}", batch_root.display()))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        bail!(
-            "batch root must be a regular non-symlink directory: {}",
-            batch_root.display()
-        );
-    }
+    crate::fs_safe::ensure_regular_non_symlink_dir(batch_root, "batch root")?;
 
     let state_by_id: std::collections::HashMap<&str, &str> = manifest
         .candidate_resolutions
@@ -680,10 +664,11 @@ pub fn verify_manifest_archives_parallel(
             )
         })?;
 
-        let mut resolved = batch_root.to_path_buf();
-        for seg in archive.archive_path.split('/') {
-            resolved.push(seg);
-        }
+        let resolved = crate::fs_safe::resolve_non_symlink_subpath(
+            batch_root,
+            &archive.archive_path,
+            &format!("archive {}", archive.candidate_id),
+        )?;
 
         let expected_members = archive
             .members

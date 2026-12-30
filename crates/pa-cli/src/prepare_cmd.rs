@@ -11,7 +11,6 @@ use pa_core::normalize_sha256;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::batch_cmd::verify_batch;
@@ -72,27 +71,12 @@ pub struct PrepareBatchReport {
 }
 
 fn ensure_regular_file(path: &Path, label: &str) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("{label} is missing: {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!(
-            "{label} must be a regular non-symlink file: {}",
-            path.display()
-        );
-    }
+    crate::fs_safe::ensure_regular_non_symlink_file(path, label)?;
     Ok(())
 }
 
 fn ensure_regular_dir(path: &Path, label: &str) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("{label} directory is missing: {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        bail!(
-            "{label} must be a regular non-symlink directory: {}",
-            path.display()
-        );
-    }
-    Ok(())
+    crate::fs_safe::ensure_regular_non_symlink_dir(path, label)
 }
 
 fn validate_single_path_segment(segment: &str, label: &str) -> anyhow::Result<()> {
@@ -108,33 +92,8 @@ fn validate_single_path_segment(segment: &str, label: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// Streams a file in 64 KiB chunks to compute its SHA-256 hex digest and exact byte length
-/// with constant memory usage (even for multi-gigabyte cold-source archives).
 fn stream_sha256_file(path: &Path, label: &str) -> anyhow::Result<(String, u64)> {
-    ensure_regular_file(path, label)?;
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {label}: {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total: u64 = 0;
-
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("failed reading {label}: {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-
-    let final_meta = file.metadata()?;
-    if final_meta.len() != total {
-        bail!("{label} size changed while hashing: {}", path.display());
-    }
-
-    Ok((hex::encode(hasher.finalize()), total))
+    crate::fs_safe::stream_sha256_file(path, label)
 }
 
 fn assert_production_contract(ledger: &VerifiedContractLedger) -> anyhow::Result<()> {
@@ -221,9 +180,9 @@ fn collect_regular_files_recursive(
         let entry = entry_res?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+        if crate::fs_safe::is_symlink_or_reparse(&meta) {
             bail!(
-                "symlink is forbidden inside directory {}: {}",
+                "目录 {} 内禁止包含符号链接或目录联接：{}",
                 root.display(),
                 path.display()
             );
@@ -264,9 +223,13 @@ struct ResolvedSourceMember {
     source_ref: String,
 }
 
+const SOURCE_POOL_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+type SourcePoolCache = (usize, HashMap<(u64, String), ResolvedSourceMember>);
+
 struct SourcePool {
     index: HashMap<(u64, String), Vec<SourceMemberLocation>>,
-    cache: Mutex<HashMap<(u64, String), ResolvedSourceMember>>,
+    cache: Mutex<SourcePoolCache>,
 }
 
 impl SourcePool {
@@ -359,7 +322,7 @@ impl SourcePool {
 
         Ok(Self {
             index,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new((0, HashMap::new())),
         })
     }
 
@@ -367,7 +330,7 @@ impl SourcePool {
         let crc_norm = format!("{:0>8}", crc_raw.trim().to_ascii_lowercase());
         let key = (size, crc_norm.clone());
 
-        if let Some(cached) = self.cache.lock().unwrap().get(&key).cloned() {
+        if let Some(cached) = self.cache.lock().unwrap().1.get(&key).cloned() {
             return Ok(cached);
         }
 
@@ -421,7 +384,18 @@ impl SourcePool {
             sha256,
             source_ref,
         };
-        self.cache.lock().unwrap().insert(key, resolved.clone());
+        let entry_len = resolved.bytes.len();
+        if entry_len <= SOURCE_POOL_CACHE_MAX_BYTES / 4 {
+            let mut guard = self.cache.lock().unwrap();
+            if guard.0.saturating_add(entry_len) > SOURCE_POOL_CACHE_MAX_BYTES {
+                guard.1.clear();
+                guard.0 = 0;
+            }
+            if !guard.1.contains_key(&key) {
+                guard.0 = guard.0.saturating_add(entry_len);
+                guard.1.insert(key, resolved.clone());
+            }
+        }
         Ok(resolved)
     }
 }
@@ -458,7 +432,7 @@ fn transcode_screenshots_parallel(
         let entry = entry_res?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -1214,10 +1188,21 @@ pub fn prepare_batch(
 
     // 2. Build deterministic candidate ZIP archives across all cores
     let rows = &ledger.candidates_doc.rows;
-    let by_core_set: HashMap<(&str, &str), &CandidateContractRow> = rows
-        .iter()
-        .map(|r| ((r.core_artifact_id.as_str(), r.set_name.as_str()), r))
-        .collect();
+    let mut by_core_set: HashMap<(&str, &str), &CandidateContractRow> =
+        HashMap::with_capacity(rows.len());
+    for r in rows {
+        if let Some(prev) =
+            by_core_set.insert((r.core_artifact_id.as_str(), r.set_name.as_str()), r)
+        {
+            bail!(
+                "candidates.json 存在重复的 (coreArtifactId, setName)=({}, {})：{} 与 {}",
+                r.core_artifact_id,
+                r.set_name,
+                prev.id,
+                r.id
+            );
+        }
+    }
 
     let mut prepared_candidates: Vec<PreparedCandidateOutput> = rows
         .par_iter()

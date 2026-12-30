@@ -510,15 +510,8 @@ pub fn split_member_subtraction(
 }
 
 fn read_regular_file(path: &Path, label: &str) -> anyhow::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("{label} is missing: {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!(
-            "{label} must be a regular non-symlink file: {}",
-            path.display()
-        );
-    }
-    fs::read(path).with_context(|| format!("failed to read {label}: {}", path.display()))
+    crate::fs_safe::ensure_regular_non_symlink_file(path, label)?;
+    fs::read(path).with_context(|| format!("读取 {label} 失败：{}", path.display()))
 }
 
 fn validate_source_member_reference(source_ref: &str, label: &str) -> anyhow::Result<()> {
@@ -558,14 +551,7 @@ pub(crate) fn contract_thumbnail_match_kind(row: &CandidateContractRow) -> &'sta
 pub fn load_and_verify_contract_ledger(
     contracts_dir: &Path,
 ) -> anyhow::Result<VerifiedContractLedger> {
-    let dir_meta = fs::symlink_metadata(contracts_dir)
-        .with_context(|| format!("contracts_dir is missing: {}", contracts_dir.display()))?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        bail!(
-            "contracts_dir must be a regular non-symlink directory: {}",
-            contracts_dir.display()
-        );
-    }
+    crate::fs_safe::ensure_regular_non_symlink_dir(contracts_dir, "contracts_dir")?;
 
     let sums_path = contracts_dir.join("SHA256SUMS.txt");
     let sums_bytes = read_regular_file(&sums_path, "SHA256SUMS.txt")?;
@@ -879,12 +865,23 @@ fn verify_manifest_contract_binding(
 
     // Verify candidate ledger coverage and row-level contracts.
     let mut contract_by_id = HashMap::with_capacity(ledger.candidates_doc.rows.len());
-    let mut contract_by_core_set = HashMap::with_capacity(ledger.candidates_doc.rows.len());
+    let mut contract_by_core_set: HashMap<(&str, &str), &CandidateContractRow> =
+        HashMap::with_capacity(ledger.candidates_doc.rows.len());
     for row in &ledger.candidates_doc.rows {
         if contract_by_id.insert(row.id.as_str(), row).is_some() {
-            bail!("candidates.json contains duplicate candidate id {}", row.id);
+            bail!("candidates.json 存在重复的 candidate id：{}", row.id);
         }
-        contract_by_core_set.insert((row.core_artifact_id.as_str(), row.set_name.as_str()), row);
+        if let Some(prev) =
+            contract_by_core_set.insert((row.core_artifact_id.as_str(), row.set_name.as_str()), row)
+        {
+            bail!(
+                "candidates.json 存在重复的 (coreArtifactId, setName)=({}, {})：{} 与 {}",
+                row.core_artifact_id,
+                row.set_name,
+                prev.id,
+                row.id
+            );
+        }
     }
 
     let resolution_by_id: HashMap<&str, &CandidateResolution> = manifest
