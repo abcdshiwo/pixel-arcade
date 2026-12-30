@@ -13,12 +13,21 @@
       @keydown="onPanelKeydown"
     >
       <header class="rp-head">
-        <div class="rp-title">
-          <span class="rp-code" :title="`房间码 ${code}`">{{ code }}</span>
+        <div class="rp-head-top">
+          <div class="rp-title">
+            <span class="rp-code" :title="`房间码 ${code}`">{{ code }}</span>
+            <span class="rp-state" :class="statusBadge.tone" data-testid="room-panel-status">
+              {{ statusBadge.label }}
+            </span>
+          </div>
+          <button type="button" class="rp-close" @click="$emit('close')" aria-label="关闭房间面板">×</button>
+        </div>
+        <div class="rp-head-actions">
           <button
             type="button"
             class="rp-copy-btn"
             data-testid="copy-room-invite"
+            :disabled="roomClosed"
             @click="copyInvite"
           >
             {{ copiedInvite ? '已复制' : '复制邀请' }}
@@ -27,6 +36,7 @@
             type="button"
             class="rp-copy-btn rp-share-btn"
             data-testid="open-room-share-card"
+            :disabled="roomClosed"
             @click="$emit('share-card')"
           >
             分享卡片
@@ -41,11 +51,7 @@
           >
             成员({{ sortedPeers.length }})
           </button>
-          <span class="rp-state" :class="statusBadge.tone" data-testid="room-panel-status">
-            {{ statusBadge.label }}
-          </span>
         </div>
-        <button type="button" class="rp-close" @click="$emit('close')" aria-label="关闭房间面板">×</button>
       </header>
 
       <div v-if="copyFallbackUrl" class="rp-copy-fallback" data-testid="copy-fallback-box">
@@ -139,7 +145,7 @@
 
       <section class="rp-chat">
         <div v-if="!isCompactHeight" class="rp-section-title">聊天</div>
-        <div class="rp-log" ref="logRef" aria-live="polite">
+        <div class="rp-log" ref="logRef" role="log" aria-label="聊天记录" aria-live="polite">
           <div v-for="(c, i) in chat" :key="i" class="msg" :class="{ me: c.from === mePeerId }">
             <span class="msg-from">{{ c.fromName || '匿名' }}</span>
             <span class="msg-text">{{ c.text }}</span>
@@ -164,6 +170,7 @@
           <input
             v-model="draft"
             data-testid="room-chat-input"
+            aria-label="聊天消息"
             placeholder="说点什么…"
             maxlength="500"
             :disabled="!connected"
@@ -399,13 +406,25 @@ onBeforeUnmount(() => {
 .rp-head {
   flex-shrink: 0;
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.rp-head-top {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 14px 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  min-width: 0;
 }
-.rp-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.rp-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rp-title { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; }
 .rp-code  { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; letter-spacing: 0.12em; color: #fff; }
 .rp-copy-btn {
   min-height: 36px;
@@ -420,13 +439,14 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   cursor: pointer;
 }
-.rp-copy-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+.rp-copy-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.18); color: #fff; }
+.rp-copy-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .rp-share-btn {
   border-color: rgba(74, 222, 128, 0.5);
   background: rgba(22, 101, 52, 0.55);
   color: #dcfce7;
 }
-.rp-share-btn:hover {
+.rp-share-btn:hover:not(:disabled) {
   background: rgba(22, 101, 52, 0.78);
   color: #fff;
 }
@@ -691,7 +711,7 @@ onBeforeUnmount(() => {
 .slide-enter-from, .slide-leave-to { transform: translateX(12px); opacity: 0; }
 
 /* Compact height mode (landscape mobile / soft keyboard open) */
-.room-panel.is-compact .rp-head { padding: 6px 10px; }
+.room-panel.is-compact .rp-head { gap: 4px; padding: 6px 10px; }
 .room-panel.is-compact .rp-close { min-width: 36px; min-height: 36px; font-size: 18px; }
 .room-panel.is-compact .rp-copy-btn { min-height: 30px; padding: 2px 8px; font-size: 11px; }
 .room-panel.is-compact .rp-members { padding: 6px 10px; }

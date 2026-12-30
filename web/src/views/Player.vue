@@ -4,7 +4,6 @@
       :title="displayName"
       :title-en="displayNameEn"
       :platform="platformInfo"
-      :core-name="coreDisplayName[platformInfo.core] || platformInfo.core"
       :can-save="canUseSaves"
       :can-use-arcade-controls="isArcade"
       :arcade-controls-enabled="arcadeControlsEnabled"
@@ -43,7 +42,7 @@
         </div>
 
         <button
-          v-if="!isRoomMode && netplayEnabled && romMeta"
+          v-if="!isRoomMode && netplayEnabled && romMeta && !fatalError && !roomPasswordRequired && !roomClosed"
           type="button"
           class="solo-coop-btn"
           data-testid="solo-to-room-btn"
@@ -158,7 +157,7 @@
                 去登录
               </button>
               <button
-                v-else-if="fatalErrorCanRetry"
+                v-else-if="fatalErrorCanRetry && !roomClosed"
                 type="button"
                 class="btn btn-primary"
                 data-testid="error-retry-btn"
@@ -166,7 +165,7 @@
               >
                 重试
               </button>
-              <button type="button" class="btn" :class="{ 'btn-primary': !fatalErrorNeedsLogin && !fatalErrorCanRetry }" @click="goBack">
+              <button type="button" class="btn" :class="{ 'btn-primary': !fatalErrorNeedsLogin && (!fatalErrorCanRetry || roomClosed) }" @click="goBack">
                 {{ isRoomMode ? '返回大厅' : '返回列表' }}
               </button>
             </div>
@@ -288,7 +287,12 @@
     </div>
 
     <Transition name="hint">
-      <div v-if="showRotateHint && !showRoom" class="rotate-hint" @click="showRotateHint = false">
+      <div
+        v-if="showRotateHint && !showRoom"
+        class="rotate-hint"
+        :class="{ 'is-bottom-dock': (remoteStreamActive && isMuted) || (resumePrompt && booted && !fatalError) }"
+        @click="showRotateHint = false"
+      >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M12 18h.01"/></svg>
         横屏体验更佳
       </div>
@@ -372,6 +376,10 @@
       :is-fast-forward="emulatorFastForward"
       :can-control-emulation="!isGuestMode && booted"
       :can-fast-forward="!isRoomMode && !isGuestMode && booted"
+      :can-quick-load="canUseSaves && booted && !isGuestMode && !fatalError"
+      :can-toggle-crt="isArcade && !fatalError"
+      :crt-enabled="crtEnabled"
+      :can-open-keys="!fatalError && !roomPasswordRequired"
       :show-local-arcade-multiplayer="isArcade && !isRoomMode && booted"
       :can-set-cover="canSetCover"
       :setting-cover="settingCover"
@@ -380,6 +388,9 @@
       @toggle-mute="onToggleMute"
       @update:volume="onUpdateVolume"
       @toggle-fast-forward="onToggleFastForward"
+      @quick-load="showControls = false; onQuickLoad()"
+      @toggle-crt="toggleCrt"
+      @open-keys="openInputSettings"
       @reset-game="onResetGame"
       @show-keymap-hint="openKeymapHintFromMenu"
       @arcade-player-control="pressLocalPlayerArcadeControl"
@@ -420,7 +431,7 @@ let nextPlayerInstanceSeq = 1
 </script>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount, computed, watch, shallowRef } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed, watch, shallowRef, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { api } from '../api/client.js'
 import { getPlatformInfo } from '../data/config.js'
@@ -433,7 +444,6 @@ import {
   createArtifactGenerationGuard,
   resolveBuildArtifacts,
 } from '../composables/nostalgist.js'
-import { coreDisplayName } from '../constants/cores.js'
 import {
   useInputMapping,
   UNASSIGNED_JOYPAD_INDEX,
@@ -782,7 +792,7 @@ const emulatorFastForward = computed(() => Boolean(portalRef.value?.isFastForwar
 const effectiveMuted = computed(() => (isGuestMode.value ? isMuted.value : audioMuted.value))
 const playerStatus = computed(() => {
   if (fatalError.value || roomClosed.value) return 'error'
-  if (isRoomMode.value && roomPasswordRequired.value) return 'paused'
+  if (isRoomMode.value && roomPasswordRequired.value) return 'password'
   if (isRoomMode.value && !isHostMode.value) return remoteStreamActive.value ? 'playing' : 'loading'
   if (!booted.value) return 'loading'
   return emulatorPaused.value ? 'paused' : 'playing'
@@ -1052,7 +1062,14 @@ const localizedTitle = computed(() => localizedRom.value ? getArcadeTitle(locali
 const displayName = computed(() => {
   const fromBackend = romMeta.value?.localizedTitle?.zh
   if (typeof fromBackend === 'string' && fromBackend.trim()) return fromBackend.trim()
-  return localizedTitle.value?.titleZh || (isGuestMode.value ? '连接中…' : '加载中…')
+  if (localizedTitle.value?.titleZh) return localizedTitle.value.titleZh
+  if (isRoomMode.value && roomPasswordRequired.value) {
+    return roomCode.value ? `房间 ${roomCode.value}` : '需要密码'
+  }
+  if (fatalError.value) {
+    return roomClosed.value ? '房间已关闭' : '无法加载'
+  }
+  return isGuestMode.value ? '连接中…' : '加载中…'
 })
 const displayNameEn = computed(() => {
   const fromBackend = romMeta.value?.localizedTitle?.en
@@ -1225,8 +1242,9 @@ async function switchVersion(v) {
 // -- Save states (delegated to usePlayerSaves composable) --
 
 function refocusEmulatorCanvas() {
+  if (showInput.value || showShareCard.value) return
   const overlayStillOpen = Boolean(
-    showControls.value || showSaves.value || showInput.value || versionMenuOpen.value,
+    showControls.value || showSaves.value || versionMenuOpen.value,
   )
   if (
     overlayStillOpen &&
@@ -1664,8 +1682,37 @@ watch(() => props.id, (now, prev) => {
   loadMeta()
 })
 
+let vpadObserver = null
+
+function syncToastBottomOffset() {
+  if (typeof document === 'undefined' || !document.documentElement?.style) return
+  const vpadEl = playerRef.value?.querySelector?.('.vpad')
+  const vpadH = vpadEl ? Math.round(vpadEl.getBoundingClientRect().height || 0) : 0
+  if (vpadH > 0) {
+    document.documentElement.style.setProperty('--pa-toast-bottom', `${vpadH + 12}px`)
+    document.documentElement.style.setProperty('--vpad-h', `${vpadH}px`)
+  } else {
+    const keymapOffset = showKeymapHint.value ? 102 : 28
+    document.documentElement.style.setProperty('--pa-toast-bottom', `${keymapOffset}px`)
+    document.documentElement.style.setProperty('--vpad-h', '0px')
+  }
+}
+
+watch(
+  [() => Boolean(rom.value), isGuestMode, canGuestPlay, booted, showKeymapHint],
+  () => { nextTick(syncToastBottomOffset) },
+)
+
 onMounted(() => {
   exiting = false
+  syncToastBottomOffset()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', syncToastBottomOffset)
+    if (typeof ResizeObserver === 'function' && playerRef.value) {
+      vpadObserver = new ResizeObserver(syncToastBottomOffset)
+      vpadObserver.observe(playerRef.value)
+    }
+  }
   if (window.innerWidth < 768 && window.innerHeight > window.innerWidth) {
     showRotateHint.value = true
     rotateHintTimer = setTimeout(() => {
@@ -1735,6 +1782,15 @@ onBeforeUnmount(() => {
   if (slowTimer) { clearTimeout(slowTimer); slowTimer = null }
   if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
   if (rotateHintTimer) { clearTimeout(rotateHintTimer); rotateHintTimer = null }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', syncToastBottomOffset)
+  }
+  try { vpadObserver?.disconnect() } catch {}
+  vpadObserver = null
+  if (typeof document !== 'undefined' && document.documentElement?.style) {
+    document.documentElement.style.removeProperty('--pa-toast-bottom')
+    document.documentElement.style.removeProperty('--vpad-h')
+  }
   try { metaAbort?.abort() } catch {}
   metaAbort = null
   try { artifactAbort?.abort() } catch {}
@@ -2141,6 +2197,9 @@ onBeforeUnmount(() => {
   top: calc(100% + 6px);
   left: 0;
   min-width: 140px;
+  max-height: min(60vh, calc(100dvh - 80px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   background: rgba(22, 22, 24, 0.96);
   border: 1px solid rgba(255,255,255,0.08);
@@ -2184,7 +2243,7 @@ onBeforeUnmount(() => {
 .chip-ping.ping-fair { background: rgba(245, 158, 11, 0.24); color: #fbbf24; }
 .chip-ping.ping-poor { background: rgba(239, 68, 68, 0.25); color: #f87171; }
 
-.rotate-hint, .toast {
+.rotate-hint {
   position: fixed;
   left: 50%;
   top: calc(64px + env(safe-area-inset-top));
@@ -2201,14 +2260,38 @@ onBeforeUnmount(() => {
   z-index: 100;
   pointer-events: auto;
   text-align: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
 }
-.rotate-hint { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.rotate-hint.is-bottom-dock {
+  top: auto;
+  bottom: calc(var(--vpad-h, 0px) + 12px + env(safe-area-inset-bottom));
+}
 .rotate-hint svg { animation: rotPhone 1.8s ease-in-out infinite; }
 @keyframes rotPhone {
   0%, 100% { transform: rotate(0); }
   50%      { transform: rotate(90deg); }
 }
-.toast { pointer-events: none; }
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--pa-toast-bottom, 72px) + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 9px 16px;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  background: rgba(20, 20, 22, 0.92);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(255,255,255,0.14);
+  z-index: 100;
+  pointer-events: none;
+  text-align: center;
+}
 
 .room-pw-card {
   display: flex;
@@ -2273,6 +2356,25 @@ onBeforeUnmount(() => {
   .chip-ping,
   .ver-cur,
   .solo-coop-label { display: none; }
+}
+
+@media (max-width: 480px) {
+  .emu-loading {
+    padding: 12px 16px;
+    gap: 6px;
+  }
+}
+
+@media (max-width: 768px) and (orientation: portrait) {
+  .emu-area {
+    align-items: flex-start;
+  }
+  .guest-view {
+    align-items: flex-start;
+  }
+  .remote-video {
+    object-position: top center;
+  }
 }
 
 @media (min-width: 769px) {

@@ -86,6 +86,38 @@
         </button>
 
         <button
+          v-if="canQuickLoad"
+          type="button"
+          class="cp-item cp-compact-only"
+          data-testid="ctrl-quick-load"
+          @click="$emit('quick-load')"
+        >
+          <span>快速读档</span>
+          <kbd>F8</kbd>
+        </button>
+
+        <button
+          v-if="canToggleCrt"
+          type="button"
+          class="cp-item cp-compact-only"
+          :class="{ active: crtEnabled }"
+          data-testid="ctrl-crt-toggle"
+          @click="$emit('toggle-crt')"
+        >
+          <span>{{ crtEnabled ? '关闭 CRT 滤镜' : '开启 CRT 滤镜' }}</span>
+        </button>
+
+        <button
+          v-if="canOpenKeys"
+          type="button"
+          class="cp-item cp-compact-only"
+          data-testid="ctrl-open-keys"
+          @click="$emit('open-keys')"
+        >
+          <span>按键设置</span>
+        </button>
+
+        <button
           type="button"
           class="cp-item"
           data-testid="ctrl-keymap-hint"
@@ -132,6 +164,10 @@ const props = defineProps({
   isFastForward: { type: Boolean, default: false },
   canControlEmulation: { type: Boolean, default: true },
   canFastForward: { type: Boolean, default: true },
+  canQuickLoad: { type: Boolean, default: false },
+  canToggleCrt: { type: Boolean, default: false },
+  crtEnabled: { type: Boolean, default: false },
+  canOpenKeys: { type: Boolean, default: false },
   showLocalArcadeMultiplayer: { type: Boolean, default: false },
   canSetCover: { type: Boolean, default: false },
   settingCover: { type: Boolean, default: false },
@@ -143,6 +179,9 @@ const emit = defineEmits([
   'toggle-mute',
   'update:volume',
   'toggle-fast-forward',
+  'quick-load',
+  'toggle-crt',
+  'open-keys',
   'reset-game',
   'show-keymap-hint',
   'arcade-player-control',
@@ -342,6 +381,14 @@ kbd {
   .cp-mp-btn,
   .cp-mute-btn {
     min-height: 44px;
+  }
+}
+.cp-compact-only {
+  display: none;
+}
+@media (max-width: 380px) {
+  .cp-compact-only {
+    display: flex;
   }
 }
 .pop-enter-active,

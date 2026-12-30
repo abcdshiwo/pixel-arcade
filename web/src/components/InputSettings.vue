@@ -531,7 +531,7 @@ onBeforeUnmount(() => {
   box-sizing: border-box;
 }
 .is-panel {
-  width: 460px; max-width: 100%; max-height: 90dvh;
+  width: 520px; max-width: 100%; max-height: 90dvh;
   display: flex; flex-direction: column;
   background: #141416;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -803,6 +803,22 @@ onBeforeUnmount(() => {
 .is-apply:hover { background: #4338ca; }
 .is-done  { background: #2563eb; color: #fff; }
 .is-done:hover { background: #1d4ed8; }
+
+@media (min-width: 560px) and (min-height: 520px) {
+  .is-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 14px;
+    row-gap: 6px;
+  }
+  .is-row {
+    grid-template-columns: 58px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .is-btn {
+    padding: 4px 8px;
+    white-space: nowrap;
+  }
+}
 
 /* Short landscape phones (e.g. 667x375): make whole panel scrollable so the
    keybinding list never collapses to 20px! */

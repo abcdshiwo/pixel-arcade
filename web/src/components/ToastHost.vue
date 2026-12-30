@@ -37,16 +37,18 @@ import { activeToasts, dismissToast } from '../composables/useDialog.js'
 <style scoped>
 .pa-toast-stack {
   position: fixed;
-  top: calc(var(--header-h, 52px) + 12px + env(safe-area-inset-top, 0px));
+  top: auto;
+  bottom: var(--pa-toast-bottom, calc(20px + env(safe-area-inset-bottom, 0px)));
   left: 50%;
   transform: translateX(-50%);
   z-index: 950;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   align-items: center;
   gap: 8px;
   width: min(440px, calc(100vw - 24px));
   pointer-events: none;
+  transition: bottom 0.16s var(--ease-out);
 }
 
 .pa-toast {
@@ -125,6 +127,6 @@ import { activeToasts, dismissToast } from '../composables/useDialog.js'
 .toast-slide-enter-from,
 .toast-slide-leave-to {
   opacity: 0;
-  transform: translateY(-8px);
+  transform: translateY(8px);
 }
 </style>

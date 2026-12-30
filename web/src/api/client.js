@@ -510,9 +510,14 @@ export const api = {
   saveThumbnailUrl: (romId, buildId, slot, version = Date.now()) =>
     `/api/saves/${encodeURIComponent(romId)}/thumbnail${buildQuery({ buildId, slot, v: version })}`,
   saveDelete: (romId, buildId, slot = 0, opts = {}) => {
-    const { baseRevision, ...rest } = opts || {}
+    const { baseRevision, force, ...rest } = opts || {}
     return request(
-      `/api/saves/${encodeURIComponent(romId)}${buildQuery({ buildId, slot, baseRevision })}`,
+      `/api/saves/${encodeURIComponent(romId)}${buildQuery({
+        buildId,
+        slot,
+        baseRevision,
+        force: force ? '1' : undefined,
+      })}`,
       { ...rest, method: 'DELETE' },
     )
   },

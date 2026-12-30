@@ -40,12 +40,16 @@
         v-if="has('select')"
         class="sys-btn"
         :class="{ pressed: pressed.select }"
+        :aria-label="platform === 'arcade' ? '投币' : '选择'"
+        :title="platform === 'arcade' ? '投币 (SELECT)' : '选择 (SELECT)'"
         data-btn-key="select"
       >SELECT</button>
       <button
         v-if="has('start')"
         class="sys-btn sys-btn-start"
         :class="{ pressed: pressed.start }"
+        aria-label="开始"
+        title="开始 (START)"
         data-btn-key="start"
       >START</button>
       <!-- 连发开关：持久化的 turbo toggle。开启后 A/B/X/Y/L/R 按住即 16Hz 自动射击 -->
@@ -762,9 +766,17 @@ function onDpadEnd(e) {
   box-shadow: 0 0 8px color-mix(in srgb, #FF9500 60%, transparent);
 }
 
-/* Portrait mobile: two-row layout so 320px/375px/414px NEVER overflow horizontally */
-@media (max-width: 480px) {
+/* Portrait mobile: sit in normal flex flow below the game canvas so SELECT/START/连发
+   never overlap the canvas at 320px/375px/414px (or larger portrait phones/tablets). */
+@media (max-width: 768px) and (orientation: portrait) {
   .vpad {
+    position: relative;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    flex-shrink: 0;
+    width: 100%;
+    box-sizing: border-box;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
     grid-template-areas:
       "center center"
@@ -772,9 +784,11 @@ function onDpadEnd(e) {
     gap: 8px;
     padding:
       8px
-      calc(8px + env(safe-area-inset-right))
+      calc(10px + env(safe-area-inset-right))
       calc(10px + env(safe-area-inset-bottom))
-      calc(8px + env(safe-area-inset-left));
+      calc(10px + env(safe-area-inset-left));
+    background: #050507;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
   }
   .vpad-center {
     grid-area: center;
@@ -789,8 +803,8 @@ function onDpadEnd(e) {
   .face-wrap { gap: 6px; max-width: 100%; }
   .shoulders { gap: 8px; margin-right: 0; }
   .stick, .face {
-    width: clamp(104px, 34vw, 132px);
-    height: clamp(104px, 34vw, 132px);
+    width: clamp(104px, 32vw, 132px);
+    height: clamp(104px, 32vw, 132px);
   }
   .stick-knob {
     width: 44%;
@@ -798,8 +812,8 @@ function onDpadEnd(e) {
     margin: -22% 0 0 -22%;
   }
   .face-snes, .face-ps {
-    width: clamp(132px, 42vw, 148px);
-    height: clamp(132px, 42vw, 148px);
+    width: clamp(128px, 38vw, 146px);
+    height: clamp(118px, 35vw, 136px);
     gap: 0;
   }
   .face-md {
@@ -811,14 +825,26 @@ function onDpadEnd(e) {
     width: clamp(112px, 36vw, 132px);
     height: clamp(56px, 18vw, 66px);
   }
-  .face-btn { width: 44px; height: 44px; font-size: 14px; }
+  .face-btn { width: 42px; height: 42px; font-size: 14px; }
   .face-fc .face-btn, .face-gba .face-btn { width: 52px; height: 52px; font-size: 16px; }
   .face-md .face-btn { width: 44px; height: 44px; font-size: 13px; }
-  .sys-btn { padding: 6px 12px; font-size: 10.5px; }
-  .sh-btn { padding: 6px 14px; }
+  .sys-btn { min-height: 38px; padding: 6px 12px; font-size: 10.5px; }
+  .sh-btn { min-height: 36px; padding: 5px 14px; }
 }
 
-/* Landscape: push stick / face buttons toward corners */
+/* Portrait compact phones (320px–480px) tighten spacing further for SNES L/R rows */
+@media (max-width: 480px) and (orientation: portrait) {
+  .vpad {
+    gap: 6px;
+    padding:
+      6px
+      calc(8px + env(safe-area-inset-right))
+      calc(8px + env(safe-area-inset-bottom))
+      calc(8px + env(safe-area-inset-left));
+  }
+}
+
+/* Landscape: push stick / face buttons toward corners and keep SNES/PS inside viewport */
 @media (orientation: landscape) and (max-height: 500px) {
   .vpad {
     padding:
@@ -829,13 +855,28 @@ function onDpadEnd(e) {
     gap: 8px;
   }
   .vpad-center { padding-bottom: 6px; flex-direction: row; gap: 6px; }
-  .stick, .face { width: 124px; height: 124px; }
+  .stick { width: 116px; height: 116px; }
+  .face { width: 118px; height: 118px; }
+  .face-wrap { gap: 6px; max-width: 100%; }
+  .shoulders { gap: 6px; margin-right: 0; }
+  .sh-btn { min-width: 44px; min-height: 32px; padding: 4px 12px; font-size: 12px; }
+  .face-snes, .face-ps {
+    width: 118px;
+    height: 114px;
+    gap: 0;
+  }
+  .face-snes .face-btn,
+  .face-ps .face-btn {
+    width: 38px;
+    height: 38px;
+    font-size: 13px;
+  }
   .face-md { width: 158px; height: 104px; gap: 4px; }
   .face-sms { width: 118px; height: 58px; }
-  .stick-knob { width: 54px; height: 54px; margin: -27px 0 0 -27px; }
-  .face-btn { width: 44px; height: 44px; }
-  .face-fc .face-btn, .face-gba .face-btn { width: 52px; height: 52px; font-size: 15px; }
-  .face-md .face-btn { width: 44px; height: 44px; font-size: 13px; }
-  .sys-btn { padding: 6px 12px; }
+  .stick-knob { width: 52px; height: 52px; margin: -26px 0 0 -26px; }
+  .face-btn { width: 42px; height: 42px; }
+  .face-fc .face-btn, .face-gba .face-btn { width: 50px; height: 50px; font-size: 15px; }
+  .face-md .face-btn { width: 42px; height: 42px; font-size: 13px; }
+  .sys-btn { min-height: 36px; padding: 5px 12px; }
 }
 </style>
