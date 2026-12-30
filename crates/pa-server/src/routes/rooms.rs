@@ -1724,8 +1724,13 @@ async fn handle_room_ws(
         }
         Err(err) => {
             tracing::error!(error = %err, room = %code, "failed to query room on WS connect");
-            send_ws_error_and_close(&mut socket, "internal", "internal", close_code::ROOM_CLOSED)
-                .await;
+            send_ws_error_and_close(
+                &mut socket,
+                "internal",
+                "internal",
+                close_code::INTERNAL_ERROR,
+            )
+            .await;
             state.prune_room_close_channel_if_idle(&code);
             return;
         }
@@ -1817,16 +1822,38 @@ async fn handle_room_ws(
             state.prune_room_close_channel_if_idle(&code);
             return;
         }
-        if claims.user_id.is_none() && !is_guest_play_enabled(&state).await.unwrap_or(false) {
-            send_ws_error_and_close(
-                &mut socket,
-                "guest-play-disabled",
-                "guest_play_disabled",
-                close_code::FORBIDDEN,
-            )
-            .await;
-            state.prune_room_close_channel_if_idle(&code);
-            return;
+        if claims.user_id.is_none() {
+            match is_guest_play_enabled(&state).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    send_ws_error_and_close(
+                        &mut socket,
+                        "guest-play-disabled",
+                        "guest_play_disabled",
+                        close_code::FORBIDDEN,
+                    )
+                    .await;
+                    state.prune_room_close_channel_if_idle(&code);
+                    return;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        code = %err.code,
+                        error = %err.message,
+                        room = %code,
+                        "failed to read guestPlayEnabled setting on WS connect"
+                    );
+                    send_ws_error_and_close(
+                        &mut socket,
+                        "internal",
+                        "internal",
+                        close_code::INTERNAL_ERROR,
+                    )
+                    .await;
+                    state.prune_room_close_channel_if_idle(&code);
+                    return;
+                }
+            }
         }
         guest_id = claims.guest_id;
         reserve_token = claims.reserve_token;

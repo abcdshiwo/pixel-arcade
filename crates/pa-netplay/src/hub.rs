@@ -50,6 +50,8 @@ pub mod close_code {
     pub const ACCOUNT_DISABLED: u16 = 4010;
     /// RFC 6455 policy violation close code used when disconnecting stalled slow consumers.
     pub const SLOW_CLIENT: u16 = 1008;
+    /// RFC 6455 internal error close code for transient server/DB failures (retryable).
+    pub const INTERNAL_ERROR: u16 = 1011;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

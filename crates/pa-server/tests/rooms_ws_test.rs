@@ -1170,3 +1170,60 @@ async fn guest_play_disabled_origin_check_limits_and_cleanup_helpers() {
 
     harness.cleanup().await;
 }
+
+#[tokio::test]
+async fn handle_room_ws_db_error_closes_with_retryable_1011_not_4004() {
+    let harness = TestHarness::start(100, false).await;
+    let client = reqwest::Client::new();
+    let (host, host_cookie) = harness.create_user_with_cookie("host_dberr", "user").await;
+    let core_id = harness.seed_core_artifact("fceumm", "1.0", 'a').await;
+    let (rom_id, _) = harness
+        .seed_rom_with_build(
+            host.id,
+            core_id,
+            "DB故障测试",
+            "nes",
+            "dberr",
+            true,
+            "verified",
+            0x42,
+        )
+        .await;
+    harness.set_setting("netplayEnabled", "1").await;
+    harness.set_setting("guestPlayEnabled", "1").await;
+
+    let created = harness
+        .create_room(
+            &client,
+            &host_cookie,
+            json!({ "name": "DB故障房", "romId": rom_id, "isPublic": true }),
+        )
+        .await;
+    let code = created["code"].as_str().unwrap().to_string();
+
+    // Warm settings cache so the HTTP upgrade gate passes while the post-upgrade room query fails.
+    harness.state.get_setting("netplayEnabled").await.unwrap();
+    sqlx::query("ALTER TABLE rooms RENAME TO rooms_unavailable_for_test")
+        .execute(&harness.pool)
+        .await
+        .unwrap();
+
+    let mut ws = connect_ws(
+        &format!(
+            "{}/api/rooms/{code}/ws?clientId=guest-dberr",
+            harness.ws_base_url
+        ),
+        None,
+    )
+    .await;
+    let err_msg = recv_ws_json(&mut ws).await;
+    assert_eq!(err_msg["type"], "error");
+    assert_eq!(err_msg["code"], "internal");
+    expect_ws_close_code(&mut ws, close_code::INTERNAL_ERROR).await;
+
+    sqlx::query("ALTER TABLE rooms_unavailable_for_test RENAME TO rooms")
+        .execute(&harness.pool)
+        .await
+        .unwrap();
+    harness.cleanup().await;
+}
