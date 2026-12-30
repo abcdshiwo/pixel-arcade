@@ -127,8 +127,9 @@ struct OgCaches {
 impl OgCaches {
     fn new() -> Self {
         let byte_weigher = |_k: &String, v: &Bytes| v.len().min(u32::MAX as usize).max(1) as u32;
-        let sitemap_weigher =
-            |_k: &String, v: &CachedSitemapData| v.estimated_bytes().min(u32::MAX as usize).max(1) as u32;
+        let sitemap_weigher = |_k: &String, v: &CachedSitemapData| {
+            v.estimated_bytes().min(u32::MAX as usize).max(1) as u32
+        };
         Self {
             static_og: Cache::builder()
                 .weigher(byte_weigher)

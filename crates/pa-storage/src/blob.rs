@@ -1202,8 +1202,8 @@ fn parse_list_objects_v2_xml(xml: &str) -> Result<ParsedListObjectsV2, StorageEr
             parsed.skipped_missing_metadata += 1;
             continue;
         };
-        let Some(size) = extract_xml_tag_value(block, "Size")
-            .and_then(|s| s.trim().parse::<u64>().ok())
+        let Some(size) =
+            extract_xml_tag_value(block, "Size").and_then(|s| s.trim().parse::<u64>().ok())
         else {
             parsed.skipped_missing_metadata += 1;
             continue;
@@ -1642,7 +1642,10 @@ impl BlobStore for S3BlobStore {
 
     async fn key_mtime(&self, key: &str) -> Result<Option<SystemTime>, StorageError> {
         let valid_key = validate_blob_key(key)?;
-        Ok(self.head_metadata(&valid_key).await?.and_then(|(_, m, _)| m))
+        Ok(self
+            .head_metadata(&valid_key)
+            .await?
+            .and_then(|(_, m, _)| m))
     }
 
     async fn list_cas_files(&self) -> Result<Vec<(String, SystemTime, u64)>, StorageError> {

@@ -1430,7 +1430,10 @@ async fn migrate_legacy_merges_registration_setting_keys_and_no_duplicate_save_i
     .fetch_all(db.pool())
     .await
     .unwrap();
-    assert!(dups.is_empty(), "duplicate indexes found after migration: {dups:?}");
+    assert!(
+        dups.is_empty(),
+        "duplicate indexes found after migration: {dups:?}"
+    );
 
     // 2. Target DB already has canonical camelCase `registrationEnabled = '0'`,
     //    legacy SQLite has snake_case `registration_enabled = 'true'`.

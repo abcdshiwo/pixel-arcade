@@ -2780,7 +2780,10 @@ async fn delete_save_requires_base_revision_or_force() {
         .await
         .unwrap();
     assert_eq!(stale.status(), StatusCode::CONFLICT);
-    assert_eq!(stale.json::<Value>().await.unwrap()["code"], "save_conflict");
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["code"],
+        "save_conflict"
+    );
 
     let forced = h
         .client

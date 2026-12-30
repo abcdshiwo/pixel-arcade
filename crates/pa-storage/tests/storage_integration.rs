@@ -2099,8 +2099,6 @@ async fn count_asset_references_covers_every_fk_to_assets() {
 
 #[tokio::test]
 async fn s3_gc_lists_paginated_orphans_respects_dedup_touch_and_fails_closed_without_mtime() {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
     use axum::{
         Router,
         body::Body,
@@ -2109,6 +2107,8 @@ async fn s3_gc_lists_paginated_orphans_respects_dedup_touch_and_fails_closed_wit
         response::Response,
         routing::any,
     };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
     use tokio::sync::Mutex;
 
     #[derive(Clone)]
@@ -2438,7 +2438,10 @@ async fn s3_gc_lists_paginated_orphans_respects_dedup_touch_and_fails_closed_wit
     let map = s3_state.objects.lock().await;
     assert!(!map.contains_key(&k1), "expired orphan 1 must be deleted");
     assert!(!map.contains_key(&k2), "expired orphan 2 must be deleted");
-    assert!(map.contains_key(&k3), "dedup-touched orphan must be preserved");
+    assert!(
+        map.contains_key(&k3),
+        "dedup-touched orphan must be preserved"
+    );
     assert!(
         map.contains_key(&k4),
         "orphan without HEAD Last-Modified must NOT be deleted"
@@ -2459,7 +2462,13 @@ async fn s3_gc_lists_paginated_orphans_respects_dedup_touch_and_fails_closed_wit
         .put_cas_bytes(b7.clone(), None, Some("application/octet-stream"))
         .await
         .unwrap();
-    s3_state.objects.lock().await.get_mut(&k7).unwrap().last_modified = None;
+    s3_state
+        .objects
+        .lock()
+        .await
+        .get_mut(&k7)
+        .unwrap()
+        .last_modified = None;
     let a7 = ensure_asset_record(
         &db.pool,
         "rom_archive",

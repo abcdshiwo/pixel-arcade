@@ -2151,7 +2151,10 @@ async fn host_header_cannot_poison_sitemap_or_room_og_caches_and_bounds_untruste
     }
     // evil-qr-poison.example consumed slot 1 of 16; spam-0..spam-14 consume slots 2..16;
     // spam-15..spam-19 overflow and must all reuse the exact same safe loopback fallback ETag.
-    assert_ne!(etags[14], etags[15], "origin #17 must switch to safe fallback");
+    assert_ne!(
+        etags[14], etags[15],
+        "origin #17 must switch to safe fallback"
+    );
     for overflow in &etags[16..] {
         assert_eq!(
             overflow, &etags[15],
