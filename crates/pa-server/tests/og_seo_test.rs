@@ -1361,15 +1361,29 @@ async fn robots_txt_and_sitemap_xml_expose_public_roms_and_exclude_private_or_de
     assert!(!sitemap_xml.contains(&format!("/play/{deleted_public_id}</loc>")));
     assert!(!sitemap_xml.contains(&format!("/play/{unverified_batch_id}</loc>")));
 
-    // 304 Not Modified support on sitemap.xml
+    // 304 Not Modified support on sitemap.xml for the same origin
     let sitemap_304 = h
+        .client
+        .get(format!("{}/sitemap.xml", h.base_url))
+        .header(header::HOST, "play.pixelarcade.test")
+        .header("X-Forwarded-Proto", "https")
+        .header(header::IF_NONE_MATCH, &sitemap_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sitemap_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Different Host must not receive the cached XML for play.pixelarcade.test
+    let sitemap_other = h
         .client
         .get(format!("{}/sitemap.xml", h.base_url))
         .header(header::IF_NONE_MATCH, &sitemap_etag)
         .send()
         .await
         .unwrap();
-    assert_eq!(sitemap_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(sitemap_other.status(), StatusCode::OK);
+    let sitemap_other_xml = sitemap_other.text().await.unwrap();
+    assert!(!sitemap_other_xml.contains("play.pixelarcade.test"));
 
     h.shutdown().await;
 }
@@ -1979,6 +1993,172 @@ async fn sitemap_filters_in_sql_before_limit_preventing_starvation() {
             .status(),
         StatusCode::NOT_FOUND
     );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_header_cannot_poison_sitemap_or_room_og_caches_and_bounds_untrusted_origins() {
+    let h = TestHarness::start().await;
+    assert!(h.state.config().public_origin.is_none());
+
+    let (owner, _) = h.create_user_with_cookie("poison_owner", "admin").await;
+    let core_id = h.seed_core_artifact("fceumm", "2024.1", '9').await;
+    let (rom_id, build_id) = h
+        .seed_rom_with_build(
+            owner.id,
+            core_id,
+            "防投毒测试游戏",
+            "nes",
+            "poison_game",
+            true,
+            "manual",
+            0x42,
+        )
+        .await;
+    sqlx::query(
+        "INSERT INTO rooms (code, name, host_user_id, rom_id, rom_build_id, is_public, allow_play, status)
+         VALUES ('PSN001', '防投毒房', $1, $2, $3, TRUE, TRUE, 1)",
+    )
+    .bind(owner.id)
+    .bind(rom_id)
+    .bind(build_id)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let sm_poison = h
+        .client
+        .get(format!("{}/sitemap.xml", h.base_url))
+        .header(header::HOST, "evil-poison.example")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sm_poison.contains("http://evil-poison.example/"));
+    let sm_victim = h
+        .client
+        .get(format!("{}/sitemap.xml", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !sm_victim.contains("evil-poison.example"),
+        "victim /sitemap.xml must never be poisoned: {sm_victim}"
+    );
+    assert!(sm_victim.contains(&format!("/play/{rom_id}</loc>")));
+
+    let sh_poison = h
+        .client
+        .get(format!("{}/sitemaps/1.xml", h.base_url))
+        .header(header::HOST, "evil-shard.example")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sh_poison.contains("http://evil-shard.example/"));
+    let sh_victim = h
+        .client
+        .get(format!("{}/sitemaps/1.xml", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !sh_victim.contains("evil-shard.example"),
+        "victim /sitemaps/1.xml must never be poisoned: {sh_victim}"
+    );
+
+    let room_poison = h
+        .client
+        .get(format!("{}/api/og/room/PSN001.png", h.base_url))
+        .header(header::HOST, "evil-qr-poison.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(room_poison.status(), StatusCode::OK);
+    let poison_etag = room_poison
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let room_victim = h
+        .client
+        .get(format!("{}/api/og/room/PSN001.png", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(room_victim.status(), StatusCode::OK);
+    let victim_etag = room_victim
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        poison_etag, victim_etag,
+        "room OG poster for legitimate host must not share poisoned ETag"
+    );
+
+    let room_poison_upper = h
+        .client
+        .get(format!("{}/api/og/room/PSN001.png", h.base_url))
+        .header(header::HOST, "EVIL-QR-POISON.EXAMPLE")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        room_poison_upper
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        poison_etag
+    );
+
+    let mut etags = Vec::new();
+    for i in 0..20 {
+        let r = h
+            .client
+            .get(format!("{}/api/og/room/PSN001.png", h.base_url))
+            .header(header::HOST, format!("spam-{i}.example"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        etags.push(
+            r.headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    // evil-qr-poison.example consumed slot 1 of 16; spam-0..spam-14 consume slots 2..16;
+    // spam-15..spam-19 overflow and must all reuse the exact same safe loopback fallback ETag.
+    assert_ne!(etags[14], etags[15], "origin #17 must switch to safe fallback");
+    for overflow in &etags[16..] {
+        assert_eq!(
+            overflow, &etags[15],
+            "untrusted Host spray beyond budget must share one cached fallback poster"
+        );
+    }
+    assert_ne!(etags[15], poison_etag);
 
     h.shutdown().await;
 }

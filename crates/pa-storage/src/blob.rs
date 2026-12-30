@@ -946,7 +946,10 @@ impl S3BlobStore {
         builder
     }
 
-    async fn head_content_length(&self, valid_key: &str) -> Result<Option<u64>, StorageError> {
+    async fn head_metadata(
+        &self,
+        valid_key: &str,
+    ) -> Result<Option<(u64, Option<SystemTime>, Option<String>)>, StorageError> {
         let signed =
             self.config
                 .sign_request("HEAD", valid_key, EMPTY_PAYLOAD_SHA256, &[], Utc::now())?;
@@ -968,7 +971,19 @@ impl S3BlobStore {
                             "S3 HEAD {valid_key} returned 200 without valid Content-Length header"
                         ))
                     })?;
-                Ok(Some(len))
+                let last_modified = resp
+                    .headers()
+                    .get(reqwest::header::LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_s3_timestamp);
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                Ok(Some((len, last_modified, content_type)))
             }
             StatusCode::NOT_FOUND => Ok(None),
             status => Err(StorageError::Http(format!(
@@ -976,6 +991,227 @@ impl S3BlobStore {
             ))),
         }
     }
+
+    async fn touch_key_with_content_type(
+        &self,
+        valid_key: &str,
+        existing_ct: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let copy_source = self.config.copy_source_header(valid_key);
+        let touched_ms = Utc::now().timestamp_millis().to_string();
+        let mut extra: Vec<(&str, &str)> = vec![
+            ("x-amz-copy-source", copy_source.as_str()),
+            ("x-amz-metadata-directive", "REPLACE"),
+            ("x-amz-meta-pa-touched", touched_ms.as_str()),
+        ];
+        if let Some(ct) = existing_ct {
+            extra.push(("content-type", ct));
+        }
+
+        let signed =
+            self.config
+                .sign_request("PUT", valid_key, EMPTY_PAYLOAD_SHA256, &extra, Utc::now())?;
+        let req = Self::apply_signed_headers(self.client.put(signed.url.clone()), &signed);
+        let resp = req.send().await.map_err(|e| {
+            StorageError::Http(format!("S3 CopyObject touch {valid_key} failed: {e}"))
+        })?;
+        match resp.status() {
+            s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
+            status => {
+                let body = resp.text().await.unwrap_or_default();
+                Err(StorageError::Http(format!(
+                    "S3 CopyObject touch {valid_key} returned {status}: {body}"
+                )))
+            }
+        }
+    }
+
+    async fn head_content_length(&self, valid_key: &str) -> Result<Option<u64>, StorageError> {
+        Ok(self.head_metadata(valid_key).await?.map(|(len, _, _)| len))
+    }
+
+    async fn list_objects_v2_page(
+        &self,
+        prefix: &str,
+        continuation_token: Option<&str>,
+    ) -> Result<String, StorageError> {
+        let mut query_params: Vec<(&str, &str)> = vec![("list-type", "2"), ("prefix", prefix)];
+        if let Some(tok) = continuation_token {
+            query_params.push(("continuation-token", tok));
+        }
+        let signed = self.config.sign_request_with_query(
+            "GET",
+            "",
+            &query_params,
+            EMPTY_PAYLOAD_SHA256,
+            &[],
+            Utc::now(),
+        )?;
+        let req = Self::apply_signed_headers(self.client.get(signed.url.clone()), &signed);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StorageError::Http(format!("S3 ListObjectsV2 failed: {e}")))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| StorageError::Http(format!("S3 ListObjectsV2 read body failed: {e}")))?;
+        if !status.is_success() {
+            return Err(StorageError::Http(format!(
+                "S3 ListObjectsV2 returned {status}: {body}"
+            )));
+        }
+        Ok(body)
+    }
+}
+
+fn parse_s3_timestamp(raw: &str) -> Option<SystemTime> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc).into());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc).into());
+    }
+    None
+}
+
+fn unescape_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after = &rest[amp_idx + 1..];
+        let Some(semi_idx) = after.find(';') else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi_idx];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            s if s.starts_with("#x") || s.starts_with("#X") => {
+                if let Ok(code) = u32::from_str_radix(&s[2..], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            s if s.starts_with('#') => {
+                if let Ok(code) = s[1..].parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[semi_idx + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_xml_tag_value(xml_fragment: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml_fragment.find(&open)? + open.len();
+    let end_rel = xml_fragment[start..].find(&close)?;
+    Some(unescape_xml_text(&xml_fragment[start..start + end_rel]))
+}
+
+fn extract_cas_sha_from_key(key: &str) -> Option<String> {
+    let mut parts = key.split('/');
+    let p0 = parts.next()?;
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    if parts.next().is_some() || p0 != "sha256" {
+        return None;
+    }
+    let lower = p2.to_ascii_lowercase();
+    if !pa_core::is_valid_sha256_hex(&lower) || p1 != &lower[..2] {
+        return None;
+    }
+    Some(lower)
+}
+
+#[derive(Debug, Default)]
+struct ParsedListObjectsV2 {
+    objects: Vec<(String, SystemTime, u64)>,
+    skipped_missing_metadata: u64,
+    is_truncated: bool,
+    next_continuation_token: Option<String>,
+}
+
+fn parse_list_objects_v2_xml(xml: &str) -> Result<ParsedListObjectsV2, StorageError> {
+    let mut parsed = ParsedListObjectsV2::default();
+    if !xml.contains("<ListBucketResult") {
+        return Err(StorageError::Http(
+            "S3 ListObjectsV2 response missing <ListBucketResult>".into(),
+        ));
+    }
+
+    parsed.is_truncated = extract_xml_tag_value(xml, "IsTruncated")
+        .map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    parsed.next_continuation_token = extract_xml_tag_value(xml, "NextContinuationToken")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut cursor = xml;
+    while let Some(start_idx) = cursor.find("<Contents>") {
+        let after_open = &cursor[start_idx + "<Contents>".len()..];
+        let Some(end_idx) = after_open.find("</Contents>") else {
+            return Err(StorageError::Http(
+                "S3 ListObjectsV2 response has unterminated <Contents> element".into(),
+            ));
+        };
+        let block = &after_open[..end_idx];
+        cursor = &after_open[end_idx + "</Contents>".len()..];
+
+        let Some(key) = extract_xml_tag_value(block, "Key") else {
+            continue;
+        };
+        let Some(sha) = extract_cas_sha_from_key(key.trim()) else {
+            continue;
+        };
+        // Fail closed: skip objects without parseable LastModified or Size so GC never deletes them.
+        let Some(mtime) =
+            extract_xml_tag_value(block, "LastModified").and_then(|s| parse_s3_timestamp(&s))
+        else {
+            parsed.skipped_missing_metadata += 1;
+            continue;
+        };
+        let Some(size) = extract_xml_tag_value(block, "Size")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            parsed.skipped_missing_metadata += 1;
+            continue;
+        };
+        parsed.objects.push((sha, mtime, size));
+    }
+
+    Ok(parsed)
 }
 
 fn parse_content_range_header(value: &str) -> Option<(u64, u64, u64)> {
@@ -1026,10 +1262,16 @@ impl BlobStore for S3BlobStore {
             }
         };
 
-        match self.head_content_length(&key).await {
-            Ok(Some(existing_len)) => {
+        match self.head_metadata(&key).await {
+            Ok(Some((existing_len, _, existing_ct))) => {
                 guard.cleanup().await;
                 if existing_len == total_bytes {
+                    if let Err(e) = self
+                        .touch_key_with_content_type(&key, existing_ct.as_deref())
+                        .await
+                    {
+                        tracing::warn!(key = %key, error = %e, "failed to refresh S3 CAS mtime on dedup hit");
+                    }
                     return Ok(StoredCasBlob {
                         key,
                         sha256,
@@ -1128,8 +1370,14 @@ impl BlobStore for S3BlobStore {
         let size = bytes.len() as u64;
         let key = cas_key_for_sha256(&actual_sha)?;
 
-        if let Some(existing_len) = self.head_content_length(&key).await? {
+        if let Some((existing_len, _, existing_ct)) = self.head_metadata(&key).await? {
             if existing_len == size {
+                if let Err(e) = self
+                    .touch_key_with_content_type(&key, existing_ct.as_deref())
+                    .await
+                {
+                    tracing::warn!(key = %key, error = %e, "failed to refresh S3 CAS mtime on dedup hit");
+                }
                 return Ok(StoredCasBlob {
                     key,
                     sha256: actual_sha,
@@ -1381,6 +1629,59 @@ impl BlobStore for S3BlobStore {
             Utc::now(),
         )?;
         Ok(Some(presigned))
+    }
+
+    async fn touch_key(&self, key: &str) -> Result<(), StorageError> {
+        let valid_key = validate_blob_key(key)?;
+        let Some((_, _, existing_ct)) = self.head_metadata(&valid_key).await? else {
+            return Ok(());
+        };
+        self.touch_key_with_content_type(&valid_key, existing_ct.as_deref())
+            .await
+    }
+
+    async fn key_mtime(&self, key: &str) -> Result<Option<SystemTime>, StorageError> {
+        let valid_key = validate_blob_key(key)?;
+        Ok(self.head_metadata(&valid_key).await?.and_then(|(_, m, _)| m))
+    }
+
+    async fn list_cas_files(&self) -> Result<Vec<(String, SystemTime, u64)>, StorageError> {
+        const MAX_LIST_PAGES: usize = 10_000;
+        let mut out = Vec::new();
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut continuation_token: Option<String> = None;
+
+        for _page in 0..MAX_LIST_PAGES {
+            let xml = self
+                .list_objects_v2_page("sha256/", continuation_token.as_deref())
+                .await?;
+            let parsed = parse_list_objects_v2_xml(&xml)?;
+            if parsed.skipped_missing_metadata > 0 {
+                tracing::warn!(
+                    skipped = parsed.skipped_missing_metadata,
+                    "skipped S3 CAS objects missing LastModified or Size metadata during GC scan"
+                );
+            }
+            out.extend(parsed.objects);
+            if !parsed.is_truncated {
+                return Ok(out);
+            }
+            let Some(next_tok) = parsed.next_continuation_token else {
+                return Err(StorageError::Http(
+                    "S3 ListObjectsV2 truncated response missing NextContinuationToken".into(),
+                ));
+            };
+            if !seen_tokens.insert(next_tok.clone()) {
+                return Err(StorageError::Http(
+                    "S3 ListObjectsV2 repeated NextContinuationToken".into(),
+                ));
+            }
+            continuation_token = Some(next_tok);
+        }
+
+        Err(StorageError::Http(
+            "S3 ListObjectsV2 exceeded maximum page limit".into(),
+        ))
     }
 
     async fn list_temp_files(&self) -> Result<Vec<(PathBuf, SystemTime, u64)>, StorageError> {

@@ -492,6 +492,47 @@ async fn verify_deduped_saves_on_disk(
     Ok(out)
 }
 
+fn canonical_setting_key(key: &str) -> &str {
+    match key.trim() {
+        "site_title" => "siteTitle",
+        "site_subtitle" => "siteSubtitle",
+        "netplay_enabled" => "netplayEnabled",
+        "guest_play_enabled" => "guestPlayEnabled",
+        "allow_user_public_upload" => "allowUserPublicUpload",
+        "registration_enabled" => "registrationEnabled",
+        "default_user_quota_bytes" => "defaultUserQuotaBytes",
+        other => other,
+    }
+}
+
+fn legacy_setting_alias(canonical_key: &str) -> Option<&'static str> {
+    match canonical_key {
+        "siteTitle" => Some("site_title"),
+        "siteSubtitle" => Some("site_subtitle"),
+        "netplayEnabled" => Some("netplay_enabled"),
+        "guestPlayEnabled" => Some("guest_play_enabled"),
+        "allowUserPublicUpload" => Some("allow_user_public_upload"),
+        "registrationEnabled" => Some("registration_enabled"),
+        "defaultUserQuotaBytes" => Some("default_user_quota_bytes"),
+        _ => None,
+    }
+}
+
+fn normalize_legacy_setting_value(canonical_key: &str, raw_value: &str) -> String {
+    let is_bool = matches!(
+        canonical_key,
+        "netplayEnabled" | "guestPlayEnabled" | "allowUserPublicUpload" | "registrationEnabled"
+    );
+    if !is_bool {
+        return raw_value.to_string();
+    }
+    match raw_value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => "1".to_string(),
+        "0" | "false" | "no" | "off" => "0".to_string(),
+        _ => raw_value.to_string(),
+    }
+}
+
 async fn execute_migration_inserts(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     snapshot: &LegacySnapshot,
@@ -503,19 +544,45 @@ async fn execute_migration_inserts(
 ) -> anyhow::Result<IdRemapPlan> {
     let mut plan = IdRemapPlan::default();
 
-    // 1. settings：绝不覆盖目标库已有设置（如关闭的注册开关、站点标题等）
+    // 1. settings：映射旧版 snake_case 键为新版 camelCase 并规范布尔值；
+    //    若目标库已存在新键或旧键（如关闭的注册开关、站点标题等），绝不覆盖或产生双键冲突。
     for setting in &snapshot.settings {
+        let canonical_key = canonical_setting_key(&setting.key);
+        let legacy_key = legacy_setting_alias(canonical_key);
+        let existing_canonical: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = $1)")
+                .bind(canonical_key)
+                .fetch_one(&mut **tx)
+                .await
+                .with_context(|| format!("检查设置项 {canonical_key:?} 失败"))?;
+        let existing_legacy: bool = if let Some(alias) = legacy_key {
+            if alias != canonical_key {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = $1)")
+                    .bind(alias)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .with_context(|| format!("检查旧版设置项 {alias:?} 失败"))?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if existing_canonical || existing_legacy {
+            continue;
+        }
+        let normalized_value = normalize_legacy_setting_value(canonical_key, &setting.value);
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at)
              VALUES ($1, $2, $3)
              ON CONFLICT (key) DO NOTHING",
         )
-        .bind(&setting.key)
-        .bind(&setting.value)
+        .bind(canonical_key)
+        .bind(&normalized_value)
         .bind(setting.updated_at)
         .execute(&mut **tx)
         .await
-        .with_context(|| format!("写入设置项 {:?} 失败", setting.key))?;
+        .with_context(|| format!("写入设置项 {:?} 失败", canonical_key))?;
     }
 
     // 2. users：绝不删除或修改目标库已有用户（特别是现有管理员）

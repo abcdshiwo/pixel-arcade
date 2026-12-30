@@ -13,7 +13,7 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::get;
 use bytes::Bytes;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use moka::future::Cache;
@@ -37,25 +37,98 @@ use self::text::system_fonts;
 const STATUS_NORMAL: i16 = 1;
 const MAX_OG_THUMBNAIL_BYTES: usize = 5 * 1024 * 1024;
 const MAX_CONCURRENT_OG_RENDERS: usize = 4;
+const MAX_CONCURRENT_UNTRUSTED_OG_RENDERS: usize = 1;
+const MAX_UNTRUSTED_ORIGINS_PER_WINDOW: usize = 16;
+const UNTRUSTED_ORIGIN_WINDOW: Duration = Duration::from_secs(60);
 
 // Byte-weighted memory caps across caches (no unbounded per-entry growth)
 const STATIC_OG_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
 const ROOM_OG_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+const UNTRUSTED_ROOM_OG_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 const SITEMAP_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 /// Standard sitemaps.org protocol limit per `<urlset>` file.
 pub const SITEMAP_SHARD_SIZE: usize = 50_000;
 
+#[derive(Clone)]
+enum CachedSitemapData {
+    PreRendered(Bytes),
+    Index {
+        shard_count: usize,
+    },
+    Urlset {
+        include_static: bool,
+        entries: Arc<Vec<SitemapRomRow>>,
+    },
+}
+
+impl CachedSitemapData {
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::PreRendered(b) => b.len(),
+            Self::Index { .. } => 256,
+            Self::Urlset { entries, .. } => {
+                256 + entries.len() * std::mem::size_of::<SitemapRomRow>()
+            }
+        }
+    }
+
+    fn render_for_origin(&self, origin: &str) -> Bytes {
+        match self {
+            Self::PreRendered(b) => b.clone(),
+            Self::Index { shard_count } => Bytes::from(format_sitemap_index(origin, *shard_count)),
+            Self::Urlset {
+                include_static,
+                entries,
+            } => Bytes::from(format_sitemap_urlset(origin, *include_static, entries)),
+        }
+    }
+}
+
+struct UntrustedOriginBudget {
+    window_start: std::time::Instant,
+    seen: std::collections::HashSet<String>,
+}
+
+impl UntrustedOriginBudget {
+    fn new() -> Self {
+        Self {
+            window_start: std::time::Instant::now(),
+            seen: std::collections::HashSet::new(),
+        }
+    }
+
+    fn allow(&mut self, origin: &str) -> bool {
+        if self.window_start.elapsed() >= UNTRUSTED_ORIGIN_WINDOW {
+            self.window_start = std::time::Instant::now();
+            self.seen.clear();
+        }
+        if self.seen.contains(origin) {
+            return true;
+        }
+        if self.seen.len() >= MAX_UNTRUSTED_ORIGINS_PER_WINDOW {
+            return false;
+        }
+        self.seen.insert(origin.to_string());
+        true
+    }
+}
+
 struct OgCaches {
     static_og: Cache<String, Bytes>,
     room_og: Cache<String, Bytes>,
-    sitemap: Cache<String, Bytes>,
+    untrusted_room_og: Cache<String, Bytes>,
+    sitemap: Cache<String, CachedSitemapData>,
     render_sem: Arc<Semaphore>,
+    untrusted_render_sem: Arc<Semaphore>,
+    untrusted_origin_budget: Mutex<UntrustedOriginBudget>,
 }
 
 impl OgCaches {
     fn new() -> Self {
         let byte_weigher = |_k: &String, v: &Bytes| v.len().min(u32::MAX as usize).max(1) as u32;
+        let sitemap_weigher =
+            |_k: &String, v: &CachedSitemapData| v.estimated_bytes().min(u32::MAX as usize).max(1) as u32;
         Self {
             static_og: Cache::builder()
                 .weigher(byte_weigher)
@@ -67,14 +140,69 @@ impl OgCaches {
                 .max_capacity(ROOM_OG_CACHE_MAX_BYTES)
                 .time_to_live(Duration::from_secs(60))
                 .build(),
-            sitemap: Cache::builder()
+            untrusted_room_og: Cache::builder()
                 .weigher(byte_weigher)
+                .max_capacity(UNTRUSTED_ROOM_OG_CACHE_MAX_BYTES)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
+            sitemap: Cache::builder()
+                .weigher(sitemap_weigher)
                 .max_capacity(SITEMAP_CACHE_MAX_BYTES)
                 .time_to_live(Duration::from_secs(300))
                 .build(),
             render_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_OG_RENDERS)),
+            untrusted_render_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UNTRUSTED_OG_RENDERS)),
+            untrusted_origin_budget: Mutex::new(UntrustedOriginBudget::new()),
         }
     }
+
+    fn allow_untrusted_origin(&self, normalized_origin: &str) -> bool {
+        let mut guard = self
+            .untrusted_origin_budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.allow(normalized_origin)
+    }
+}
+
+fn normalize_origin_for_cache(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host_lower = host.to_ascii_lowercase();
+        return match parsed.port() {
+            Some(port) => format!("{scheme}://{host_lower}:{port}"),
+            None => format!("{scheme}://{host_lower}"),
+        };
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn is_loopback_origin(normalized_origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(normalized_origin) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+    )
+}
+
+fn is_trusted_room_og_origin(state: &AppState, normalized_origin: &str) -> bool {
+    let cfg = state.config();
+    if cfg.public_origin.is_some() {
+        return true;
+    }
+    if cfg
+        .allowed_origins
+        .iter()
+        .any(|o| normalize_origin_for_cache(o) == normalized_origin)
+    {
+        return true;
+    }
+    is_loopback_origin(normalized_origin)
 }
 
 /// Per-`AppState` cache registry keyed by `Weak<AppStateInner>` so isolated
@@ -323,134 +451,60 @@ async fn load_public_rom_for_og(state: &AppState, rom_id: i64) -> AppResult<Opti
     Ok(row.and_then(|r| row_into_public_og_rom(r, experimental)))
 }
 
-/// Push publication visibility filter into SQL BEFORE `LIMIT`/`OFFSET` so newer
-/// unverified batch ROMs can never starve legitimate public ROMs.
+/// Uses trigger-maintained `roms.public_mode` (backed by `idx_roms_sitemap`) so sitemap
+/// queries stay a single-table index-only scan matching `/api/roms/public`.
 async fn list_public_roms_for_sitemap_page(
     state: &AppState,
     offset: i64,
     limit: i64,
 ) -> AppResult<Vec<SitemapRomRow>> {
     let experimental = state.config().experimental_unverified_enabled;
-    sqlx::query_as(
-        r#"
-        SELECT
-            r.id,
-            r.updated_at
-        FROM roms r
-        INNER JOIN rom_builds rb
-            ON rb.id = r.active_build_id AND rb.rom_id = r.id
-        INNER JOIN core_artifacts ca
-            ON ca.id = rb.core_artifact_id
-        INNER JOIN assets aa
-            ON aa.id = rb.archive_asset_id
-           AND rb.archive_sha256 = aa.sha256
-           AND aa.file_size >= 0
-        LEFT JOIN build_validation_runs bvr
-            ON bvr.rom_build_id = rb.id AND bvr.acceptance = 'accepted'
-        LEFT JOIN (
-            SELECT DISTINCT rom_build_id FROM batch_build_refs
-        ) bbr
-            ON bbr.rom_build_id = rb.id
-        LEFT JOIN rom_builds prb
-            ON prb.id = rb.runtime_parent_build_id
-        LEFT JOIN assets paa
-            ON paa.id = prb.archive_asset_id
-           AND prb.archive_sha256 = paa.sha256
-           AND paa.file_size >= 0
-        WHERE r.status = $1
-          AND r.is_public = TRUE
-          AND rb.static_status = 'complete'
-          AND (
-              rb.archive_layout <> 'split'
-              OR rb.runtime_parent_build_id IS NULL
-              OR paa.id IS NOT NULL
-          )
-          AND (
-              bvr.result = 'passed'
-              OR (
-                  bvr.result IS NULL
-                  AND (
-                      (
-                          (rb.static_failure_details_json ->> 'sourceKind') = 'manual'
-                          AND bbr.rom_build_id IS NULL
-                      )
-                      OR (
-                          $2::BOOLEAN
-                          AND bbr.rom_build_id IS NOT NULL
-                      )
-                  )
-              )
-          )
-        ORDER BY r.updated_at DESC, r.id DESC
-        LIMIT $3 OFFSET $4
-        "#,
-    )
-    .bind(STATUS_NORMAL)
-    .bind(experimental)
-    .bind(limit.max(0))
-    .bind(offset.max(0))
-    .fetch_all(state.pool())
-    .await
-    .map_err(map_sqlx_error)
+    let sql = if experimental {
+        "SELECT r.id, r.updated_at
+         FROM roms r
+         WHERE r.status = $1
+           AND r.is_public = TRUE
+           AND r.public_mode IN ('verified', 'manual', 'experimental')
+         ORDER BY r.updated_at DESC, r.id DESC
+         LIMIT $2 OFFSET $3"
+    } else {
+        "SELECT r.id, r.updated_at
+         FROM roms r
+         WHERE r.status = $1
+           AND r.is_public = TRUE
+           AND r.public_mode IN ('verified', 'manual')
+         ORDER BY r.updated_at DESC, r.id DESC
+         LIMIT $2 OFFSET $3"
+    };
+    sqlx::query_as(sql)
+        .bind(STATUS_NORMAL)
+        .bind(limit.max(0))
+        .bind(offset.max(0))
+        .fetch_all(state.pool())
+        .await
+        .map_err(map_sqlx_error)
 }
 
 async fn count_public_roms_for_sitemap(state: &AppState) -> AppResult<i64> {
     let experimental = state.config().experimental_unverified_enabled;
-    let count: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)::BIGINT
-        FROM roms r
-        INNER JOIN rom_builds rb
-            ON rb.id = r.active_build_id AND rb.rom_id = r.id
-        INNER JOIN core_artifacts ca
-            ON ca.id = rb.core_artifact_id
-        INNER JOIN assets aa
-            ON aa.id = rb.archive_asset_id
-           AND rb.archive_sha256 = aa.sha256
-           AND aa.file_size >= 0
-        LEFT JOIN build_validation_runs bvr
-            ON bvr.rom_build_id = rb.id AND bvr.acceptance = 'accepted'
-        LEFT JOIN (
-            SELECT DISTINCT rom_build_id FROM batch_build_refs
-        ) bbr
-            ON bbr.rom_build_id = rb.id
-        LEFT JOIN rom_builds prb
-            ON prb.id = rb.runtime_parent_build_id
-        LEFT JOIN assets paa
-            ON paa.id = prb.archive_asset_id
-           AND prb.archive_sha256 = paa.sha256
-           AND paa.file_size >= 0
-        WHERE r.status = $1
-          AND r.is_public = TRUE
-          AND rb.static_status = 'complete'
-          AND (
-              rb.archive_layout <> 'split'
-              OR rb.runtime_parent_build_id IS NULL
-              OR paa.id IS NOT NULL
-          )
-          AND (
-              bvr.result = 'passed'
-              OR (
-                  bvr.result IS NULL
-                  AND (
-                      (
-                          (rb.static_failure_details_json ->> 'sourceKind') = 'manual'
-                          AND bbr.rom_build_id IS NULL
-                      )
-                      OR (
-                          $2::BOOLEAN
-                          AND bbr.rom_build_id IS NOT NULL
-                      )
-                  )
-              )
-          )
-        "#,
-    )
-    .bind(STATUS_NORMAL)
-    .bind(experimental)
-    .fetch_one(state.pool())
-    .await
-    .map_err(map_sqlx_error)?;
+    let sql = if experimental {
+        "SELECT COUNT(*)::BIGINT
+         FROM roms r
+         WHERE r.status = $1
+           AND r.is_public = TRUE
+           AND r.public_mode IN ('verified', 'manual', 'experimental')"
+    } else {
+        "SELECT COUNT(*)::BIGINT
+         FROM roms r
+         WHERE r.status = $1
+           AND r.is_public = TRUE
+           AND r.public_mode IN ('verified', 'manual')"
+    };
+    let count: i64 = sqlx::query_scalar(sql)
+        .bind(STATUS_NORMAL)
+        .fetch_one(state.pool())
+        .await
+        .map_err(map_sqlx_error)?;
     Ok(count.max(0))
 }
 
@@ -1136,28 +1190,28 @@ fn build_cached_bytes_response(
 }
 
 fn format_sitemap_urlset(origin: &str, include_static: bool, roms: &[SitemapRomRow]) -> String {
-    let mut xml = String::with_capacity(512 + roms.len() * 140);
+    let escaped_origin = escape_xml(origin);
+    let mut xml = String::with_capacity(512 + roms.len() * (escaped_origin.len() + 128));
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
 
     if include_static {
-        let home_loc = escape_xml(&format!("{origin}/"));
-        xml.push_str(&format!(
-            "  <url>\n    <loc>{home_loc}</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n"
-        ));
-
-        let rooms_loc = escape_xml(&format!("{origin}/rooms"));
-        xml.push_str(&format!(
-            "  <url>\n    <loc>{rooms_loc}</loc>\n    <changefreq>always</changefreq>\n    <priority>0.9</priority>\n  </url>\n"
-        ));
+        use std::fmt::Write as _;
+        let _ = write!(
+            xml,
+            "  <url>\n    <loc>{escaped_origin}/</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n\
+             \x20 <url>\n    <loc>{escaped_origin}/rooms</loc>\n    <changefreq>always</changefreq>\n    <priority>0.9</priority>\n  </url>\n"
+        );
     }
 
+    use std::fmt::Write as _;
     for rom in roms {
-        let loc = escape_xml(&format!("{origin}/play/{}", rom.id));
-        let lastmod = rom.updated_at.to_rfc3339_opts(SecondsFormat::Secs, true);
-        xml.push_str(&format!(
-            "  <url>\n    <loc>{loc}</loc>\n    <lastmod>{lastmod}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>\n"
-        ));
+        let lastmod = rom.updated_at.format("%Y-%m-%dT%H:%M:%SZ");
+        let _ = write!(
+            xml,
+            "  <url>\n    <loc>{escaped_origin}/play/{}</loc>\n    <lastmod>{lastmod}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>\n",
+            rom.id
+        );
     }
 
     xml.push_str("</urlset>\n");
@@ -1165,14 +1219,16 @@ fn format_sitemap_urlset(origin: &str, include_static: bool, roms: &[SitemapRomR
 }
 
 fn format_sitemap_index(origin: &str, shard_count: usize) -> String {
-    let mut xml = String::with_capacity(256 + shard_count * 100);
+    let escaped_origin = escape_xml(origin);
+    let mut xml = String::with_capacity(256 + shard_count * (escaped_origin.len() + 64));
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    use std::fmt::Write as _;
     for page in 1..=shard_count {
-        let loc = escape_xml(&format!("{origin}/sitemaps/{page}.xml"));
-        xml.push_str(&format!(
-            "  <sitemap>\n    <loc>{loc}</loc>\n  </sitemap>\n"
-        ));
+        let _ = write!(
+            xml,
+            "  <sitemap>\n    <loc>{escaped_origin}/sitemaps/{page}.xml</loc>\n  </sitemap>\n"
+        );
     }
     xml.push_str("</sitemapindex>\n");
     xml
@@ -1183,30 +1239,38 @@ fn sitemap_shard_count(total_roms: usize, shard_size: usize) -> usize {
     total_urls.div_ceil(shard_size.max(3))
 }
 
-async fn render_sitemap_root(
+async fn load_sitemap_root_data(
     state: &AppState,
-    origin: &str,
+    fixed_origin: Option<&str>,
     shard_size: usize,
-) -> AppResult<Bytes> {
+) -> AppResult<CachedSitemapData> {
     let first_page_rom_cap = shard_size.saturating_sub(2);
     let probe_limit = first_page_rom_cap.saturating_add(1) as i64;
     let roms = list_public_roms_for_sitemap_page(state, 0, probe_limit).await?;
 
-    if roms.len() <= first_page_rom_cap {
-        return Ok(Bytes::from(format_sitemap_urlset(origin, true, &roms)));
-    }
+    let data = if roms.len() <= first_page_rom_cap {
+        CachedSitemapData::Urlset {
+            include_static: true,
+            entries: Arc::new(roms),
+        }
+    } else {
+        let total_roms = count_public_roms_for_sitemap(state).await? as usize;
+        let shard_count = sitemap_shard_count(total_roms, shard_size);
+        CachedSitemapData::Index { shard_count }
+    };
 
-    let total_roms = count_public_roms_for_sitemap(state).await? as usize;
-    let shard_count = sitemap_shard_count(total_roms, shard_size);
-    Ok(Bytes::from(format_sitemap_index(origin, shard_count)))
+    Ok(match fixed_origin {
+        Some(origin) => CachedSitemapData::PreRendered(data.render_for_origin(origin)),
+        None => data,
+    })
 }
 
-async fn render_sitemap_shard(
+async fn load_sitemap_shard_data(
     state: &AppState,
-    origin: &str,
+    fixed_origin: Option<&str>,
     page: usize,
     shard_size: usize,
-) -> AppResult<Bytes> {
+) -> AppResult<CachedSitemapData> {
     let shard_size = shard_size.max(3);
     let total_roms = count_public_roms_for_sitemap(state).await? as usize;
     let shard_count = sitemap_shard_count(total_roms, shard_size);
@@ -1222,30 +1286,36 @@ async fn render_sitemap_shard(
         (false, off as i64, shard_size as i64)
     };
     let roms = list_public_roms_for_sitemap_page(state, offset, limit).await?;
-    Ok(Bytes::from(format_sitemap_urlset(
-        origin,
+    let data = CachedSitemapData::Urlset {
         include_static,
-        &roms,
-    )))
+        entries: Arc::new(roms),
+    };
+    Ok(match fixed_origin {
+        Some(origin) => CachedSitemapData::PreRendered(data.render_for_origin(origin)),
+        None => data,
+    })
 }
 
 async fn sitemap_xml_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    let fixed_origin = state.config().public_origin.clone();
     let origin = state.public_origin(&headers);
     let caches = caches_for(&state);
-    // Do not include untrusted Host header in cache key when PUBLIC_ORIGIN is unset.
+    // When PUBLIC_ORIGIN is unset, cache origin-independent data and format with the
+    // request origin at response time so untrusted Host headers can never poison or bloat the cache.
     let cache_key = "sitemap:root".to_string();
     let state_cl = state.clone();
-    let xml_bytes = caches
+    let cached = caches
         .sitemap
         .try_get_with(cache_key, async move {
-            render_sitemap_root(&state_cl, &origin, SITEMAP_SHARD_SIZE).await
+            load_sitemap_root_data(&state_cl, fixed_origin.as_deref(), SITEMAP_SHARD_SIZE).await
         })
         .await
         .map_err(|e| (*e).clone())?;
 
+    let xml_bytes = cached.render_for_origin(&origin);
     Ok(build_cached_bytes_response(
         &headers,
         xml_bytes,
@@ -1262,18 +1332,21 @@ async fn sitemap_shard_xml_handler(
     let raw_page = file.strip_suffix(".xml").ok_or(AppError::NotFoundText)?;
     let page = parse_canonical_positive_id(raw_page).ok_or(AppError::NotFoundText)? as usize;
 
+    let fixed_origin = state.config().public_origin.clone();
     let origin = state.public_origin(&headers);
     let caches = caches_for(&state);
     let cache_key = format!("sitemap:shard:{page}");
     let state_cl = state.clone();
-    let xml_bytes = caches
+    let cached = caches
         .sitemap
         .try_get_with(cache_key, async move {
-            render_sitemap_shard(&state_cl, &origin, page, SITEMAP_SHARD_SIZE).await
+            load_sitemap_shard_data(&state_cl, fixed_origin.as_deref(), page, SITEMAP_SHARD_SIZE)
+                .await
         })
         .await
         .map_err(|e| (*e).clone())?;
 
+    let xml_bytes = cached.render_for_origin(&origin);
     Ok(build_cached_bytes_response(
         &headers,
         xml_bytes,
@@ -1476,37 +1549,117 @@ async fn og_room_png_handler(
         .await?
         .ok_or(AppError::NotFoundText)?;
 
-    let origin = state.public_origin(&headers);
+    let raw_origin = state.public_origin(&headers);
+    let normalized_origin = normalize_origin_for_cache(&raw_origin);
     let (site_title, _) = site_title_and_subtitle(&state).await;
     let host_online = state.room_hub().is_host_online(&room.code);
     let online_count = state.room_hub().get_online_peer_count(&room.code);
     let variant = if is_square { "sq" } else { "og" };
-
-    // Includes every mutable rendered field (including site_title, rom_set_name,
-    // host_online, is_protected); excludes origin and database_url.
-    let cache_key = format!(
-        "room:{variant}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-        room.code,
-        room.is_protected,
-        room.rom_title,
-        room.rom_platform,
-        room.rom_set_name,
-        room.host_username,
-        room.allow_play,
-        room.has_password,
-        host_online,
-        online_count.min(99),
-        room.thumbnail_sha256.as_deref().unwrap_or("none"),
-        site_title
-    );
-
     let caches = caches_for(&state);
-    let sem = Arc::clone(&caches.render_sem);
-    let state_cl = state.clone();
-    let join_url = format!("{origin}/join/{}", room.code);
 
-    let png_bytes = caches
-        .room_og
+    // Choose cache tier & effective QR origin:
+    // - Configured PUBLIC_ORIGIN: single fixed origin, origin-free cache key in room_og.
+    // - Unset PUBLIC_ORIGIN + trusted origin (ALLOWED_ORIGINS / loopback): keyed by normalized
+    //   origin in room_og so untrusted Host headers can never poison it.
+    // - Unset PUBLIC_ORIGIN + untrusted Host: isolated tightly-bounded untrusted_room_og cache
+    //   with a dedicated render permit and per-window distinct-origin budget; beyond budget, fall
+    //   back to the loopback origin so rotating Host headers cannot bloat memory or amplify CPU.
+    let (effective_origin, target_cache, sem, cache_key) = if state.config().public_origin.is_some()
+    {
+        let key = format!(
+            "room:{variant}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            room.code,
+            room.is_protected,
+            room.rom_title,
+            room.rom_platform,
+            room.rom_set_name,
+            room.host_username,
+            room.allow_play,
+            room.has_password,
+            host_online,
+            online_count.min(99),
+            room.thumbnail_sha256.as_deref().unwrap_or("none"),
+            site_title
+        );
+        (
+            normalized_origin,
+            &caches.room_og,
+            Arc::clone(&caches.render_sem),
+            key,
+        )
+    } else if is_trusted_room_og_origin(&state, &normalized_origin) {
+        let key = format!(
+            "room:{normalized_origin}:{variant}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            room.code,
+            room.is_protected,
+            room.rom_title,
+            room.rom_platform,
+            room.rom_set_name,
+            room.host_username,
+            room.allow_play,
+            room.has_password,
+            host_online,
+            online_count.min(99),
+            room.thumbnail_sha256.as_deref().unwrap_or("none"),
+            site_title
+        );
+        (
+            normalized_origin,
+            &caches.room_og,
+            Arc::clone(&caches.render_sem),
+            key,
+        )
+    } else if caches.allow_untrusted_origin(&normalized_origin) {
+        let key = format!(
+            "room:{normalized_origin}:{variant}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            room.code,
+            room.is_protected,
+            room.rom_title,
+            room.rom_platform,
+            room.rom_set_name,
+            room.host_username,
+            room.allow_play,
+            room.has_password,
+            host_online,
+            online_count.min(99),
+            room.thumbnail_sha256.as_deref().unwrap_or("none"),
+            site_title
+        );
+        (
+            normalized_origin,
+            &caches.untrusted_room_og,
+            Arc::clone(&caches.untrusted_render_sem),
+            key,
+        )
+    } else {
+        let fallback_origin = format!("http://127.0.0.1:{}", state.config().port);
+        let key = format!(
+            "room:{fallback_origin}:{variant}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            room.code,
+            room.is_protected,
+            room.rom_title,
+            room.rom_platform,
+            room.rom_set_name,
+            room.host_username,
+            room.allow_play,
+            room.has_password,
+            host_online,
+            online_count.min(99),
+            room.thumbnail_sha256.as_deref().unwrap_or("none"),
+            site_title
+        );
+        (
+            fallback_origin,
+            &caches.room_og,
+            Arc::clone(&caches.render_sem),
+            key,
+        )
+    };
+
+    let state_cl = state.clone();
+    let join_url = format!("{effective_origin}/join/{}", room.code);
+
+    let png_bytes = target_cache
         .try_get_with(cache_key, async move {
             let thumb_bytes = if room.is_protected {
                 None

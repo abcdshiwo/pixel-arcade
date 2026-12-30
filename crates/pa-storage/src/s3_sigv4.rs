@@ -259,6 +259,18 @@ impl S3Config {
         Ok((url, host_header, canonical_uri))
     }
 
+    /// Formats the `x-amz-copy-source` header value for an object key in the same bucket.
+    pub fn copy_source_header(&self, key: &str) -> String {
+        let bucket = aws_uri_encode(self.bucket.trim(), true);
+        let encoded_key = key
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| aws_uri_encode(seg, true))
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("/{bucket}/{encoded_key}")
+    }
+
     /// Signs an S3 HTTP request using AWS Signature Version 4 header authorization.
     pub fn sign_request(
         &self,
@@ -268,11 +280,43 @@ impl S3Config {
         extra_headers: &[(&str, &str)],
         now: DateTime<Utc>,
     ) -> Result<SignedS3Request, StorageError> {
-        let (url, host_header, canonical_uri) = self.object_url(key)?;
+        self.sign_request_with_query(method, key, &[], payload_sha256, extra_headers, now)
+    }
+
+    /// Signs an S3 HTTP request with query parameters using AWS Signature Version 4 header
+    /// authorization (used for `ListObjectsV2` pagination, etc.).
+    pub fn sign_request_with_query(
+        &self,
+        method: &str,
+        key: &str,
+        query_params: &[(&str, &str)],
+        payload_sha256: &str,
+        extra_headers: &[(&str, &str)],
+        now: DateTime<Utc>,
+    ) -> Result<SignedS3Request, StorageError> {
+        let (base_url, host_header, canonical_uri) = self.object_url(key)?;
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
         let region = self.effective_region();
         let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+
+        let mut encoded_query: Vec<(String, String)> = query_params
+            .iter()
+            .map(|(k, v)| (aws_uri_encode(k, true), aws_uri_encode(v, true)))
+            .collect();
+        encoded_query.sort();
+        let canonical_query = encoded_query
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let url = if canonical_query.is_empty() {
+            base_url
+        } else {
+            Url::parse(&format!("{}?{canonical_query}", base_url.as_str()))
+                .map_err(|e| StorageError::Validation(format!("invalid S3 query URL: {e}")))?
+        };
 
         let mut canonical_map: BTreeMap<String, String> = BTreeMap::new();
         canonical_map.insert("host".to_string(), host_header.clone());
@@ -298,9 +342,10 @@ impl S3Config {
         let signed_headers = signed_header_names.join(";");
 
         let canonical_request = format!(
-            "{}\n{}\n\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             method.to_ascii_uppercase(),
             canonical_uri,
+            canonical_query,
             canonical_headers,
             signed_headers,
             payload_sha256.trim()

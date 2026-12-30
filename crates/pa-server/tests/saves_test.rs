@@ -681,11 +681,19 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
     assert!(h.state.blob_store().key_exists(&data_key_2).await.unwrap());
     assert!(h.state.blob_store().key_exists(&thumb_key_2).await.unwrap());
 
+    let mut del_rev: i64 = sqlx::query_scalar(
+        "SELECT revision FROM save_states WHERE user_id = $1 AND rom_build_id = $2 AND slot = 2",
+    )
+    .bind(player.user.id)
+    .bind(rb.build_id)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     for _ in 0..2 {
         let del_res = h
             .client
             .delete(format!(
-                "{}/api/saves/{}?buildId={}&slot=2",
+                "{}/api/saves/{}?buildId={}&slot=2&baseRevision={del_rev}",
                 h.base_url, rb.rom_id, rb.build_id
             ))
             .header("Cookie", &player.cookie_header)
@@ -696,6 +704,7 @@ async fn full_multi_slot_lifecycle_sram_thumbnails_mine_delete_and_revival() {
         let del_json: Value = del_res.json().await.unwrap();
         assert_eq!(del_json["ok"], true);
         assert!(del_json["deletedAt"].as_str().is_some());
+        del_rev = del_json["revision"].as_i64().unwrap();
     }
 
     assert!(!h.state.blob_store().key_exists(&data_key_2).await.unwrap());
@@ -1702,7 +1711,7 @@ async fn fault_injection_db_commit_failure_preserves_old_save_and_cleans_new_blo
     let r_del = h
         .client
         .delete(format!(
-            "{}/api/saves/{}?buildId={}&slot=1",
+            "{}/api/saves/{}?buildId={}&slot=1&baseRevision=1",
             h.base_url, rb.rom_id, rb.build_id
         ))
         .header("Cookie", &player.cookie_header)
@@ -2187,7 +2196,7 @@ async fn private_or_deleted_rom_allows_own_save_list_download_delete_only() {
     assert_eq!(
         h.client
             .delete(format!(
-                "{}/api/saves/{}?buildId={}&slot=1",
+                "{}/api/saves/{}?buildId={}&slot=1&force=1",
                 h.base_url, rb.rom_id, rb.build_id
             ))
             .header("Cookie", &bob.cookie_header)
@@ -2253,7 +2262,7 @@ async fn private_or_deleted_rom_allows_own_save_list_download_delete_only() {
     assert_eq!(
         h.client
             .delete(format!(
-                "{}/api/saves/{}?buildId={}&slot=-1",
+                "{}/api/saves/{}?buildId={}&slot=-1&force=1",
                 h.base_url, rb.rom_id, rb.build_id
             ))
             .header("Cookie", &bob.cookie_header)
@@ -2705,6 +2714,112 @@ async fn rate_limit_save_quota_and_settings_max_state_bytes() {
             .status(),
         StatusCode::OK
     );
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn delete_save_requires_base_revision_or_force() {
+    let h = TestHarness::start().await;
+    let owner = h.create_user("del_guard_owner", "user").await;
+    let rb = h.seed_rom_and_build(owner.user.id, "del_guard", true).await;
+
+    let up = h
+        .client
+        .post(format!(
+            "{}/api/saves/{}?buildId={}&slot=1&baseRevision=0",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .body(b"PROTECTED-SAVE-V1".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+    let up_json: Value = up.json().await.unwrap();
+    assert_eq!(up_json["revision"], 1);
+
+    let missing = h
+        .client
+        .delete(format!(
+            "{}/api/saves/{}?buildId={}&slot=1",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let missing_json: Value = missing.json().await.unwrap();
+    assert_eq!(missing_json["code"], "base_revision_required");
+
+    let still_there = h
+        .client
+        .get(format!(
+            "{}/api/saves/{}?buildId={}&slot=1",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_there.status(), StatusCode::OK);
+    assert_eq!(
+        still_there.bytes().await.unwrap().as_ref(),
+        b"PROTECTED-SAVE-V1"
+    );
+
+    let stale = h
+        .client
+        .delete(format!(
+            "{}/api/saves/{}?buildId={}&slot=1&baseRevision=99",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.json::<Value>().await.unwrap()["code"], "save_conflict");
+
+    let forced = h
+        .client
+        .delete(format!(
+            "{}/api/saves/{}?buildId={}&slot=1&force=1",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forced.status(), StatusCode::OK);
+    assert_eq!(forced.json::<Value>().await.unwrap()["revision"], 2);
+
+    let up2 = h
+        .client
+        .post(format!(
+            "{}/api/saves/{}?buildId={}&slot=2&baseRevision=0",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .body(b"SAVE-SLOT-2".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::OK);
+
+    let ok_del = h
+        .client
+        .delete(format!(
+            "{}/api/saves/{}?buildId={}&slot=2&baseRevision=1",
+            h.base_url, rb.rom_id, rb.build_id
+        ))
+        .header("Cookie", &owner.cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_del.status(), StatusCode::OK);
+    assert_eq!(ok_del.json::<Value>().await.unwrap()["revision"], 2);
 
     h.cleanup().await;
 }

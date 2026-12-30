@@ -3045,3 +3045,124 @@ async fn admin_takedown_force_delete_and_variant_split_room_host_authz() {
 
     h.cleanup().await;
 }
+
+#[tokio::test]
+async fn rejects_small_zip_bomb_and_handles_quoted_multipart_filename() {
+    let h = TestHarness::start_with_max_upload(8 * 1024 * 1024).await;
+    let (_user_id, user_cookie) = h
+        .create_user_with_cookie("zip_quote_user", "user", None)
+        .await;
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("zero.bin", opts).unwrap();
+        std::io::Write::write_all(&mut writer, &vec![0u8; 1024 * 1024]).unwrap();
+        writer.finish().unwrap();
+    }
+    let bomb_zip = cursor.into_inner();
+    let bomb_res = h
+        .upload_rom_form(
+            &user_cookie,
+            "small_bomb.zip",
+            bomb_zip,
+            "arcade",
+            "SmallBomb",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(bomb_res.status(), StatusCode::BAD_REQUEST);
+    let bomb_json: Value = bomb_res.json().await.unwrap();
+    assert!(
+        bomb_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("解压比例异常"),
+        "expected zip bomb rejection, got {bomb_json}"
+    );
+
+    let q_res = h
+        .upload_rom_form(
+            &user_cookie,
+            "quote%22name.nes",
+            b"NES\x1a\x01\x00QUOTE".to_vec(),
+            "nes",
+            "QuoteTest",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(q_res.status(), StatusCode::OK);
+    let q_json: Value = q_res.json().await.unwrap();
+    let q_build_id = q_json["activeBuildId"].as_i64().unwrap();
+    let q_stored_name = q_json["activeBuild"]["archives"][0]["fileName"]
+        .as_str()
+        .unwrap();
+    assert_eq!(q_stored_name, "quote\"name.nes");
+
+    let q_dl = h
+        .client
+        .get(format!(
+            "{}/api/rom-builds/{q_build_id}/file/quote%22name.nes",
+            h.base_url
+        ))
+        .header(header::COOKIE, &user_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q_dl.status(), StatusCode::OK);
+    let q_cd = q_dl
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        q_cd.contains("filename*=UTF-8''quote%22name.nes"),
+        "unexpected Content-Disposition: {q_cd}"
+    );
+    assert!(
+        !q_cd.contains("%2522"),
+        "filename* must not double-encode %22: {q_cd}"
+    );
+
+    let mix_res = h
+        .upload_rom_form(
+            &user_cookie,
+            "a%22b%20c.nes",
+            b"NES\x1a\x01\x00MIXED".to_vec(),
+            "nes",
+            "MixedTest",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(mix_res.status(), StatusCode::OK);
+    let mix_json: Value = mix_res.json().await.unwrap();
+    assert_eq!(
+        mix_json["activeBuild"]["archives"][0]["fileName"],
+        "a\"b%20c.nes"
+    );
+
+    let crlf_res = h
+        .upload_rom_form(
+            &user_cookie,
+            "bad%0D%0Aname.nes",
+            b"NES\x1a\x01\x00CRLF".to_vec(),
+            "nes",
+            "BadCrlf",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(crlf_res.status(), StatusCode::BAD_REQUEST);
+
+    h.cleanup().await;
+}
