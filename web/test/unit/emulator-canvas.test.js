@@ -377,9 +377,9 @@ test('save state client and Player scope cloud and local saves to the immutable 
     readFile(new URL('../../src/api/client.js', import.meta.url), 'utf8'),
   ])
 
-  assert.match(client, /saveLoad:\s*async \(romId, buildId, slot = 0\)/)
-  assert.match(client, /buildId=\$\{encodeURIComponent\(buildId\)\}/)
-  assert.match(client, /saveUpload:\s*async \(romId, buildId, blob, slot = 0\)/)
+  assert.match(client, /saveLoad:\s*\(romId, buildId, slot = 0/)
+  assert.match(client, /buildQuery\(\{\s*buildId,\s*slot/)
+  assert.match(client, /saveUpload:\s*\(romId, buildId, blob, slot = 0/)
   assert.match(player, /state:\$\{build\.id\}:\$\{build\.core\.artifactFingerprint\}:\$\{build\.contentManifestSha256\}/)
   assert.match(player, /function legacySaveKey\(\)[\s\S]*state:\$\{platformInfo\.value\.core\}:\$\{romMeta\.value\.id\}/)
   assert.match(player, /legacySaveDecisionKey/)
