@@ -231,6 +231,10 @@ pub fn spawn_maintenance_tasks(state: AppState) -> tokio::task::JoinHandle<()> {
                 .inner
                 .upload_limiter
                 .prune_idle(Duration::from_secs(600));
+            state
+                .inner
+                .save_limiter
+                .prune_idle(Duration::from_secs(600));
         }
     })
 }

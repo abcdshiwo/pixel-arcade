@@ -1732,6 +1732,7 @@ version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",

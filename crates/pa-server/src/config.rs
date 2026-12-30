@@ -17,8 +17,10 @@ pub const DEFAULT_ADMIN_USERNAME: &str = "admin";
 pub const DEFAULT_ADMIN_PASSWORD: &str = "admin123";
 pub const DEFAULT_RATE_LIMIT_AUTH_PER_MIN: u32 = 30;
 pub const DEFAULT_RATE_LIMIT_UPLOAD_PER_MIN: u32 = 60;
+pub const DEFAULT_RATE_LIMIT_SAVE_PER_MIN: u32 = 120;
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 536_870_912; // 512 MiB
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 16_777_216; // 16 MiB
+pub const DEFAULT_MAX_USER_SAVE_QUOTA_BYTES: i64 = 536_870_912; // 512 MiB
 pub const DEFAULT_USER_QUOTA_BYTES: i64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,8 +58,10 @@ pub struct ServerConfig {
     pub trust_proxy_headers: bool,
     pub rate_limit_auth_per_min: u32,
     pub rate_limit_upload_per_min: u32,
+    pub rate_limit_save_per_min: u32,
     pub max_upload_bytes: u64,
     pub max_state_bytes: u64,
+    pub max_user_save_quota_bytes: i64,
     pub default_user_quota_bytes: i64,
     pub registration_enabled_default: bool,
     pub experimental_unverified_enabled: bool,
@@ -147,6 +151,13 @@ impl ServerConfig {
                 .map_err(|_| format!("invalid RATE_LIMIT_UPLOAD_PER_MIN: '{v}'"))?,
         };
 
+        let rate_limit_save_per_min = match get_trimmed(map, "RATE_LIMIT_SAVE_PER_MIN") {
+            None => DEFAULT_RATE_LIMIT_SAVE_PER_MIN,
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| format!("invalid RATE_LIMIT_SAVE_PER_MIN: '{v}'"))?,
+        };
+
         let max_upload_bytes = get_trimmed(map, "MAX_UPLOAD_BYTES")
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
@@ -156,6 +167,19 @@ impl ServerConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_STATE_BYTES);
+
+        let max_user_save_quota_bytes = match get_trimmed(map, "MAX_USER_SAVE_QUOTA_BYTES") {
+            None => DEFAULT_MAX_USER_SAVE_QUOTA_BYTES,
+            Some(v) => {
+                let parsed: i64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid MAX_USER_SAVE_QUOTA_BYTES: '{v}'"))?;
+                if parsed < 0 {
+                    return Err("MAX_USER_SAVE_QUOTA_BYTES must be >= 0".to_string());
+                }
+                parsed
+            }
+        };
 
         let default_user_quota_bytes = get_trimmed(map, "DEFAULT_USER_QUOTA_BYTES")
             .and_then(|v| v.parse::<i64>().ok())
@@ -191,8 +215,10 @@ impl ServerConfig {
             trust_proxy_headers,
             rate_limit_auth_per_min,
             rate_limit_upload_per_min,
+            rate_limit_save_per_min,
             max_upload_bytes,
             max_state_bytes,
+            max_user_save_quota_bytes,
             default_user_quota_bytes,
             registration_enabled_default,
             experimental_unverified_enabled,

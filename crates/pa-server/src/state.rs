@@ -42,6 +42,7 @@ pub struct AppStateInner {
     pub room_close_channels: DashMap<String, tokio::sync::broadcast::Sender<()>>,
     pub auth_limiter: KeyedRateLimiter,
     pub upload_limiter: KeyedRateLimiter,
+    pub save_limiter: KeyedRateLimiter,
     pub session_cache: Cache<String, CachedSession>,
     pub dirty_sessions: DashMap<i64, DateTime<Utc>>,
     pub settings_cache: Cache<&'static str, HashMap<String, String>>,
@@ -52,6 +53,7 @@ impl AppState {
     pub fn new(config: ServerConfig, pool: PgPool, blob_store: Arc<dyn BlobStore>) -> Self {
         let auth_limiter = KeyedRateLimiter::new(config.rate_limit_auth_per_min);
         let upload_limiter = KeyedRateLimiter::new(config.rate_limit_upload_per_min);
+        let save_limiter = KeyedRateLimiter::new(config.rate_limit_save_per_min);
         let session_cache = Cache::builder()
             .max_capacity(50_000)
             .time_to_live(Duration::from_secs(60))
@@ -70,6 +72,7 @@ impl AppState {
                 room_close_channels: DashMap::new(),
                 auth_limiter,
                 upload_limiter,
+                save_limiter,
                 session_cache,
                 dirty_sessions: DashMap::new(),
                 settings_cache,
