@@ -312,6 +312,7 @@ function platformColor(p) { return getPlatform(p).color }
 function platformLabel(p) { return getPlatform(p).shortLabel }
 function roomTitle(room) {
   return getArcadeTitle({
+    localizedTitle: room?.localizedTitle || room?.romLocalizedTitle || null,
     coreName: room?.romCoreName || room?.coreName,
     setName: room?.romSetName || room?.setName,
     setNameNormalized: room?.romSetName || room?.romSetNameNormalized || room?.setNameNormalized || room?.setName,

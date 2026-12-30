@@ -5,17 +5,26 @@
         <div class="gallery-heading">
           <div class="gallery-kicker">
             <span class="status-led" aria-hidden="true"></span>
-            ARCADE LIBRARY
+            经典街机馆
           </div>
           <h1 class="page-title">游戏库</h1>
-          <p class="gallery-count" aria-live="polite">
-            <strong>{{ filtered.length }}</strong>
-            <span>/ {{ total }} 个可玩版本</span>
+          <p class="gallery-subtitle" data-testid="gallery-subtitle">{{ siteSubtitle }}</p>
+          <p class="gallery-count" aria-live="polite" data-testid="gallery-count">
+            <template v-if="loading && !hasLoadedOnce">
+              <span>加载中…</span>
+            </template>
+            <template v-else-if="loadError && !visibleRoms.length">
+              <span>暂时无法获取游戏数量</span>
+            </template>
+            <template v-else>
+              <strong>{{ displayShownCount }}</strong>
+              <span>/ {{ displayTotalCount }} 款游戏</span>
+            </template>
           </p>
         </div>
 
         <div class="gallery-head-actions">
-          <label class="search-box">
+          <form class="search-box" role="search" @submit.prevent="commitSearchNow">
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="11" cy="11" r="7" />
               <path d="m21 21-4.3-4.3" />
@@ -23,17 +32,17 @@
             <input
               v-model="query"
               type="search"
-              placeholder="搜索标题、set、核心或版本"
+              placeholder="搜索游戏名称、英文名或平台"
               aria-label="搜索游戏"
             />
-          </label>
+          </form>
           <router-link v-if="isAuthed" to="/my" class="library-action">
             <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M12 3v12" />
               <path d="m7 8 5-5 5 5" />
               <path d="M5 15v4h14v-4" />
             </svg>
-            上传 ROM
+            上传游戏
           </router-link>
           <router-link
             v-else
@@ -44,7 +53,7 @@
         </div>
       </header>
 
-      <LobbyHeroBanner v-if="netplayEnabled" />
+      <LobbyHeroBanner v-if="netplayEnabled" ref="lobbyBannerRef" />
 
       <nav class="library-tabs" aria-label="平台筛选">
         <button
@@ -54,7 +63,7 @@
           :aria-pressed="activeTab === 'all'"
           @click="selectTab('all')"
         >
-          全部 <span>{{ total }}</span>
+          全部 <span>{{ showBadgeLoading ? '—' : overallTotal }}</span>
         </button>
         <button
           type="button"
@@ -62,24 +71,25 @@
           data-testid="recent-tab"
           :class="{ active: activeTab === 'recent' }"
           :aria-pressed="activeTab === 'recent'"
-          :disabled="recentCount === 0"
+          :disabled="recentBadgeCount === 0"
           @click="selectTab('recent')"
         >
-          最近游玩 <span>{{ recentCount }}</span>
+          最近游玩 <span>{{ recentBadgeCount }}</span>
         </button>
         <button
           v-if="isAuthed"
           type="button"
           class="library-tab favorite-tab"
+          data-testid="favorites-tab"
           :class="{ active: activeTab === 'favorites' }"
           :aria-pressed="activeTab === 'favorites'"
-          :disabled="favoriteCount === 0"
+          :disabled="favoriteTotal === 0 && activeTab !== 'favorites'"
           @click="selectTab('favorites')"
         >
           <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
             <path d="M12 17.3 5.82 21l1.64-7.03L2 9.24l7.19-.61L12 2l2.81 6.63 7.19.61-5.46 4.73L18.18 21z" />
           </svg>
-          收藏 <span>{{ favoriteCount }}</span>
+          收藏 <span>{{ favoriteTotal }}</span>
         </button>
         <button
           v-for="[key, group] in Object.entries(tabGroups)"
@@ -88,16 +98,16 @@
           class="library-tab"
           :class="{ active: activeTab === key }"
           :aria-pressed="activeTab === key"
-          :disabled="tabCount(key) === 0"
+          :disabled="!showBadgeLoading && tabCount(key) === 0"
           @click="selectTab(key)"
         >
-          {{ group.label }} <span>{{ tabCount(key) }}</span>
+          {{ group.label }} <span>{{ showBadgeLoading ? '—' : tabCount(key) }}</span>
         </button>
       </nav>
 
       <div class="filter-bar">
         <label class="filter-control">
-          <span>具体平台</span>
+          <span>平台</span>
           <select v-model="platformFilter" data-testid="platform-filter" aria-label="具体平台筛选">
             <option value="all">全部平台</option>
             <option v-for="opt in platformOptions" :key="opt.id" :value="opt.id">
@@ -105,34 +115,69 @@
             </option>
           </select>
         </label>
+
         <label class="filter-control">
-          <span>核心</span>
-          <select v-model="coreFilter" data-testid="core-filter" aria-label="核心筛选">
-            <option value="all">全部核心</option>
-            <option v-for="core in coreOptions" :key="core" :value="core">{{ core }}</option>
+          <span>排序</span>
+          <select v-model="sortOrder" data-testid="sort-filter" aria-label="排序方式">
+            <option value="new">最新上架</option>
+            <option value="name">按名称</option>
           </select>
         </label>
-        <label class="filter-control">
-          <span>版本类型</span>
-          <select v-model="variantFilter" data-testid="variant-filter" aria-label="版本类型筛选">
-            <option value="all">全部类型</option>
-            <option value="official">官方</option>
-            <option value="hack">HACK</option>
-            <option value="bootleg">BOOTLEG</option>
-            <option value="clone">CLONE</option>
-          </select>
-        </label>
+
+        <button
+          type="button"
+          class="advanced-toggle"
+          data-testid="advanced-filters-toggle"
+          :aria-expanded="showAdvancedFilters"
+          aria-controls="gallery-advanced-filters"
+          @click="showAdvancedFilters = !showAdvancedFilters"
+        >
+          高级筛选
+          <span v-if="advancedFilterCount > 0" class="advanced-count">{{ advancedFilterCount }}</span>
+        </button>
+
         <button
           v-if="hasFilters"
           type="button"
           class="clear-filters"
+          data-testid="clear-filters-btn"
           @click="clearFilters"
         >
           清除筛选
         </button>
       </div>
 
-      <section v-if="loading" class="game-grid" aria-label="正在载入游戏">
+      <div
+        v-if="showAdvancedFilters"
+        id="gallery-advanced-filters"
+        class="advanced-filters"
+        aria-label="高级筛选"
+      >
+        <label class="filter-control">
+          <span>模拟器</span>
+          <select v-model="coreFilter" data-testid="core-filter" aria-label="模拟器筛选">
+            <option value="all">全部模拟器</option>
+            <option v-for="opt in coreOptions" :key="opt.name" :value="opt.name">
+              {{ opt.label }}
+            </option>
+          </select>
+        </label>
+        <label class="filter-control">
+          <span>版本类型</span>
+          <select v-model="variantFilter" data-testid="variant-filter" aria-label="版本类型筛选">
+            <option value="all">全部类型</option>
+            <option value="official">官方原版</option>
+            <option value="hack">改版</option>
+            <option value="bootleg">复刻</option>
+            <option value="clone">分支版</option>
+          </select>
+        </label>
+        <p v-if="variantFilter !== 'all' && hasMore && activeTab !== 'recent'" class="filter-note">
+          版本类型仅筛选当前已加载的游戏，继续滚动可加载更多。
+        </p>
+      </div>
+
+      <section v-if="loading" class="game-grid" aria-label="正在载入游戏" aria-busy="true">
         <article v-for="index in 12" :key="index" class="game-card game-card-skeleton">
           <div class="thumbnail-frame skeleton"></div>
           <div class="skeleton-lines">
@@ -143,155 +188,267 @@
         </article>
       </section>
 
-      <section v-else-if="!filtered.length" class="gallery-empty" aria-live="polite">
-        <span class="empty-code">NO MATCH</span>
-        <h2>{{ hasFilters ? '没有匹配的游戏' : '游戏库为空' }}</h2>
+      <section v-else-if="loadError" class="gallery-empty gallery-error" role="alert" data-testid="gallery-error">
+        <span class="empty-code empty-code--error">加载失败</span>
+        <h2>{{ loadError }}</h2>
+        <p class="empty-desc">请检查网络连接后重试。</p>
+        <button
+          type="button"
+          class="library-action"
+          data-testid="gallery-retry-btn"
+          @click="retryLoad"
+        >
+          重试
+        </button>
+      </section>
+
+      <section v-else-if="!visibleRoms.length" class="gallery-empty" aria-live="polite" data-testid="gallery-empty">
+        <span class="empty-code">{{ hasFilters ? '未找到' : '暂无游戏' }}</span>
+        <h2>{{ hasFilters ? '没有匹配的游戏' : '游戏库目前还是空的' }}</h2>
+        <p v-if="!hasFilters" class="empty-desc">
+          {{ isAuthed ? '上传第一款游戏，随时打开就能和朋友一起玩。' : '登录后可以上传自己的游戏并与好友联机。' }}
+        </p>
         <button v-if="hasFilters" type="button" class="clear-filters" @click="clearFilters">
           清除筛选
         </button>
       </section>
 
-      <section v-else class="game-grid" aria-label="游戏列表">
-        <article
-          v-for="rom in filtered"
-          :key="rom.id"
-          class="game-card"
-          role="link"
-          tabindex="0"
-          :data-rom-id="rom.id"
-          :aria-label="cardAriaLabel(rom)"
-          @click="play(rom)"
-          @keydown="onCardKeydown($event, rom)"
+      <template v-else>
+        <section class="game-grid" aria-label="游戏列表">
+          <article
+            v-for="rom in visibleRoms"
+            :key="rom.id"
+            class="game-card"
+            role="link"
+            tabindex="0"
+            :data-rom-id="rom.id"
+            :aria-label="cardAriaLabel(rom)"
+            @click="play(rom)"
+            @keydown="onCardKeydown($event, rom)"
+          >
+            <div class="thumbnail-frame">
+              <img
+                v-if="hasThumbnail(rom)"
+                :src="rom.thumbnailUrl"
+                :alt="thumbnailAlt(rom)"
+                width="320"
+                height="240"
+                loading="lazy"
+                decoding="async"
+                @error="onThumbnailError(rom.id)"
+              />
+              <div v-else class="thumbnail-fallback" aria-hidden="true">
+                <span>{{ titleInitial(titleFor(rom).titleZh) }}</span>
+                <small>暂无封面</small>
+              </div>
+
+              <span
+                v-if="thumbnailEvidence(rom)"
+                class="thumbnail-evidence"
+                :class="thumbnailEvidenceClass(rom)"
+              >
+                {{ thumbnailEvidence(rom) }}
+              </span>
+
+              <button
+                v-if="isAuthed"
+                type="button"
+                class="favorite-button"
+                :class="{ active: rom.isFavorite }"
+                :disabled="favoriteBusyIds.has(rom.id)"
+                :title="`${rom.isFavorite ? '取消收藏' : '收藏'} ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
+                :aria-label="rom.isFavorite ? `取消收藏 ${arcadeAccessibleTitle(rom, titleFor(rom))}` : `收藏 ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
+                :aria-pressed="Boolean(rom.isFavorite)"
+                @click.stop="toggleFavorite(rom)"
+                @keydown.stop
+              >
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" :fill="rom.isFavorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                  <path d="M12 17.3 5.82 21l1.64-7.03L2 9.24l7.19-.61L12 2l2.81 6.63 7.19.61-5.46 4.73L18.18 21z" />
+                </svg>
+              </button>
+
+              <button
+                v-if="netplayEnabled"
+                type="button"
+                class="coop-quick-button"
+                data-testid="card-quick-coop-btn"
+                title="开房邀好友一起玩"
+                :aria-label="`开房邀好友一起玩 ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
+                :disabled="quickCoopBusyId === rom.id"
+                @click.stop="openQuickCoop(rom)"
+                @keydown.stop
+              >
+                <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                </svg>
+                <span>{{ quickCoopBusyId === rom.id ? '开房中' : '一起玩' }}</span>
+              </button>
+            </div>
+
+            <div class="game-card-body">
+              <div class="game-card-heading">
+                <h2 class="game-title">{{ titleFor(rom).titleZh }}</h2>
+                <p v-if="titleFor(rom).showEnglish" class="game-title-en">{{ titleFor(rom).titleEn }}</p>
+                <div v-if="variantBadges(rom).length" class="variant-badges" aria-label="版本标记">
+                  <span
+                    v-for="badge in variantBadges(rom)"
+                    :key="badge.key"
+                    class="variant-badge"
+                    :class="`variant-${badge.key}`"
+                  >
+                    {{ badge.label }}
+                  </span>
+                </div>
+              </div>
+
+              <dl class="game-metadata">
+                <div>
+                  <dt>平台</dt>
+                  <dd class="game-platform">{{ platformDisplay(rom) }}</dd>
+                </div>
+                <div v-if="rom.versionLabel">
+                  <dt>版本</dt>
+                  <dd class="game-version">{{ rom.versionLabel }}</dd>
+                </div>
+                <div v-else-if="rom.versionCount && rom.versionCount > 1">
+                  <dt>版本</dt>
+                  <dd class="game-version">{{ rom.versionCount }} 个版本</dd>
+                </div>
+                <div v-if="rom.hardwareFamily">
+                  <dt>机型</dt>
+                  <dd class="game-hardware">{{ rom.hardwareFamily }}</dd>
+                </div>
+                <div v-if="showAdvancedFilters && rom.coreName">
+                  <dt>模拟器</dt>
+                  <dd class="game-core">{{ coreDisplay(rom) }}</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+        </section>
+
+        <div
+          v-if="hasMore || loadMoreError"
+          ref="loadMoreSentinel"
+          class="load-more-bar"
+          aria-live="polite"
         >
-          <div class="thumbnail-frame">
-            <img
-              v-if="hasThumbnail(rom)"
-              :src="rom.thumbnailUrl"
-              :alt="thumbnailAlt(rom)"
-              loading="lazy"
-              decoding="async"
-              @error="onThumbnailError(rom.id)"
-            />
-            <div v-else class="thumbnail-fallback" aria-hidden="true">
-              <span>{{ titleInitial(titleFor(rom).titleZh) }}</span>
-              <small>NO SIGNAL</small>
-            </div>
-
-            <span
-              class="thumbnail-evidence"
-              :class="thumbnailEvidenceClass(rom)"
-            >
-              {{ thumbnailEvidence(rom) }}
-            </span>
-
-            <button
-              v-if="isAuthed"
-              type="button"
-              class="favorite-button"
-              :class="{ active: rom.isFavorite }"
-              :title="`${rom.isFavorite ? '取消收藏' : '收藏'} ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
-              :aria-label="rom.isFavorite ? `取消收藏 ${arcadeAccessibleTitle(rom, titleFor(rom))}` : `收藏 ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
-              :aria-pressed="Boolean(rom.isFavorite)"
-              @click.stop="toggleFavorite(rom)"
-              @keydown.stop
-            >
-              <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" :fill="rom.isFavorite ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
-                <path d="M12 17.3 5.82 21l1.64-7.03L2 9.24l7.19-.61L12 2l2.81 6.63 7.19.61-5.46 4.73L18.18 21z" />
-              </svg>
+          <p v-if="loadMoreError" class="load-more-error" role="alert">
+            {{ loadMoreError }}
+            <button type="button" class="clear-filters" data-testid="load-more-retry-btn" @click="loadMore">
+              重试加载
             </button>
-
-            <button
-              v-if="netplayEnabled"
-              type="button"
-              class="coop-quick-button"
-              data-testid="card-quick-coop-btn"
-              title="开房邀好友一起玩"
-              :aria-label="`开房邀好友一起玩 ${arcadeAccessibleTitle(rom, titleFor(rom))}`"
-              :disabled="quickCoopBusyId === rom.id"
-              @click.stop="openQuickCoop(rom)"
-              @keydown.stop
-            >
-              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                <circle cx="9" cy="7" r="4" />
-                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-              </svg>
-              <span>{{ quickCoopBusyId === rom.id ? '开房中' : '一起玩' }}</span>
-            </button>
-          </div>
-
-          <div class="game-card-body">
-            <div class="game-card-heading">
-              <h2 class="game-title">{{ titleFor(rom).titleZh }}</h2>
-              <p v-if="titleFor(rom).showEnglish" class="game-title-en">{{ titleFor(rom).titleEn }}</p>
-              <div v-if="variantBadges(rom).length" class="variant-badges" aria-label="版本标记">
-                <span
-                  v-for="badge in variantBadges(rom)"
-                  :key="badge.key"
-                  class="variant-badge"
-                  :class="`variant-${badge.key}`"
-                >
-                  {{ badge.label }}
-                </span>
-              </div>
-            </div>
-
-            <dl class="game-metadata">
-              <div>
-                <dt>SET</dt>
-                <dd class="game-set">{{ rom.setName || rom.setNameNormalized || '—' }}</dd>
-              </div>
-              <div>
-                <dt>版本</dt>
-                <dd class="game-version">{{ rom.versionLabel || '未标注' }}</dd>
-              </div>
-              <div>
-                <dt>核心</dt>
-                <dd class="game-core">{{ coreDisplay(rom) }}</dd>
-              </div>
-              <div>
-                <dt>硬件</dt>
-                <dd class="game-hardware">{{ hardwareDisplay(rom) }}</dd>
-              </div>
-            </dl>
-          </div>
-        </article>
-      </section>
+          </p>
+          <button
+            v-else
+            type="button"
+            class="load-more-btn"
+            data-testid="load-more-btn"
+            :disabled="loadingMore"
+            @click="loadMore"
+          >
+            {{ loadingMore ? '正在加载更多…' : `加载更多游戏（还有 ${Math.max(0, totalCount - roms.length)} 款）` }}
+          </button>
+        </div>
+      </template>
     </div>
   </main>
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import {
+  computed,
+  nextTick,
+  onActivated,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client.js'
 import { useAuth } from '../composables/useAuth.js'
+import { useDialog, useToast } from '../composables/useDialog.js'
 import { useSettings } from '../composables/useSettings.js'
 import { useRecentPlays } from '../composables/useRecentPlays.js'
 import { getPlatform, platforms, tabGroups } from '../constants/platforms.js'
 import { arcadeAccessibleTitle, arcadeSearchText, getArcadeTitle } from '../utils/arcadeTitles.js'
 import LobbyHeroBanner from '../components/LobbyHeroBanner.vue'
 
+defineOptions({ name: 'Gallery' })
+
+const PAGE_SIZE = 24
+const SEARCH_DEBOUNCE_MS = 280
+
+const PLATFORM_LABELS = {
+  arcade: '街机',
+  nes: '红白机 (NES)',
+  famicom: '红白机 (FC)',
+  fds: '任天堂磁碟机',
+  sfc: '超任 (SFC)',
+  snes: '超任 (SNES)',
+  gb: 'Game Boy',
+  gbc: 'Game Boy Color',
+  gba: 'GBA',
+  megadrive: '世嘉 MD',
+  genesis: '世嘉 GEN',
+  sms: '世嘉 SMS',
+  gamegear: 'Game Gear',
+  psx: '索尼 PS1',
+}
+
 const router = useRouter()
-const { isAuthed, user } = useAuth()
+const route = useRoute()
+const auth = useAuth()
+const isAuthed = auth.isAuthed
+const user = auth.user
 const { settings } = useSettings()
 const { recentIds, refreshRecentPlays } = useRecentPlays()
+const dialog = useDialog()
+const toast = useToast()
+
+const lobbyBannerRef = ref(null)
+const loadMoreSentinel = ref(null)
 
 const roms = ref([])
-const localizedTitles = computed(() => {
-  const cache = new WeakMap()
-  for (const rom of roms.value) cache.set(rom, getArcadeTitle(rom))
-  return cache
-})
+const facets = ref({ platforms: [], cores: [] })
+const overallTotal = ref(0)
+const totalCount = ref(0)
+const favoriteTotal = ref(0)
+const currentPage = ref(1)
+const hasMore = ref(false)
+const hasLoadedOnce = ref(false)
 const loading = ref(true)
+const loadingMore = ref(false)
+const loadError = ref('')
+const loadMoreError = ref('')
+
 const query = ref('')
+const debouncedQuery = ref('')
 const activeTab = ref('all')
 const platformFilter = ref('all')
 const coreFilter = ref('all')
+const sortOrder = ref('new')
 const variantFilter = ref('all')
+const showAdvancedFilters = ref(false)
+
 const failedThumbnailIds = ref(new Set())
+const favoriteBusyIds = ref(new Set())
 const quickCoopBusyId = ref(null)
+
+let listSeq = 0
+let listAbortController = null
+let favAbortController = null
+let searchDebounceTimer = null
+let intersectionObserver = null
+let mountedOnce = false
+let skipInitialActivated = true
+let lastAuthUserId = null
+let hydratingFromRoute = false
+let multiPlatformState = null
 
 const netplayEnabled = computed(() => (
   settings.value?.netplayEnabled !== false && settings.value?.netplayEnabled !== '0'
@@ -302,69 +459,83 @@ const guestPlayEnabled = computed(() => (
 const registrationOpen = computed(() => (
   settings.value?.registrationEnabled !== false && settings.value?.registrationEnabled !== '0'
 ))
-const total = computed(() => roms.value.length)
-const favoriteCount = computed(() => roms.value.filter((rom) => rom.isFavorite).length)
-const recentOrderMap = computed(() => new Map(recentIds.value.map((id, idx) => [id, idx])))
-const recentCount = computed(() => roms.value.filter((rom) => recentOrderMap.value.has(rom.id)).length)
+const siteSubtitle = computed(() => {
+  const raw = settings.value?.siteSubtitle
+  if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  return '打开浏览器就能和朋友一起玩经典游戏，免下载免安装'
+})
+
+const localizedTitles = computed(() => {
+  const cache = new WeakMap()
+  for (const rom of roms.value) cache.set(rom, getArcadeTitle(rom))
+  return cache
+})
+
+const showBadgeLoading = computed(() => loading.value && !hasLoadedOnce.value)
+
+const platformFacetMap = computed(() => {
+  const map = new Map()
+  for (const item of facets.value.platforms || []) {
+    if (item?.id) map.set(item.id, Number(item.count) || 0)
+  }
+  return map
+})
+
+const recentBadgeCount = computed(() => (
+  activeTab.value === 'recent' && hasLoadedOnce.value && !loading.value
+    ? roms.value.length
+    : recentIds.value.length
+))
+
 const platformOptions = computed(() => {
   const allowedGroup = tabGroups[activeTab.value]?.platforms
     ? new Set(tabGroups[activeTab.value].platforms)
     : null
-  const present = new Set(
-    roms.value
-      .map((rom) => rom.platform)
-      .filter((pid) => pid && (!allowedGroup || allowedGroup.has(pid))),
-  )
+  const presentIds = new Set()
+  if (platformFacetMap.value.size > 0) {
+    for (const [pid, count] of platformFacetMap.value.entries()) {
+      if (count > 0 && (!allowedGroup || allowedGroup.has(pid))) presentIds.add(pid)
+    }
+  } else {
+    for (const rom of roms.value) {
+      if (rom.platform && (!allowedGroup || allowedGroup.has(rom.platform))) presentIds.add(rom.platform)
+    }
+  }
   return Object.keys(platforms)
-    .filter((pid) => present.has(pid))
-    .map((pid) => {
-      const p = getPlatform(pid)
-      return { id: pid, label: `${p.shortLabel} · ${p.displayName}` }
-    })
+    .filter((pid) => presentIds.has(pid))
+    .map((pid) => ({
+      id: pid,
+      label: PLATFORM_LABELS[pid] || getPlatform(pid).displayName || pid,
+    }))
 })
-const coreOptions = computed(() => (
-  [...new Set(roms.value.map((rom) => rom.coreName).filter(Boolean))]
-    .sort((left, right) => left.localeCompare(right))
+
+const coreOptions = computed(() => {
+  const items = Array.isArray(facets.value.cores) ? facets.value.cores : []
+  if (items.length > 0) {
+    return items
+      .filter((c) => c?.name)
+      .map((c) => ({
+        name: c.name,
+        label: c.count != null ? `${c.name} (${c.count})` : c.name,
+      }))
+  }
+  const names = [...new Set(roms.value.map((r) => r.coreName).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b))
+  return names.map((name) => ({ name, label: name }))
+})
+
+const advancedFilterCount = computed(() => (
+  (coreFilter.value !== 'all' ? 1 : 0) + (variantFilter.value !== 'all' ? 1 : 0)
 ))
+
 const hasFilters = computed(() => (
   Boolean(query.value.trim()) ||
   activeTab.value !== 'all' ||
   platformFilter.value !== 'all' ||
   coreFilter.value !== 'all' ||
-  variantFilter.value !== 'all'
+  variantFilter.value !== 'all' ||
+  sortOrder.value !== 'new'
 ))
-
-onMounted(() => {
-  refreshRecentPlays()
-  load()
-})
-
-function selectTab(nextTab) {
-  activeTab.value = nextTab
-  if (tabGroups[nextTab] && platformFilter.value !== 'all') {
-    const allowed = new Set(tabGroups[nextTab].platforms)
-    if (!allowed.has(platformFilter.value)) {
-      platformFilter.value = 'all'
-    }
-  }
-}
-
-async function load() {
-  loading.value = true
-  try {
-    const response = await api.romsPublic()
-    roms.value = Array.isArray(response?.roms) ? response.roms : []
-  } catch {
-    roms.value = []
-  } finally {
-    loading.value = false
-  }
-}
-
-function tabCount(key) {
-  const allowed = new Set(tabGroups[key]?.platforms || [])
-  return roms.value.filter((rom) => allowed.has(rom.platform)).length
-}
 
 function isClone(rom) {
   return Boolean(rom.parentRomId || rom.datParentSetName || rom.archiveLayout === 'split')
@@ -379,6 +550,7 @@ function matchesVariant(rom, value) {
 function searchableText(rom) {
   const platform = getPlatform(rom.platform)
   return arcadeSearchText(rom, [
+    PLATFORM_LABELS[rom.platform] || '',
     platform.displayName,
     platform.shortLabel,
     platform.manufacturer,
@@ -386,53 +558,588 @@ function searchableText(rom) {
   ], titleFor(rom))
 }
 
-const filtered = computed(() => {
+const visibleRoms = computed(() => {
   let list = roms.value
+  // For "recent" tab, ?ids= endpoint ignores search/filter params, so filter those ≤24 items locally.
   if (activeTab.value === 'recent') {
-    const order = recentOrderMap.value
-    list = list
-      .filter((rom) => order.has(rom.id))
-      .slice()
-      .sort((a, b) => (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999))
-  } else if (activeTab.value === 'favorites') {
-    list = list.filter((rom) => rom.isFavorite)
-  } else if (activeTab.value !== 'all') {
-    const allowed = new Set(tabGroups[activeTab.value]?.platforms || [])
-    list = list.filter((rom) => allowed.has(rom.platform))
-  }
-  if (platformFilter.value !== 'all') {
-    list = list.filter((rom) => rom.platform === platformFilter.value)
-  }
-  if (coreFilter.value !== 'all') {
+    if (platformFilter.value !== 'all') {
+      list = list.filter((rom) => rom.platform === platformFilter.value)
+    }
+    if (coreFilter.value !== 'all') {
+      list = list.filter((rom) => rom.coreName === coreFilter.value)
+    }
+    const qTokens = debouncedQuery.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
+    if (qTokens.length > 0) {
+      list = list.filter((rom) => {
+        const corpus = searchableText(rom)
+        return qTokens.every((tok) => corpus.includes(tok))
+      })
+    }
+  } else if (activeTab.value === 'favorites' && coreFilter.value !== 'all') {
     list = list.filter((rom) => rom.coreName === coreFilter.value)
   }
-  list = list.filter((rom) => matchesVariant(rom, variantFilter.value))
 
-  const normalizedQuery = query.value.trim().toLocaleLowerCase()
-  if (normalizedQuery) {
-    list = list.filter((rom) => searchableText(rom).includes(normalizedQuery))
+  if (variantFilter.value !== 'all') {
+    list = list.filter((rom) => matchesVariant(rom, variantFilter.value))
   }
   return list
 })
 
+const displayShownCount = computed(() => visibleRoms.value.length)
+const displayTotalCount = computed(() => {
+  if (activeTab.value === 'recent') return visibleRoms.value.length
+  return Math.max(totalCount.value, visibleRoms.value.length)
+})
+
+function tabCount(key) {
+  const allowed = tabGroups[key]?.platforms || []
+  let sum = 0
+  if (platformFacetMap.value.size > 0) {
+    for (const pid of allowed) {
+      sum += platformFacetMap.value.get(pid) || 0
+    }
+    return sum
+  }
+  const set = new Set(allowed)
+  return roms.value.filter((rom) => set.has(rom.platform)).length
+}
+
+function formatApiError(err, fallback) {
+  switch (err?.code) {
+    case 'network_error':
+      return '网络连接失败，请检查网络后重试'
+    case 'timeout':
+      return '请求超时，请稍后重试'
+    case 'rate_limited':
+      return '请求过于频繁，请稍后再试'
+    case 'unauthorized':
+    case 'guest_play_disabled':
+      return '请先登录后再继续操作'
+    case 'forbidden':
+      return '当前无权执行此操作'
+    case 'netplay_disabled':
+      return '管理员已关闭联机功能'
+    case 'private_rom_public_room':
+      return '私密游戏不能创建公开房间'
+    case 'unavailable':
+      return '服务暂时不可用，请稍后重试'
+    case 'internal':
+      return '服务器出了点问题，请稍后重试'
+    default:
+      return err?.message || fallback
+  }
+}
+
+function readFiltersFromRoute() {
+  const q = route?.query
+  if (!q || typeof q !== 'object') return
+  hydratingFromRoute = true
+  try {
+    if (typeof q.q === 'string') {
+      query.value = q.q
+      debouncedQuery.value = q.q
+    }
+    if (typeof q.tab === 'string' && (q.tab === 'all' || q.tab === 'recent' || q.tab === 'favorites' || q.tab in tabGroups)) {
+      if (q.tab === 'favorites' && !isAuthed.value) {
+        activeTab.value = 'all'
+      } else {
+        activeTab.value = q.tab
+      }
+    }
+    if (typeof q.platform === 'string' && q.platform && (q.platform === 'all' || q.platform in platforms)) {
+      platformFilter.value = q.platform
+    }
+    if (typeof q.core === 'string' && q.core) {
+      coreFilter.value = q.core
+    }
+    if (typeof q.sort === 'string' && (q.sort === 'new' || q.sort === 'name')) {
+      sortOrder.value = q.sort
+    }
+    if (typeof q.variant === 'string' && ['all', 'official', 'hack', 'bootleg', 'clone'].includes(q.variant)) {
+      variantFilter.value = q.variant
+    }
+    if (coreFilter.value !== 'all' || variantFilter.value !== 'all') {
+      showAdvancedFilters.value = true
+    }
+  } finally {
+    hydratingFromRoute = false
+  }
+}
+
+function syncRouteQuery() {
+  if (hydratingFromRoute) return
+  if (route?.name && route.name !== 'Gallery') return
+  if (typeof router?.replace !== 'function') return
+
+  const nextQuery = {}
+  const trimmedQ = debouncedQuery.value.trim()
+  if (trimmedQ) nextQuery.q = trimmedQ
+  if (activeTab.value !== 'all') nextQuery.tab = activeTab.value
+  if (platformFilter.value !== 'all') nextQuery.platform = platformFilter.value
+  if (coreFilter.value !== 'all') nextQuery.core = coreFilter.value
+  if (sortOrder.value !== 'new') nextQuery.sort = sortOrder.value
+  if (variantFilter.value !== 'all') nextQuery.variant = variantFilter.value
+
+  const current = route?.query || {}
+  const currentKeys = Object.keys(current)
+  const nextKeys = Object.keys(nextQuery)
+  const same = currentKeys.length === nextKeys.length &&
+    nextKeys.every((k) => String(current[k] ?? '') === String(nextQuery[k] ?? ''))
+  if (same) return
+
+  router.replace({ query: nextQuery }).catch?.(() => {})
+}
+
+function mergeFacetsFromResponse(res, { isUnfilteredQuery }) {
+  if (!res?.facets) return
+  const nextPlatforms = Array.isArray(res.facets.platforms) ? res.facets.platforms : []
+  const nextCores = Array.isArray(res.facets.cores) ? res.facets.cores : []
+  facets.value = { platforms: nextPlatforms, cores: nextCores }
+  if (isUnfilteredQuery) {
+    overallTotal.value = nextPlatforms.reduce((acc, item) => acc + (Number(item?.count) || 0), 0)
+  }
+}
+
+function appendUniqueRoms(existing, incoming) {
+  const seen = new Set(existing.map((r) => r.id))
+  const out = existing.slice()
+  for (const item of incoming) {
+    if (item && !seen.has(item.id)) {
+      seen.add(item.id)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function compareRoms(a, b, sort) {
+  if (sort === 'name') {
+    const cmp = String(a?.title || '').toLocaleLowerCase().localeCompare(String(b?.title || '').toLocaleLowerCase())
+    if (cmp !== 0) return cmp
+    return (Number(a?.id) || 0) - (Number(b?.id) || 0)
+  }
+  const ta = Date.parse(a?.createdAt || '') || 0
+  const tb = Date.parse(b?.createdAt || '') || 0
+  if (ta !== tb) return tb - ta
+  return (Number(b?.id) || 0) - (Number(a?.id) || 0)
+}
+
+async function fetchFavoriteBadgeCount() {
+  if (!isAuthed.value || typeof api?.romsFavorites !== 'function') {
+    favoriteTotal.value = 0
+    return
+  }
+  favAbortController?.abort()
+  favAbortController = typeof AbortController === 'function' ? new AbortController() : null
+  try {
+    const res = await api.romsFavorites(
+      { page: 1, limit: 1 },
+      favAbortController ? { signal: favAbortController.signal } : undefined,
+    )
+    if (typeof res?.total === 'number') {
+      favoriteTotal.value = res.total
+    } else if (Array.isArray(res?.roms)) {
+      favoriteTotal.value = res.roms.length
+    }
+  } catch {
+    // Keep last known badge count on transient errors.
+  }
+}
+
+function resolveGroupPlatforms(tabKey) {
+  const groupPlats = tabGroups[tabKey]?.platforms
+  if (!groupPlats) return null
+  if (platformFacetMap.value.size > 0) {
+    return groupPlats.filter((pid) => (platformFacetMap.value.get(pid) || 0) > 0)
+  }
+  return groupPlats.slice()
+}
+
+function buildPublicParams({ q, platform, core, sort, page, limit, includeFacets }) {
+  const params = { page, limit, sort }
+  if (q) params.q = q
+  if (platform && platform !== 'all') params.platform = platform
+  if (core && core !== 'all') params.core = core
+  if (includeFacets) params.facets = true
+  return params
+}
+
+async function fetchMultiPlatformFirstPage(activePlatforms, { q, core, sort, signal }) {
+  const opts = signal ? { signal } : undefined
+  const responses = await Promise.all(
+    activePlatforms.map((plat) =>
+      api.romsPublic(
+        buildPublicParams({ q, platform: plat, core, sort, page: 1, limit: PAGE_SIZE, includeFacets: false }),
+        opts,
+      ).then((res) => ({ plat, res })),
+    ),
+  )
+
+  const streams = responses.map(({ plat, res }) => ({
+    plat,
+    page: 1,
+    hasMore: Boolean(res?.hasMore),
+    items: Array.isArray(res?.roms) ? res.roms : [],
+    total: typeof res?.total === 'number' ? res.total : (Array.isArray(res?.roms) ? res.roms.length : 0),
+  }))
+
+  const combined = []
+  for (const s of streams) combined.push(...s.items)
+  combined.sort((a, b) => compareRoms(a, b, sort))
+
+  const uniqueAll = appendUniqueRoms([], combined)
+  const slice = uniqueAll.slice(0, PAGE_SIZE)
+  const buffer = uniqueAll.slice(PAGE_SIZE)
+  const total = streams.reduce((sum, s) => sum + s.total, 0)
+  const anyMore = buffer.length > 0 || streams.some((s) => s.hasMore)
+
+  multiPlatformState = {
+    q,
+    core,
+    sort,
+    streams,
+    buffer,
+  }
+
+  return { slice, total, hasMore: anyMore }
+}
+
+async function fetchMultiPlatformNextPage(signal) {
+  const state = multiPlatformState
+  if (!state) return { slice: [], hasMore: false }
+  const opts = signal ? { signal } : undefined
+
+  const pendingStreams = state.streams.filter((s) => s.hasMore)
+  if (state.buffer.length < PAGE_SIZE && pendingStreams.length > 0) {
+    const fetched = await Promise.all(
+      pendingStreams.map((s) =>
+        api.romsPublic(
+          buildPublicParams({
+            q: state.q,
+            platform: s.plat,
+            core: state.core,
+            sort: state.sort,
+            page: s.page + 1,
+            limit: PAGE_SIZE,
+            includeFacets: false,
+          }),
+          opts,
+        ).then((res) => ({ stream: s, res })),
+      ),
+    )
+    const freshItems = []
+    for (const { stream, res } of fetched) {
+      stream.page += 1
+      stream.hasMore = Boolean(res?.hasMore)
+      const list = Array.isArray(res?.roms) ? res.roms : []
+      freshItems.push(...list)
+    }
+    state.buffer = appendUniqueRoms(state.buffer, freshItems)
+    state.buffer.sort((a, b) => compareRoms(a, b, state.sort))
+  }
+
+  const slice = state.buffer.slice(0, PAGE_SIZE)
+  state.buffer = state.buffer.slice(PAGE_SIZE)
+  const anyMore = state.buffer.length > 0 || state.streams.some((s) => s.hasMore)
+  return { slice, hasMore: anyMore }
+}
+
+async function loadFirstPage({ preserveRoms = false } = {}) {
+  const seq = ++listSeq
+  listAbortController?.abort()
+  listAbortController = typeof AbortController === 'function' ? new AbortController() : null
+  const signal = listAbortController?.signal
+  const opts = signal ? { signal } : undefined
+
+  multiPlatformState = null
+  loadMoreError.value = ''
+  loadingMore.value = false
+
+  if (!preserveRoms) {
+    loading.value = true
+  }
+  loadError.value = ''
+
+  const q = debouncedQuery.value.trim()
+  const isUnfilteredQuery = !q
+
+  try {
+    // 1. Recent Plays tab: fetch via ?ids=... (preserves order, max 24).
+    if (activeTab.value === 'recent') {
+      const ids = recentIds.value
+      if (!ids.length) {
+        if (seq !== listSeq) return
+        roms.value = []
+        totalCount.value = 0
+        hasMore.value = false
+        currentPage.value = 1
+        return
+      }
+      const res = await api.romsPublic({ ids, facets: !hasLoadedOnce.value }, opts)
+      if (seq !== listSeq) return
+      mergeFacetsFromResponse(res, { isUnfilteredQuery: true })
+      const items = Array.isArray(res?.roms) ? res.roms : []
+      roms.value = items
+      totalCount.value = typeof res?.total === 'number' ? res.total : items.length
+      hasMore.value = false
+      currentPage.value = 1
+      hasLoadedOnce.value = true
+      return
+    }
+
+    // 2. Favorites tab: server-paginated /api/roms/favorites.
+    if (activeTab.value === 'favorites') {
+      if (!isAuthed.value) {
+        activeTab.value = 'all'
+      } else {
+        const params = { page: 1, limit: PAGE_SIZE }
+        if (q) params.q = q
+        if (platformFilter.value !== 'all') params.platform = platformFilter.value
+        const res = await api.romsFavorites(params, opts)
+        if (seq !== listSeq) return
+        const items = Array.isArray(res?.roms) ? res.roms : []
+        roms.value = items
+        const total = typeof res?.total === 'number' ? res.total : items.length
+        totalCount.value = total
+        if (!q && platformFilter.value === 'all') {
+          favoriteTotal.value = total
+        }
+        hasMore.value = Boolean(res?.hasMore)
+        currentPage.value = 1
+        hasLoadedOnce.value = true
+        return
+      }
+    }
+
+    // 3. Public library tabs with optional manufacturer group.
+    const groupPlats = activeTab.value !== 'all' && platformFilter.value === 'all'
+      ? resolveGroupPlatforms(activeTab.value)
+      : null
+
+    if (groupPlats && groupPlats.length === 0) {
+      // Ensure facets are loaded once so badges aren't empty.
+      if (!hasLoadedOnce.value) {
+        const facetRes = await api.romsPublic(
+          buildPublicParams({ q, sort: sortOrder.value, page: 1, limit: 1, includeFacets: true }),
+          opts,
+        )
+        if (seq !== listSeq) return
+        mergeFacetsFromResponse(facetRes, { isUnfilteredQuery })
+      }
+      roms.value = []
+      totalCount.value = 0
+      hasMore.value = false
+      currentPage.value = 1
+      hasLoadedOnce.value = true
+      return
+    }
+
+    if (groupPlats && groupPlats.length > 1) {
+      const merged = await fetchMultiPlatformFirstPage(groupPlats, {
+        q,
+        core: coreFilter.value,
+        sort: sortOrder.value,
+        signal,
+      })
+      if (seq !== listSeq) return
+      roms.value = merged.slice
+      totalCount.value = merged.total
+      hasMore.value = merged.hasMore
+      currentPage.value = 1
+      hasLoadedOnce.value = true
+      return
+    }
+
+    const effectivePlatform = platformFilter.value !== 'all'
+      ? platformFilter.value
+      : (groupPlats && groupPlats.length === 1 ? groupPlats[0] : undefined)
+
+    const res = await api.romsPublic(
+      buildPublicParams({
+        q,
+        platform: effectivePlatform,
+        core: coreFilter.value,
+        sort: sortOrder.value,
+        page: 1,
+        limit: PAGE_SIZE,
+        includeFacets: true,
+      }),
+      opts,
+    )
+    if (seq !== listSeq) return
+    const items = Array.isArray(res?.roms) ? res.roms : []
+    roms.value = items
+    const total = typeof res?.total === 'number' ? res.total : items.length
+    totalCount.value = total
+    hasMore.value = Boolean(res?.hasMore)
+    currentPage.value = 1
+    mergeFacetsFromResponse(res, { isUnfilteredQuery })
+    if (isUnfilteredQuery && !effectivePlatform && coreFilter.value === 'all' && !res?.facets) {
+      overallTotal.value = total
+    }
+    hasLoadedOnce.value = true
+  } catch (err) {
+    if (seq !== listSeq || err?.aborted) return
+    if (!preserveRoms) {
+      roms.value = []
+      totalCount.value = 0
+      hasMore.value = false
+    }
+    loadError.value = formatApiError(err, '游戏列表加载失败，请稍后重试')
+  } finally {
+    if (seq === listSeq) {
+      loading.value = false
+      nextTick(() => setupIntersectionObserver())
+    }
+  }
+}
+
+async function loadMore() {
+  if (loading.value || loadingMore.value || !hasMore.value) return
+  if (activeTab.value === 'recent') return
+
+  const seq = listSeq
+  const signal = listAbortController?.signal
+  const opts = signal ? { signal } : undefined
+  const q = debouncedQuery.value.trim()
+  const nextPage = currentPage.value + 1
+
+  loadingMore.value = true
+  loadMoreError.value = ''
+
+  try {
+    if (multiPlatformState) {
+      const merged = await fetchMultiPlatformNextPage(signal)
+      if (seq !== listSeq) return
+      roms.value = appendUniqueRoms(roms.value, merged.slice)
+      hasMore.value = merged.hasMore
+      currentPage.value = nextPage
+      return
+    }
+
+    if (activeTab.value === 'favorites') {
+      const params = { page: nextPage, limit: PAGE_SIZE }
+      if (q) params.q = q
+      if (platformFilter.value !== 'all') params.platform = platformFilter.value
+      const res = await api.romsFavorites(params, opts)
+      if (seq !== listSeq) return
+      const items = Array.isArray(res?.roms) ? res.roms : []
+      roms.value = appendUniqueRoms(roms.value, items)
+      hasMore.value = Boolean(res?.hasMore)
+      currentPage.value = nextPage
+      return
+    }
+
+    const groupPlats = activeTab.value !== 'all' && platformFilter.value === 'all'
+      ? resolveGroupPlatforms(activeTab.value)
+      : null
+    const effectivePlatform = platformFilter.value !== 'all'
+      ? platformFilter.value
+      : (groupPlats && groupPlats.length === 1 ? groupPlats[0] : undefined)
+
+    const res = await api.romsPublic(
+      buildPublicParams({
+        q,
+        platform: effectivePlatform,
+        core: coreFilter.value,
+        sort: sortOrder.value,
+        page: nextPage,
+        limit: PAGE_SIZE,
+        includeFacets: false,
+      }),
+      opts,
+    )
+    if (seq !== listSeq) return
+    const items = Array.isArray(res?.roms) ? res.roms : []
+    roms.value = appendUniqueRoms(roms.value, items)
+    if (typeof res?.total === 'number') totalCount.value = res.total
+    hasMore.value = Boolean(res?.hasMore)
+    currentPage.value = nextPage
+  } catch (err) {
+    if (seq !== listSeq || err?.aborted) return
+    loadMoreError.value = formatApiError(err, '加载更多游戏失败')
+  } finally {
+    if (seq === listSeq) {
+      loadingMore.value = false
+    }
+  }
+}
+
+function setupIntersectionObserver() {
+  if (intersectionObserver) {
+    intersectionObserver.disconnect()
+    intersectionObserver = null
+  }
+  if (typeof IntersectionObserver !== 'function') return
+  const el = loadMoreSentinel.value
+  if (!el || !hasMore.value) return
+  intersectionObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        loadMore()
+      }
+    },
+    { rootMargin: '320px 0px' },
+  )
+  intersectionObserver.observe(el)
+}
+
+function retryLoad() {
+  loadFirstPage()
+}
+
+function selectTab(nextTab) {
+  if (activeTab.value === nextTab) return
+  activeTab.value = nextTab
+  if (tabGroups[nextTab] && platformFilter.value !== 'all') {
+    const allowed = new Set(tabGroups[nextTab].platforms)
+    if (!allowed.has(platformFilter.value)) {
+      platformFilter.value = 'all'
+    }
+  }
+  // Reset incompatible core filter when switching tabs.
+  if (tabGroups[nextTab] && coreFilter.value !== 'all') {
+    coreFilter.value = 'all'
+  }
+}
+
+function commitSearchNow() {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+  if (debouncedQuery.value !== query.value) {
+    debouncedQuery.value = query.value
+  } else {
+    loadFirstPage()
+  }
+}
+
 function clearFilters() {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
   query.value = ''
+  debouncedQuery.value = ''
   activeTab.value = 'all'
   platformFilter.value = 'all'
   coreFilter.value = 'all'
+  sortOrder.value = 'new'
   variantFilter.value = 'all'
 }
 
 function variantBadges(rom) {
   const labels = {
     official: '官方',
-    hack: 'HACK',
-    bootleg: 'BOOTLEG',
+    hack: '改版',
+    bootleg: '复刻',
   }
-  const badges = rom.variantKind && labels[rom.variantKind]
-    ? [{ key: rom.variantKind, label: labels[rom.variantKind] }]
-    : [{ key: 'unknown', label: '未分类' }]
-  if (isClone(rom)) badges.push({ key: 'clone', label: 'CLONE' })
+  const badges = []
+  if (rom.variantKind && labels[rom.variantKind]) {
+    badges.push({ key: rom.variantKind, label: labels[rom.variantKind] })
+  }
+  if (isClone(rom)) badges.push({ key: 'clone', label: '分支版' })
   if (rom.publicationMode === 'experimental') badges.push({ key: 'experimental', label: '实验' })
   return badges
 }
@@ -448,18 +1155,17 @@ function onThumbnailError(id) {
 }
 
 function thumbnailEvidence(rom) {
-  if (!hasThumbnail(rom)) return '暂无截图'
+  if (!hasThumbnail(rom)) return ''
   if (rom.thumbnailMatchKind === 'exact') return '本作截图'
   if (rom.thumbnailMatchKind === 'alias') return '别名图'
   if (rom.thumbnailMatchKind === 'parent' || rom.thumbnailMatchKind === 'source_reference') {
     return '参考图'
   }
   if (rom.thumbnailMatchKind === 'placeholder') return '占位图'
-  return '图片来源未知'
+  return ''
 }
 
 function thumbnailEvidenceClass(rom) {
-  if (!hasThumbnail(rom)) return 'evidence-missing'
   if (rom.thumbnailMatchKind === 'parent' || rom.thumbnailMatchKind === 'source_reference') {
     return 'evidence-reference'
   }
@@ -467,23 +1173,25 @@ function thumbnailEvidenceClass(rom) {
 }
 
 function thumbnailAlt(rom) {
-  return `${arcadeAccessibleTitle(rom, titleFor(rom))} 游戏截图`
+  return `${arcadeAccessibleTitle(rom, titleFor(rom))} 游戏封面`
 }
 
 function titleInitial(title) {
   return String(title || '?').trim().slice(0, 1).toLocaleUpperCase() || '?'
 }
 
+function platformDisplay(rom) {
+  return PLATFORM_LABELS[rom.platform] || getPlatform(rom.platform).displayName || rom.platform || '—'
+}
+
 function coreDisplay(rom) {
   return [rom.coreName, rom.coreVersion].filter(Boolean).join(' · ') || '—'
 }
 
-function hardwareDisplay(rom) {
-  return rom.hardwareFamily || getPlatform(rom.platform).displayName || rom.platform || '—'
-}
-
 function cardAriaLabel(rom) {
-  return `游玩 ${arcadeAccessibleTitle(rom, titleFor(rom))}，${rom.versionLabel || '未标注'}`
+  const parts = [`游玩 ${arcadeAccessibleTitle(rom, titleFor(rom))}`, platformDisplay(rom)]
+  if (rom.versionLabel) parts.push(rom.versionLabel)
+  return parts.join('，')
 }
 
 function titleFor(rom) {
@@ -491,29 +1199,62 @@ function titleFor(rom) {
 }
 
 async function toggleFavorite(rom) {
+  if (!rom?.id || favoriteBusyIds.value.has(rom.id)) return
+  const nextBusy = new Set(favoriteBusyIds.value)
+  nextBusy.add(rom.id)
+  favoriteBusyIds.value = nextBusy
+
   const previous = Boolean(rom.isFavorite)
   rom.isFavorite = !previous
   try {
     if (previous) await api.romUnfavorite(rom.id)
     else await api.romFavorite(rom.id)
+    favoriteTotal.value = Math.max(0, favoriteTotal.value + (previous ? -1 : 1))
+    if (previous && activeTab.value === 'favorites') {
+      roms.value = roms.value.filter((item) => item.id !== rom.id)
+      totalCount.value = Math.max(0, totalCount.value - 1)
+    }
   } catch (error) {
     rom.isFavorite = previous
-    window.alert(error?.message || '操作失败')
+    toast.error(formatApiError(error, '收藏操作失败，请重试'))
+  } finally {
+    const doneBusy = new Set(favoriteBusyIds.value)
+    doneBusy.delete(rom.id)
+    favoriteBusyIds.value = doneBusy
   }
 }
 
-function play(rom) {
+async function play(rom) {
+  const targetPath = `/play/${rom.id}`
   if (!isAuthed.value && !(guestPlayEnabled.value && rom.isPublic)) {
-    router.push(`/auth?redirect=${encodeURIComponent(`/play/${rom.id}`)}`)
+    const gameTitle = titleFor(rom)?.titleZh || rom.title || '这款游戏'
+    const ok = await dialog.confirm({
+      title: '登录后即可游玩',
+      message: `当前站点暂未开启游客试玩。登录后即可开始《${gameTitle}》，完成后会自动回到这款游戏。`,
+      confirmText: '去登录 / 注册',
+      cancelText: '再逛逛',
+    })
+    if (ok) {
+      router.push(`/auth?redirect=${encodeURIComponent(targetPath)}`)
+    }
     return
   }
-  router.push(`/play/${rom.id}`)
+  router.push(targetPath)
 }
 
 async function openQuickCoop(rom) {
   if (!rom?.id) return
   if (!isAuthed.value) {
-    router.push(`/auth?redirect=${encodeURIComponent(`/play/${rom.id}`)}`)
+    const gameTitle = titleFor(rom)?.titleZh || rom.title || '这款游戏'
+    const ok = await dialog.confirm({
+      title: '登录后即可开房联机',
+      message: `创建联机房间并邀请好友一起玩《${gameTitle}》需要先登录。登录后会自动回到这款游戏。`,
+      confirmText: '去登录 / 注册',
+      cancelText: '再逛逛',
+    })
+    if (ok) {
+      router.push(`/auth?redirect=${encodeURIComponent(`/play/${rom.id}`)}`)
+    }
     return
   }
   if (quickCoopBusyId.value !== null) return
@@ -537,7 +1278,7 @@ async function openQuickCoop(rom) {
       router.push('/rooms')
     }
   } catch (error) {
-    window.alert?.(error?.message || '开房失败')
+    toast.error(formatApiError(error, '创建房间失败，请稍后重试'))
   } finally {
     quickCoopBusyId.value = null
   }
@@ -549,27 +1290,135 @@ function onCardKeydown(event, rom) {
   event.preventDefault()
   play(rom)
 }
+
+watch(query, (val) => {
+  if (hydratingFromRoute) return
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+  if (val.trim() === '') {
+    debouncedQuery.value = ''
+    return
+  }
+  searchDebounceTimer = setTimeout(() => {
+    debouncedQuery.value = val
+    searchDebounceTimer = null
+  }, SEARCH_DEBOUNCE_MS)
+})
+
+watch([debouncedQuery, activeTab, platformFilter, coreFilter, sortOrder], () => {
+  if (!mountedOnce || hydratingFromRoute) return
+  syncRouteQuery()
+  loadFirstPage()
+})
+
+watch(variantFilter, () => {
+  if (!mountedOnce || hydratingFromRoute) return
+  syncRouteQuery()
+})
+
+watch(loadMoreSentinel, () => {
+  setupIntersectionObserver()
+})
+
+watch(
+  [() => recentIds.value.length, isAuthed],
+  ([recentLen, authed]) => {
+    if (activeTab.value === 'recent' && recentLen === 0) {
+      activeTab.value = 'all'
+    } else if (activeTab.value === 'favorites' && !authed) {
+      activeTab.value = 'all'
+    }
+  },
+)
+
+watch(
+  () => user?.value?.id ?? null,
+  (nextId, prevId) => {
+    if (!mountedOnce || nextId === prevId) return
+    lastAuthUserId = nextId
+    refreshRecentPlays()
+    if (!nextId) {
+      favoriteTotal.value = 0
+      if (activeTab.value === 'favorites') activeTab.value = 'all'
+    } else {
+      fetchFavoriteBadgeCount()
+    }
+    loadFirstPage()
+    lobbyBannerRef.value?.refresh?.()
+  },
+)
+
+onMounted(() => {
+  lastAuthUserId = user?.value?.id ?? null
+  refreshRecentPlays()
+  readFiltersFromRoute()
+  mountedOnce = true
+  loadFirstPage()
+  if (isAuthed.value) {
+    fetchFavoriteBadgeCount()
+  }
+})
+
+onActivated(() => {
+  if (skipInitialActivated) {
+    skipInitialActivated = false
+    return
+  }
+  if (!mountedOnce) return
+  const currentId = user?.value?.id ?? null
+  refreshRecentPlays()
+  lobbyBannerRef.value?.refresh?.()
+  if (currentId !== lastAuthUserId) {
+    lastAuthUserId = currentId
+    if (!currentId) {
+      favoriteTotal.value = 0
+      if (activeTab.value === 'favorites') activeTab.value = 'all'
+    } else {
+      fetchFavoriteBadgeCount()
+    }
+    loadFirstPage()
+  } else {
+    if (isAuthed.value) fetchFavoriteBadgeCount()
+    loadFirstPage({ preserveRoms: true })
+  }
+})
+
+onBeforeUnmount(() => {
+  listSeq++
+  listAbortController?.abort()
+  favAbortController?.abort()
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+  if (intersectionObserver) {
+    intersectionObserver.disconnect()
+    intersectionObserver = null
+  }
+})
 </script>
 
 <style scoped>
 .gallery-page {
-  --arcade-black: #05080c;
-  --arcade-panel: #0a1016;
-  --arcade-raised: #101922;
-  --arcade-line: #1c3038;
-  --arcade-line-strong: #31505b;
-  --arcade-text: #f1f8fa;
-  --arcade-muted: #9aafb5;
-  --arcade-dim: #687e85;
-  --arcade-cyan: #21e6ff;
-  --arcade-magenta: #ff3bbd;
+  --arcade-black: var(--bg-0, #05080c);
+  --arcade-panel: var(--bg-1, #0a1016);
+  --arcade-raised: var(--bg-2, #101922);
+  --arcade-line: var(--border, #1c3038);
+  --arcade-line-strong: var(--border-strong, #31505b);
+  --arcade-text: var(--text-primary, #f1f8fa);
+  --arcade-muted: var(--text-secondary, #b5c7cc);
+  --arcade-dim: var(--text-tertiary, #8fa3aa);
+  --arcade-cyan: var(--accent, #21e6ff);
+  --arcade-magenta: var(--sys-pink, #ff3bbd);
   --arcade-amber: #ffc247;
-  --arcade-green: #4dff88;
+  --arcade-amber-text: var(--sys-yellow, #ffc247);
+  --arcade-green: var(--sys-green, #4dff88);
+  --arcade-green-text: var(--sys-green, #4dff88);
+  --arcade-green-soft: color-mix(in srgb, var(--sys-green, #4dff88) 12%, transparent);
+  --arcade-green-border: color-mix(in srgb, var(--sys-green, #4dff88) 42%, transparent);
+  --arcade-input-bg: var(--bg-0, #070c11);
+  --arcade-disabled: color-mix(in srgb, var(--text-primary, #f1f8fa) 55%, var(--bg-0, #05080c));
   position: relative;
   isolation: isolate;
   min-height: calc(100vh - var(--header-h));
   min-height: calc(100dvh - var(--header-h));
-  overflow: hidden;
+  overflow-x: clip;
   color: var(--arcade-text);
   background: var(--arcade-black);
 }
@@ -585,18 +1434,11 @@ function onCardKeydown(event, rom) {
   inset: 0;
   content: '';
   pointer-events: none;
-  opacity: 0.42;
+  opacity: 0.36;
   background-image:
-    repeating-linear-gradient(
-      to bottom,
-      rgba(255, 255, 255, 0.018) 0,
-      rgba(255, 255, 255, 0.018) 1px,
-      transparent 1px,
-      transparent 4px
-    ),
-    linear-gradient(rgba(33, 230, 255, 0.03) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(33, 230, 255, 0.03) 1px, transparent 1px);
-  background-size: auto, 32px 32px, 32px 32px;
+    linear-gradient(color-mix(in srgb, var(--arcade-cyan) 6%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--arcade-cyan) 6%, transparent) 1px, transparent 1px);
+  background-size: 32px 32px;
 }
 
 .gallery-inner {
@@ -624,7 +1466,7 @@ function onCardKeydown(event, rom) {
   margin-bottom: 4px;
   color: var(--arcade-cyan);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 
@@ -632,10 +1474,8 @@ function onCardKeydown(event, rom) {
   width: 7px;
   height: 7px;
   flex: 0 0 7px;
-  border: 1px solid #a8ffc4;
   border-radius: 50%;
   background: var(--arcade-green);
-  box-shadow: 0 0 8px rgba(77, 255, 136, 0.65);
 }
 
 .page-title {
@@ -646,18 +1486,27 @@ function onCardKeydown(event, rom) {
   line-height: 1.15;
 }
 
+.gallery-subtitle {
+  margin: 6px 0 0;
+  min-height: 20px;
+  color: var(--arcade-muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 .gallery-count {
   display: flex;
   align-items: baseline;
   gap: 6px;
+  min-height: 20px;
   margin: 5px 0 0;
   color: var(--arcade-dim);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .gallery-count strong {
-  color: var(--arcade-amber);
+  color: var(--arcade-amber-text);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
@@ -675,25 +1524,25 @@ function onCardKeydown(event, rom) {
   align-items: center;
   gap: 9px;
   width: min(380px, 40vw);
-  height: 38px;
+  min-height: 40px;
   padding: 0 11px;
   color: var(--arcade-dim);
-  background: #070c11;
+  background: var(--arcade-input-bg);
   border: 1px solid var(--arcade-line-strong);
-  border-radius: 4px;
+  border-radius: 6px;
   transition: border-color var(--t-fast), box-shadow var(--t-fast);
 }
 
 .search-box:focus-within {
   color: var(--arcade-cyan);
   border-color: var(--arcade-cyan);
-  box-shadow: 0 0 0 3px rgba(33, 230, 255, 0.14);
+  box-shadow: 0 0 0 3px var(--accent-ring, rgba(33, 230, 255, 0.16));
 }
 
 .search-box input {
   width: 100%;
   min-width: 0;
-  height: 100%;
+  min-height: 38px;
   padding: 0;
   color: var(--arcade-text);
   background: transparent;
@@ -706,37 +1555,39 @@ function onCardKeydown(event, rom) {
 .search-box input::placeholder { color: var(--arcade-dim); }
 
 .library-action,
-.clear-filters {
+.clear-filters,
+.advanced-toggle,
+.load-more-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 36px;
-  padding: 0 12px;
+  min-height: 38px;
+  padding: 0 14px;
   color: #191004;
   background: var(--arcade-amber);
-  border: 1px solid #ffe09a;
-  border-radius: 4px;
+  border: 1px solid #d97706;
+  border-radius: 6px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 750;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition: background var(--t-fast), box-shadow var(--t-fast), transform var(--t-fast);
+  transition: background var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast);
 }
 
-.library-action:hover,
-.clear-filters:hover {
+.library-action:hover {
   color: #191004;
   background: #ffd371;
-  box-shadow: 0 0 18px rgba(255, 194, 71, 0.18);
 }
 
 .library-action:focus-visible,
-.clear-filters:focus-visible {
+.clear-filters:focus-visible,
+.advanced-toggle:focus-visible,
+.load-more-btn:focus-visible {
   outline: 2px solid var(--arcade-cyan);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 .library-tabs {
@@ -756,99 +1607,135 @@ function onCardKeydown(event, rom) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 42px;
-  padding: 0 13px;
+  min-height: 44px;
+  padding: 0 14px;
   color: var(--arcade-muted);
   background: transparent;
   border: 0;
   border-bottom: 2px solid transparent;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 550;
   white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
 .library-tab:hover:not(:disabled) { color: var(--arcade-text); }
-.library-tab:disabled { color: #465860; cursor: not-allowed; }
+.library-tab:disabled { color: var(--arcade-disabled); cursor: not-allowed; }
 .library-tab.active {
   color: var(--arcade-cyan);
   border-bottom-color: var(--arcade-cyan);
-  text-shadow: 0 0 12px rgba(33, 230, 255, 0.28);
+  font-weight: 700;
 }
 .library-tab:focus-visible {
   outline: 2px solid var(--arcade-cyan);
   outline-offset: -3px;
 }
 .library-tab span {
-  min-width: 20px;
-  padding: 1px 5px;
-  color: var(--arcade-dim);
+  min-width: 22px;
+  padding: 1px 6px;
+  color: var(--arcade-muted);
   background: var(--arcade-raised);
   border: 1px solid var(--arcade-line);
-  border-radius: 3px;
+  border-radius: 4px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
-.favorite-tab svg { color: var(--arcade-amber); }
+.favorite-tab svg { color: var(--arcade-amber-text); }
 
 .filter-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: end;
   gap: 10px;
-  padding: 12px 0 16px;
+  padding: 12px 0 14px;
+}
+
+.advanced-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+  padding: 12px;
+  background: var(--arcade-panel);
+  border: 1px solid var(--arcade-line);
+  border-radius: 6px;
+}
+
+.filter-note {
+  margin: 0;
+  align-self: center;
+  color: var(--arcade-dim);
+  font-size: 12px;
 }
 
 .filter-control {
   display: grid;
   gap: 4px;
-  min-width: 150px;
+  min-width: 156px;
   color: var(--arcade-dim);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .filter-control select {
   width: 100%;
-  height: 34px;
-  padding: 0 28px 0 9px;
+  min-height: 38px;
+  padding: 0 28px 0 10px;
   overflow: hidden;
   color: var(--arcade-text);
-  background: #080d12;
-  border: 1px solid var(--arcade-line);
-  border-radius: 4px;
+  background: var(--arcade-input-bg);
+  border: 1px solid var(--arcade-line-strong);
+  border-radius: 6px;
   outline: 0;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13px;
   text-overflow: ellipsis;
 }
 
 .filter-control select:focus-visible {
   border-color: var(--arcade-cyan);
-  box-shadow: 0 0 0 3px rgba(33, 230, 255, 0.14);
+  box-shadow: 0 0 0 3px var(--accent-ring, rgba(33, 230, 255, 0.16));
 }
 
-.clear-filters {
-  min-height: 34px;
-  color: var(--arcade-muted);
-  background: transparent;
+.clear-filters,
+.advanced-toggle,
+.load-more-btn {
+  color: var(--arcade-text);
+  background: var(--arcade-panel);
   border-color: var(--arcade-line-strong);
   font-weight: 650;
 }
 
-.clear-filters:hover {
-  color: var(--arcade-text);
+.clear-filters:hover,
+.advanced-toggle:hover,
+.load-more-btn:hover:not(:disabled) {
   background: var(--arcade-raised);
-  box-shadow: none;
+  border-color: var(--arcade-cyan);
+}
+
+.advanced-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--arcade-cyan);
+  color: var(--avatar-text, #05080c);
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .game-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 16px;
   align-items: stretch;
 }
 
@@ -859,13 +1746,11 @@ function onCardKeydown(event, rom) {
   color: var(--arcade-text);
   background: var(--arcade-panel);
   border: 1px solid var(--arcade-line);
-  border-radius: 6px;
+  border-radius: 8px;
   outline: 0;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14);
   cursor: pointer;
   contain: layout paint style;
-  content-visibility: auto;
-  contain-intrinsic-size: 0 330px;
   transition: transform var(--t-fast) var(--ease-out), border-color var(--t-fast), box-shadow var(--t-fast);
 }
 
@@ -876,7 +1761,7 @@ function onCardKeydown(event, rom) {
   content: '';
   pointer-events: none;
   background: var(--arcade-cyan);
-  opacity: 0.62;
+  opacity: 0.72;
 }
 .game-card:nth-child(3n)::after { background: var(--arcade-magenta); }
 .game-card:nth-child(5n)::after { background: var(--arcade-amber); }
@@ -884,7 +1769,7 @@ function onCardKeydown(event, rom) {
 .game-card:hover {
   z-index: 1;
   border-color: var(--arcade-line-strong);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32), 0 0 20px rgba(33, 230, 255, 0.06);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.22);
   transform: translateY(-2px);
 }
 
@@ -893,7 +1778,6 @@ function onCardKeydown(event, rom) {
   border-color: var(--arcade-cyan);
   outline: 2px solid var(--arcade-cyan);
   outline-offset: 3px;
-  box-shadow: 0 0 0 1px #05080c, 0 0 24px rgba(33, 230, 255, 0.22);
 }
 
 .thumbnail-frame {
@@ -903,7 +1787,7 @@ function onCardKeydown(event, rom) {
   aspect-ratio: 4 / 3;
   overflow: hidden;
   place-items: center;
-  background: #020406;
+  background: var(--bg-2, #070c11);
   border-bottom: 1px solid var(--arcade-line);
 }
 
@@ -920,131 +1804,115 @@ function onCardKeydown(event, rom) {
   inset: 0;
   display: grid;
   place-content: center;
-  gap: 7px;
+  gap: 6px;
   color: var(--arcade-cyan);
-  background-color: #070c11;
-  background-image: repeating-linear-gradient(
-    to bottom,
-    transparent 0,
-    transparent 5px,
-    rgba(33, 230, 255, 0.055) 5px,
-    rgba(33, 230, 255, 0.055) 6px
-  );
+  background: var(--arcade-raised);
   text-align: center;
 }
 .thumbnail-fallback span {
   font-family: var(--font-mono);
-  font-size: 34px;
+  font-size: 36px;
   font-weight: 800;
   line-height: 1;
-  text-shadow: 0 0 14px rgba(33, 230, 255, 0.32);
 }
 .thumbnail-fallback small {
   color: var(--arcade-dim);
-  font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .thumbnail-evidence {
   position: absolute;
   z-index: 2;
-  bottom: 7px;
-  left: 7px;
-  max-width: calc(100% - 92px);
-  padding: 3px 6px;
+  bottom: 8px;
+  left: 8px;
+  max-width: calc(100% - 96px);
+  padding: 2px 7px;
   overflow: hidden;
-  color: var(--arcade-green);
-  background: rgba(2, 4, 6, 0.9);
+  color: #4dff88;
+  background: rgba(5, 8, 12, 0.88);
   border: 1px solid rgba(77, 255, 136, 0.5);
-  border-radius: 2px;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1.2;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.evidence-alias { color: var(--arcade-cyan); border-color: rgba(33, 230, 255, 0.52); }
-.evidence-reference { color: var(--arcade-amber); border-color: rgba(255, 194, 71, 0.58); }
-.evidence-placeholder,
-.evidence-missing,
-.evidence-unknown { color: var(--arcade-muted); border-color: rgba(154, 175, 181, 0.4); }
+.evidence-alias { color: #67e8f9; border-color: rgba(103, 232, 249, 0.55); }
+.evidence-reference { color: #fcd34d; border-color: rgba(252, 211, 77, 0.6); }
+.evidence-placeholder { color: #cbd5e1; border-color: rgba(203, 213, 225, 0.45); }
 
 .favorite-button {
   position: absolute;
   z-index: 3;
-  top: 8px;
-  right: 8px;
+  top: 6px;
+  right: 6px;
   display: inline-grid;
-  width: 31px;
-  height: 31px;
+  width: 36px;
+  height: 36px;
   padding: 0;
-  color: #d4e1e4;
-  background: rgba(2, 4, 6, 0.88);
-  border: 1px solid var(--arcade-line-strong);
-  border-radius: 4px;
+  color: #f1f5f9;
+  background: rgba(5, 8, 12, 0.84);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 6px;
   place-items: center;
   cursor: pointer;
   transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast);
 }
 .favorite-button:hover,
 .favorite-button:focus-visible {
-  color: var(--arcade-amber);
-  background: #10171d;
-  border-color: var(--arcade-amber);
+  color: #fcd34d;
+  border-color: #fcd34d;
   outline: 0;
 }
-.favorite-button:focus-visible { box-shadow: 0 0 0 3px rgba(255, 194, 71, 0.2); }
-.favorite-button.active { color: var(--arcade-amber); border-color: rgba(255, 194, 71, 0.7); }
+.favorite-button:focus-visible { box-shadow: 0 0 0 3px rgba(252, 211, 77, 0.3); }
+.favorite-button.active { color: #fcd34d; border-color: rgba(252, 211, 77, 0.78); }
+.favorite-button:disabled { opacity: 0.65; cursor: wait; }
 
 .coop-quick-button {
   position: absolute;
   z-index: 3;
-  right: 7px;
-  bottom: 7px;
+  right: 8px;
+  bottom: 8px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
-  color: #d6fbff;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  color: #e0f7ff;
   background: rgba(5, 12, 18, 0.9);
-  border: 1px solid rgba(33, 230, 255, 0.45);
-  border-radius: 3px;
+  border: 1px solid rgba(33, 230, 255, 0.55);
+  border-radius: 6px;
   font-family: inherit;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
   cursor: pointer;
-  opacity: 0.9;
-  transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast), opacity var(--t-fast);
-}
-.game-card:hover .coop-quick-button,
-.coop-quick-button:focus-visible {
-  opacity: 1;
+  transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast);
 }
 .coop-quick-button:hover:not(:disabled),
 .coop-quick-button:focus-visible {
   color: #03151a;
-  background: var(--arcade-cyan);
+  background: #21e6ff;
   border-color: #9ff3ff;
   outline: 0;
 }
 .coop-quick-button:disabled {
-  opacity: 0.6;
+  opacity: 0.65;
   cursor: wait;
 }
 
 .game-card-body {
   display: grid;
-  gap: 11px;
+  gap: 10px;
   min-width: 0;
-  padding: 11px 12px 12px;
+  padding: 12px;
 }
 
 .game-card-heading {
   display: grid;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -1054,9 +1922,9 @@ function onCardKeydown(event, rom) {
   margin: 0;
   overflow: hidden;
   color: var(--arcade-text);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 720;
-  line-height: 1.35;
+  line-height: 1.3;
   text-overflow: ellipsis;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -1064,87 +1932,107 @@ function onCardKeydown(event, rom) {
 
 .game-title-en {
   display: -webkit-box;
-  min-height: 30px;
-  margin: 2px 0 0;
+  min-height: 18px;
+  margin: 0;
   overflow: hidden;
-  color: var(--arcade-muted);
+  color: var(--arcade-dim);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
-  line-height: 1.45;
-  opacity: 0.58;
+  line-height: 1.35;
   text-overflow: ellipsis;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
 }
 
 .variant-badges {
   display: flex;
-  min-height: 19px;
+  flex-wrap: wrap;
   gap: 5px;
-  overflow: hidden;
+  margin-top: 2px;
 }
 
 .variant-badge {
   display: inline-flex;
   align-items: center;
-  height: 19px;
-  padding: 0 6px;
-  color: var(--arcade-green);
-  background: rgba(77, 255, 136, 0.07);
-  border: 1px solid rgba(77, 255, 136, 0.3);
-  border-radius: 2px;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 800;
+  min-height: 20px;
+  padding: 0 7px;
+  color: var(--arcade-green-text);
+  background: color-mix(in srgb, var(--arcade-green) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--arcade-green) 36%, transparent);
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
   white-space: nowrap;
 }
-.variant-hack { color: var(--arcade-magenta); background: rgba(255, 59, 189, 0.07); border-color: rgba(255, 59, 189, 0.38); }
-.variant-bootleg { color: var(--arcade-amber); background: rgba(255, 194, 71, 0.07); border-color: rgba(255, 194, 71, 0.38); }
-.variant-clone { color: var(--arcade-cyan); background: rgba(33, 230, 255, 0.07); border-color: rgba(33, 230, 255, 0.35); }
-.variant-unknown { color: var(--arcade-muted); background: rgba(154, 175, 181, 0.06); border-color: rgba(154, 175, 181, 0.3); }
-.variant-experimental { color: var(--arcade-amber); background: rgba(255, 194, 71, 0.07); border-color: rgba(255, 194, 71, 0.38); }
+.variant-hack {
+  color: var(--arcade-magenta);
+  background: color-mix(in srgb, var(--arcade-magenta) 10%, transparent);
+  border-color: color-mix(in srgb, var(--arcade-magenta) 40%, transparent);
+}
+.variant-bootleg,
+.variant-experimental {
+  color: var(--arcade-amber-text);
+  background: color-mix(in srgb, var(--arcade-amber) 12%, transparent);
+  border-color: color-mix(in srgb, var(--arcade-amber-text) 40%, transparent);
+}
+.variant-clone {
+  color: var(--arcade-cyan);
+  background: color-mix(in srgb, var(--arcade-cyan) 10%, transparent);
+  border-color: color-mix(in srgb, var(--arcade-cyan) 38%, transparent);
+}
 
 .game-metadata {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 8px 10px;
+  gap: 6px 10px;
   min-width: 0;
   margin: 0;
-  padding-top: 10px;
+  padding-top: 9px;
   border-top: 1px solid var(--arcade-line);
 }
 .game-metadata div { min-width: 0; }
 .game-metadata dt {
-  margin: 0 0 2px;
+  margin: 0 0 1px;
   color: var(--arcade-dim);
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 700;
-  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 600;
 }
 .game-metadata dd {
   min-width: 0;
   margin: 0;
   overflow: hidden;
   color: var(--arcade-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.game-set { color: var(--arcade-cyan) !important; }
 
 .game-card-skeleton { cursor: default; }
 .game-card-skeleton::after { display: none; }
 .game-card-skeleton .thumbnail-frame { border-radius: 0; }
+.gallery-page .skeleton {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--arcade-text) 9%, var(--arcade-panel)) 25%,
+    color-mix(in srgb, var(--arcade-text) 18%, var(--arcade-panel)) 50%,
+    color-mix(in srgb, var(--arcade-text) 9%, var(--arcade-panel)) 75%
+  );
+  background-size: 200% 100%;
+  animation: gallery-shimmer 1.35s ease-in-out infinite;
+  border-radius: 4px;
+}
+@keyframes gallery-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
 .skeleton-lines {
   display: grid;
   gap: 8px;
   padding: 13px 12px 16px;
 }
-.skeleton-lines span { display: block; height: 10px; }
+.skeleton-lines span { display: block; height: 12px; }
 .skeleton-lines span:nth-child(1) { width: 78%; }
 .skeleton-lines span:nth-child(2) { width: 52%; }
 .skeleton-lines span:nth-child(3) { width: 66%; }
@@ -1152,15 +2040,43 @@ function onCardKeydown(event, rom) {
 .gallery-empty {
   display: grid;
   min-height: 260px;
+  padding: 32px 16px;
   place-content: center;
   justify-items: center;
-  gap: 9px;
+  gap: 10px;
   border-top: 1px solid var(--arcade-line);
   border-bottom: 1px solid var(--arcade-line);
   text-align: center;
 }
-.gallery-empty h2 { margin: 0; font-size: 16px; }
-.empty-code { color: var(--arcade-magenta); font-family: var(--font-mono); font-size: 10px; font-weight: 800; }
+.gallery-empty h2 { margin: 0; font-size: 18px; color: var(--arcade-text); }
+.empty-desc { margin: 0; font-size: 13px; color: var(--arcade-muted); }
+.empty-code { color: var(--arcade-magenta); font-family: var(--font-mono); font-size: 12px; font-weight: 800; }
+.empty-code--error { color: var(--arcade-amber-text); }
+
+.load-more-bar {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 24px 0 8px;
+}
+.load-more-btn {
+  min-height: 44px;
+  padding: 0 24px;
+}
+.load-more-btn:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+.load-more-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 0;
+  color: var(--arcade-amber-text);
+  font-size: 13px;
+}
 
 @media (max-width: 900px) {
   .gallery-head { align-items: stretch; flex-direction: column; gap: 14px; }
@@ -1168,28 +2084,53 @@ function onCardKeydown(event, rom) {
   .search-box { width: 100%; }
 }
 
+@media (max-width: 768px), (pointer: coarse) {
+  .search-box input,
+  .filter-control select {
+    font-size: 16px;
+  }
+  .search-box,
+  .library-action,
+  .clear-filters,
+  .advanced-toggle,
+  .filter-control select,
+  .favorite-button,
+  .coop-quick-button {
+    min-height: 44px;
+  }
+  .favorite-button {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 @media (max-width: 600px) {
   .gallery-inner { padding: 0 12px 48px; }
   .gallery-head { padding-top: 18px; }
   .page-title { font-size: 24px; }
   .gallery-head-actions {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
     gap: 8px;
   }
-  .search-box { grid-column: 1 / -1; max-width: none; }
-  .library-tab { height: 40px; padding: 0 11px; }
+  .search-box { width: 100%; max-width: none; }
+  .library-tab { padding: 0 11px; }
   .filter-bar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .advanced-filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .filter-control { min-width: 0; }
-  .clear-filters { grid-column: 1 / -1; width: max-content; }
+  .advanced-toggle,
+  .clear-filters { width: 100%; }
   .game-grid { grid-template-columns: 1fr; gap: 12px; }
-  .game-card { contain-intrinsic-size: 0 420px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .game-card,
   .library-action,
-  .clear-filters { transition: none; }
+  .clear-filters,
+  .advanced-toggle,
+  .load-more-btn { transition: none; }
   .game-card:hover { transform: none; }
+  .gallery-page .skeleton { animation: none; }
 }
 </style>

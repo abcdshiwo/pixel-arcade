@@ -1,5 +1,3 @@
-import { ARCADE_TITLE_BY_KEY } from '../data/arcade-title-catalog.js'
-
 function text(value) {
   return typeof value === 'string' ? value.trim() : ''
 }
@@ -14,18 +12,28 @@ export function arcadeTitleKey(rom = {}) {
   return core && setName ? `${core}:${setName}` : null
 }
 
+/**
+ * Resolve display titles from backend `localizedTitle: { zh, en } | null`
+ * without shipping any static frontend catalog.
+ */
 export function getArcadeTitle(rom = {}) {
   const key = arcadeTitleKey(rom)
-  const catalog = key ? ARCADE_TITLE_BY_KEY.get(key) : null
+  const loc = rom?.localizedTitle && typeof rom.localizedTitle === 'object'
+    ? rom.localizedTitle
+    : null
   const serverTitle = text(rom.title || rom.name)
   const originalTitle = text(rom.originalTitle)
-  const titleZh = catalog?.titleZh || serverTitle || originalTitle || '未命名游戏'
-  const titleEn = catalog?.titleEn || originalTitle || serverTitle
+  const localizedZh = text(loc?.zh)
+  const localizedEn = text(loc?.en)
+
+  const titleZh = localizedZh || serverTitle || originalTitle || '未命名游戏'
+  const titleEn = localizedEn || originalTitle || serverTitle
   const aliases = unique([
-    ...(catalog?.aliases || []),
     serverTitle,
     originalTitle,
     rom.titleAlias,
+    localizedZh,
+    localizedEn,
   ])
 
   return {
@@ -34,9 +42,9 @@ export function getArcadeTitle(rom = {}) {
     titleEn,
     aliases,
     showEnglish: Boolean(titleEn && titleEn !== titleZh),
-    familyRootSetName: catalog?.familyRootSetName || null,
-    datParentSetName: catalog?.datParentSetName || rom.datParentSetName || null,
-    relationKind: catalog?.relationKind || rom.variantKind || null,
+    familyRootSetName: text(rom.familyRootSetName) || null,
+    datParentSetName: text(rom.datParentSetName) || null,
+    relationKind: text(rom.variantKind) || null,
   }
 }
 

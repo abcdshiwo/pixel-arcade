@@ -16,11 +16,16 @@ const harness = vi.hoisted(() => {
     configurable: true,
     value: storage,
   })
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: storage,
+  })
 
   return {
     api: {
       romsPublic: vi.fn(),
       romsMine: vi.fn(),
+      romsFavorites: vi.fn(),
       romVersions: vi.fn(),
       romFavorite: vi.fn(),
       romUnfavorite: vi.fn(),
@@ -38,7 +43,7 @@ const harness = vi.hoisted(() => {
     settings: null,
     route: null,
     routerPush: vi.fn(),
-    routerReplace: vi.fn(),
+    routerReplace: vi.fn(() => Promise.resolve()),
     input: null,
     resolveBuildArtifacts: vi.fn(),
     signal: null,
@@ -185,8 +190,9 @@ beforeEach(() => {
     handleAnswer: vi.fn(async () => {}),
     handleIce: vi.fn(async () => {}),
   }
-  harness.api.romsPublic.mockResolvedValue({ roms: [] })
+  harness.api.romsPublic.mockResolvedValue({ roms: [], total: 0, page: 1, limit: 24, hasMore: false })
   harness.api.romsMine.mockResolvedValue({ roms: [] })
+  harness.api.romsFavorites.mockResolvedValue({ roms: [], total: 0, page: 1, limit: 1, hasMore: false })
   harness.api.roomsPublic.mockResolvedValue({ rooms: [] })
   harness.api.roomsMine.mockResolvedValue({ rooms: [] })
 })
@@ -196,7 +202,7 @@ afterEach(() => {
 })
 
 describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Room Co-op', () => {
-  test('LobbyHeroBanner renders vacant 2P pills, navigates via room code input, and triggers quick-match', async () => {
+  test('LobbyHeroBanner renders vacant 2P pills, navigates via room code input, and handles quick-match codes + handoff', async () => {
     harness.api.roomsPublic.mockResolvedValue({
       rooms: [
         {
@@ -204,6 +210,7 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
           code: 'AB23CD',
           name: '周末双打',
           romTitle: "The King of Fighters '97 (NGM-2320)",
+          localizedTitle: { zh: '拳皇 97', en: "The King of Fighters '97 (NGM-2320)" },
           romSetName: 'kof97',
           romPlatform: 'arcade',
           coreName: 'fbneo',
@@ -253,19 +260,74 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
     await wrapper.get('form.lobby-code-form').trigger('submit')
     expect(harness.routerPush).toHaveBeenLastCalledWith('/join/AB23CD')
 
-    // Quick-match button calls roomQuickMatch and navigates to /join/:code
-    harness.api.roomQuickMatch.mockResolvedValueOnce({ room: { code: 'QM7788' } })
+    // Quick-match button calls roomQuickMatch, stores ticket & reserveToken in sessionStorage, navigates to /join/:code
+    harness.api.roomQuickMatch.mockResolvedValueOnce({
+      room: { code: 'QM7788' },
+      ticket: 'hmac-ticket-123',
+      reserveToken: 'resv-456',
+    })
     await wrapper.get('[data-testid="lobby-quick-match-btn"]').trigger('click')
     await flushPromises()
     expect(harness.api.roomQuickMatch).toHaveBeenCalledTimes(1)
+    expect(harness.storage.getItem('room:QM7788:ticket')).toBe('hmac-ticket-123')
+    expect(harness.storage.getItem('room:QM7788:reserveToken')).toBe('resv-456')
     expect(harness.routerPush).toHaveBeenLastCalledWith('/join/QM7788')
 
-    // Quick-match empty/404 displays friendly hint
-    const notFound = Object.assign(new Error('No room'), { status: 404 })
-    harness.api.roomQuickMatch.mockRejectedValueOnce(notFound)
+    // Quick-match no_vacant_room displays friendly hint
+    const noRoom = Object.assign(new Error('暂无空位公开房间'), { status: 404, code: 'no_vacant_room' })
+    harness.api.roomQuickMatch.mockRejectedValueOnce(noRoom)
     await wrapper.get('[data-testid="lobby-quick-match-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('暂无空位公开房，去选款游戏开一间吧')
+
+    // Rate limited error shows distinct message instead of "no vacant room"
+    const rateErr = Object.assign(new Error('请求过于频繁'), { status: 429, code: 'rate_limited' })
+    harness.api.roomQuickMatch.mockRejectedValueOnce(rateErr)
+    await wrapper.get('[data-testid="lobby-quick-match-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('操作太频繁')
+  })
+
+  test('LobbyHeroBanner shows retryable error on load failure and pauses polling when tab is hidden', async () => {
+    vi.useFakeTimers()
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    let currentVis = 'visible'
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => currentVis,
+    })
+
+    try {
+      harness.api.roomsPublic.mockRejectedValueOnce(
+        Object.assign(new Error('网络连接失败'), { code: 'network_error', status: 0 }),
+      )
+      const wrapper = track(mount(LobbyHeroBanner, { global: { stubs: { RouterLink: RouterLinkStub } } }))
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="lobby-load-error"]').exists()).toBe(true)
+
+      harness.api.roomsPublic.mockResolvedValue({ rooms: [] })
+      await wrapper.get('[data-testid="lobby-retry-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="lobby-load-error"]').exists()).toBe(false)
+
+      // Hide tab -> no polling calls over 65s
+      const callsBeforeHidden = harness.api.roomsPublic.mock.calls.length
+      currentVis = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      vi.advanceTimersByTime(65_000)
+      await flushPromises()
+      expect(harness.api.roomsPublic.mock.calls.length).toBe(callsBeforeHidden)
+
+      // Show tab again -> triggers immediate refresh
+      currentVis = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(harness.api.roomsPublic.mock.calls.length).toBe(callsBeforeHidden + 1)
+    } finally {
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis)
+      vi.useRealTimers()
+    }
   })
 
   test('Gallery renders LobbyHeroBanner and supports 1-click card quick co-op room creation', async () => {
@@ -281,6 +343,11 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
           isPublic: true,
         },
       ],
+      total: 1,
+      page: 1,
+      limit: 24,
+      hasMore: false,
+      facets: { platforms: [{ id: 'arcade', count: 1 }], cores: [{ name: 'fbneo', count: 1 }] },
     })
     harness.api.roomCreate.mockResolvedValue({
       id: 99,

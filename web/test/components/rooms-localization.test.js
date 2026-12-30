@@ -63,7 +63,11 @@ beforeEach(() => {
 
 describe('Rooms bilingual arcade titles', () => {
   test('renders Chinese and exact English names under a room game title', async () => {
-    harness.api.roomsPublic.mockResolvedValue({ rooms: [room()] })
+    harness.api.roomsPublic.mockResolvedValue({
+      rooms: [room({
+        localizedTitle: { zh: '拳皇 97（NGM-2320）', en: "The King of Fighters '97 (NGM-2320)" },
+      })],
+    })
     const wrapper = mountRooms()
     await flushPromises()
 
@@ -86,6 +90,7 @@ describe('Rooms bilingual arcade titles', () => {
       romSetName: undefined,
       romSetNameNormalized: 'kof97',
       romOriginalTitle: "The King of Fighters '97 (NGM-2320)",
+      romLocalizedTitle: { zh: '拳皇 97（NGM-2320）', en: "The King of Fighters '97 (NGM-2320)" },
     })] })
     const wrapper = mountRooms()
     await flushPromises()
