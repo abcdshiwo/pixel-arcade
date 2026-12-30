@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use http::HeaderMap;
 use moka::future::Cache;
 use pa_netplay::RoomHub;
 use pa_storage::{BlobStore, StorageError};
@@ -42,6 +44,7 @@ pub struct AppStateInner {
     pub room_close_channels: DashMap<String, tokio::sync::broadcast::Sender<()>>,
     pub auth_limiter: KeyedRateLimiter,
     pub upload_limiter: KeyedRateLimiter,
+    pub download_limiter: KeyedRateLimiter,
     pub session_cache: Cache<String, CachedSession>,
     pub dirty_sessions: DashMap<i64, DateTime<Utc>>,
     pub settings_cache: Cache<&'static str, HashMap<String, String>>,
@@ -52,6 +55,7 @@ impl AppState {
     pub fn new(config: ServerConfig, pool: PgPool, blob_store: Arc<dyn BlobStore>) -> Self {
         let auth_limiter = KeyedRateLimiter::new(config.rate_limit_auth_per_min);
         let upload_limiter = KeyedRateLimiter::new(config.rate_limit_upload_per_min);
+        let download_limiter = KeyedRateLimiter::new(config.rate_limit_download_per_min);
         let session_cache = Cache::builder()
             .max_capacity(50_000)
             .time_to_live(Duration::from_secs(60))
@@ -70,6 +74,7 @@ impl AppState {
                 room_close_channels: DashMap::new(),
                 auth_limiter,
                 upload_limiter,
+                download_limiter,
                 session_cache,
                 dirty_sessions: DashMap::new(),
                 settings_cache,
@@ -80,6 +85,19 @@ impl AppState {
 
     pub fn config(&self) -> &ServerConfig {
         &self.inner.config
+    }
+
+    pub fn public_origin(&self, headers: &HeaderMap) -> String {
+        self.inner.config.public_origin(headers)
+    }
+
+    pub fn client_ip(&self, headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
+        crate::cookie::extract_client_ip_with_hops(
+            headers,
+            peer_ip,
+            self.inner.config.trust_proxy_headers,
+            self.inner.config.trusted_proxy_hops,
+        )
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -195,8 +213,8 @@ impl From<StorageError> for AppError {
             StorageError::RangeNotSatisfiable { total_size } => {
                 Self::RangeNotSatisfiable { total_size }
             }
-            StorageError::HashMismatch { expected, actual } => {
-                Self::Conflict(format!("哈希不匹配: expected {expected}, got {actual}"))
+            StorageError::HashMismatch { .. } => {
+                Self::Conflict("文件哈希校验失败，请重新上传".into())
             }
             StorageError::Conflict(msg) => Self::Conflict(msg),
             StorageError::Validation(msg) => Self::BadRequest(msg),

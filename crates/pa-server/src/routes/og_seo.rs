@@ -139,58 +139,8 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-fn is_valid_host_authority(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 255
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']'))
-}
-
 pub fn resolve_origin(state: &AppState, headers: &HeaderMap) -> String {
-    if let Ok(raw_env) = std::env::var("PUBLIC_BASE_URL") {
-        let trimmed = raw_env.trim().trim_end_matches('/');
-        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
-            return trimmed.to_string();
-        }
-    }
-
-    let host_header = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| is_valid_host_authority(h));
-
-    if state.config().trust_proxy_headers {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').next())
-            .map(str::trim)
-            .map(|p| {
-                if p.eq_ignore_ascii_case("https") {
-                    "https"
-                } else {
-                    "http"
-                }
-            })
-            .unwrap_or("http");
-
-        let forwarded_host = headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| raw.split(',').next())
-            .map(str::trim)
-            .filter(|h| is_valid_host_authority(h));
-
-        if let Some(host) = forwarded_host.or(host_header) {
-            return format!("{proto}://{host}");
-        }
-    } else if let Some(host) = host_header {
-        return format!("http://{host}");
-    }
-
-    format!("http://127.0.0.1:{}", state.config().port)
+    state.public_origin(headers)
 }
 
 // ============================================================================

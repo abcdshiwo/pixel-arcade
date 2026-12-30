@@ -184,26 +184,28 @@ pub async fn invalidate_cached_user_state(state: &AppState) {
 }
 
 pub async fn flush_dirty_sessions(state: &AppState) -> AppResult<usize> {
-    if state.inner.dirty_sessions.is_empty() {
-        return Ok(0);
-    }
-    let ids: Vec<i64> = state
+    let snapshot: Vec<(i64, DateTime<Utc>)> = state
         .inner
         .dirty_sessions
         .iter()
-        .map(|entry| *entry.key())
+        .map(|entry| (*entry.key(), *entry.value()))
         .collect();
-    for id in &ids {
-        state.inner.dirty_sessions.remove(id);
-    }
-    if ids.is_empty() {
+    if snapshot.is_empty() {
         return Ok(0);
     }
+    let ids: Vec<i64> = snapshot.iter().map(|(id, _)| *id).collect();
+    // Update DB before clearing entries so transient failures never lose session activity updates.
     sqlx::query("UPDATE sessions SET last_activity_at = NOW() WHERE id = ANY($1)")
         .bind(&ids)
         .execute(state.pool())
         .await
         .map_err(map_sqlx_error)?;
+    for (id, flushed_at) in snapshot {
+        state
+            .inner
+            .dirty_sessions
+            .remove_if(&id, |_, current| *current <= flushed_at);
+    }
     Ok(ids.len())
 }
 
@@ -221,8 +223,12 @@ pub fn spawn_maintenance_tasks(state: AppState) -> tokio::task::JoinHandle<()> {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let _ = flush_dirty_sessions(&state).await;
-            let _ = cleanup_expired_sessions(&state).await;
+            if let Err(err) = flush_dirty_sessions(&state).await {
+                tracing::warn!(error = %err, "failed to flush dirty sessions");
+            }
+            if let Err(err) = cleanup_expired_sessions(&state).await {
+                tracing::warn!(error = %err, "failed to clean up expired sessions");
+            }
             state
                 .inner
                 .auth_limiter
@@ -230,6 +236,10 @@ pub fn spawn_maintenance_tasks(state: AppState) -> tokio::task::JoinHandle<()> {
             state
                 .inner
                 .upload_limiter
+                .prune_idle(Duration::from_secs(600));
+            state
+                .inner
+                .download_limiter
                 .prune_idle(Duration::from_secs(600));
         }
     })

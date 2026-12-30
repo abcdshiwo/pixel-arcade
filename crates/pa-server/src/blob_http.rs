@@ -16,7 +16,7 @@ pub struct ServeBlobOptions<'a> {
     pub extra_headers: Vec<(HeaderName, String)>,
 }
 
-fn etag_matches(if_none_match: &str, quoted_etag: &str) -> bool {
+pub(crate) fn etag_matches(if_none_match: &str, quoted_etag: &str) -> bool {
     let trimmed = if_none_match.trim();
     if trimmed == "*" {
         return true;
@@ -40,18 +40,17 @@ pub async fn serve_blob_asset(
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok()),
         quoted_etag.as_deref(),
-    ) {
-        if etag_matches(inm, etag) {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::NOT_MODIFIED;
-            insert_header(resp.headers_mut(), header::ETAG, etag);
-            insert_header(
-                resp.headers_mut(),
-                header::CACHE_CONTROL,
-                opts.cache_control,
-            );
-            return Ok(resp);
-        }
+    ) && etag_matches(inm, etag)
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        insert_header(resp.headers_mut(), header::ETAG, etag);
+        insert_header(
+            resp.headers_mut(),
+            header::CACHE_CONTROL,
+            opts.cache_control,
+        );
+        return Ok(resp);
     }
 
     if let Some(redirect_url) = blob_store

@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use crate::auth;
 use crate::blob_http::{ServeBlobOptions, serve_blob_asset};
 use crate::cookie::{
-    SESSION_TTL_SECS, extract_client_ip, format_clear_session_cookie, format_set_session_cookie,
-    should_use_secure_cookie,
+    SESSION_TTL_SECS, extract_client_ip_with_hops, format_clear_session_cookie,
+    format_set_session_cookie, should_use_secure_cookie_with_hops,
 };
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
@@ -97,7 +97,12 @@ fn check_auth_rate_limit(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> AppResult<String> {
-    let ip = extract_client_ip(headers, peer_ip, state.config().trust_proxy_headers);
+    let ip = extract_client_ip_with_hops(
+        headers,
+        peer_ip,
+        state.config().trust_proxy_headers,
+        state.config().trusted_proxy_hops,
+    );
     if let Err(retry_after_secs) = state.inner.auth_limiter.check(&ip) {
         return Err(AppError::RateLimited { retry_after_secs });
     }
@@ -261,11 +266,12 @@ async fn register_handler(
         .and_then(|v| v.to_str().ok());
     let (token, _) = auth::create_session(&state, &auth_user, Some(&ip), user_agent).await?;
 
-    let secure = should_use_secure_cookie(
+    let secure = should_use_secure_cookie_with_hops(
         &headers,
         meta.scheme_is_https,
         state.config().cookie_secure,
         state.config().trust_proxy_headers,
+        state.config().trusted_proxy_hops,
     );
     let cookie_val = format_set_session_cookie(&token, SESSION_TTL_SECS, secure);
 
@@ -339,11 +345,12 @@ async fn login_handler(
         .and_then(|v| v.to_str().ok());
     let (token, _) = auth::create_session(&state, &auth_user, Some(&ip), user_agent).await?;
 
-    let secure = should_use_secure_cookie(
+    let secure = should_use_secure_cookie_with_hops(
         &headers,
         meta.scheme_is_https,
         state.config().cookie_secure,
         state.config().trust_proxy_headers,
+        state.config().trusted_proxy_hops,
     );
     let cookie_val = format_set_session_cookie(&token, SESSION_TTL_SECS, secure);
 
@@ -370,11 +377,12 @@ async fn logout_handler(
 ) -> AppResult<Response> {
     auth::destroy_session_by_headers(&state, &headers).await?;
 
-    let secure = should_use_secure_cookie(
+    let secure = should_use_secure_cookie_with_hops(
         &headers,
         meta.scheme_is_https,
         state.config().cookie_secure,
         state.config().trust_proxy_headers,
+        state.config().trusted_proxy_hops,
     );
     let clear_cookie = format_clear_session_cookie(secure);
 

@@ -562,7 +562,7 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .client
         .get(format!("{}/", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .expect("GET /");
@@ -599,7 +599,7 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .client
         .get(format!("{}/rooms", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .unwrap()
@@ -618,7 +618,7 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .client
         .get(format!("{}/play/{public_rom_id}", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .unwrap()
@@ -639,7 +639,7 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .client
         .get(format!("{}/join/ab23cd", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .unwrap()
@@ -684,7 +684,7 @@ async fn spa_routes_inject_dynamic_og_twitter_canonical_meta_and_respect_privacy
         .client
         .get(format!("{}/play/{public_rom_id}?room=ab23cd", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .unwrap()
@@ -859,7 +859,7 @@ async fn og_png_endpoints_render_valid_1200x630_cards_with_thumbnails_qr_etag_an
         .client
         .get(format!("{}/api/og/site.png", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .expect("GET /api/og/site.png");
@@ -906,7 +906,7 @@ async fn og_png_endpoints_render_valid_1200x630_cards_with_thumbnails_qr_etag_an
         .client
         .get(format!("{}/api/og/site.png", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .header(header::IF_NONE_MATCH, &site_etag)
         .send()
         .await
@@ -981,7 +981,7 @@ async fn og_png_endpoints_render_valid_1200x630_cards_with_thumbnails_qr_etag_an
         .client
         .get(format!("{}/api/og/room/coop88.png", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "arcade.example.com")
+        .header("Host", "arcade.example.com")
         .send()
         .await
         .expect("GET /api/og/room/coop88.png");
@@ -1145,7 +1145,7 @@ async fn robots_txt_and_sitemap_xml_expose_public_roms_and_exclude_private_or_de
         .client
         .get(format!("{}/robots.txt", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "play.pixelarcade.test")
+        .header("Host", "play.pixelarcade.test")
         .send()
         .await
         .expect("GET /robots.txt");
@@ -1173,7 +1173,7 @@ async fn robots_txt_and_sitemap_xml_expose_public_roms_and_exclude_private_or_de
         .client
         .get(format!("{}/sitemap.xml", h.base_url))
         .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", "play.pixelarcade.test")
+        .header("Host", "play.pixelarcade.test")
         .send()
         .await
         .expect("GET /sitemap.xml");

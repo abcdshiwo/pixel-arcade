@@ -13,8 +13,8 @@ pub use blob::{
 pub use core_seed::seed_builtin_cores;
 pub use crypto::{VerifyOutcome, hash_password, hash_password_bcrypt_cost, verify_password};
 pub use db::{
-    AssetRow, connect_pool, count_asset_references, ensure_asset_record, ensure_initial_admin,
-    run_migrations,
+    AssetRow, connect_pool, connect_pool_with_statement_timeout, count_asset_references,
+    ensure_asset_record, ensure_initial_admin, run_migrations,
 };
 pub use error::StorageError;
 pub use s3_sigv4::{

@@ -18,12 +18,11 @@ pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
             let Some((name, raw_value)) = trimmed.split_once('=') else {
                 continue;
             };
-            if name == SESSION_COOKIE_NAME {
-                if let Ok(decoded) = percent_decode_str(raw_value).decode_utf8() {
-                    if !decoded.is_empty() {
-                        return Some(decoded.into_owned());
-                    }
-                }
+            if name == SESSION_COOKIE_NAME
+                && let Ok(decoded) = percent_decode_str(raw_value).decode_utf8()
+                && !decoded.is_empty()
+            {
+                return Some(decoded.into_owned());
             }
         }
     }
@@ -36,19 +35,37 @@ pub fn should_use_secure_cookie(
     mode: CookieSecureMode,
     trust_proxy: bool,
 ) -> bool {
+    should_use_secure_cookie_with_hops(headers, scheme_is_https, mode, trust_proxy, 1)
+}
+
+pub fn should_use_secure_cookie_with_hops(
+    headers: &HeaderMap,
+    scheme_is_https: bool,
+    mode: CookieSecureMode,
+    trust_proxy: bool,
+    trusted_proxy_hops: usize,
+) -> bool {
     match mode {
         CookieSecureMode::Always => true,
         CookieSecureMode::Never => false,
         CookieSecureMode::Auto => {
             if trust_proxy {
-                if let Some(first_hop) = headers
-                    .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|raw| raw.split(',').next())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return first_hop.eq_ignore_ascii_case("https");
+                let mut hops = Vec::new();
+                for header_val in headers.get_all("x-forwarded-proto") {
+                    if let Ok(raw) = header_val.to_str() {
+                        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            hops.push(part);
+                        }
+                    }
+                }
+                if let Some(idx) = hops.len().checked_sub(trusted_proxy_hops.max(1)) {
+                    let selected = hops[idx];
+                    if selected.eq_ignore_ascii_case("https") {
+                        return true;
+                    }
+                    if selected.eq_ignore_ascii_case("http") {
+                        return false;
+                    }
                 }
             }
             scheme_is_https
@@ -81,21 +98,41 @@ pub fn extract_client_ip(
     peer_ip: Option<IpAddr>,
     trust_proxy: bool,
 ) -> String {
+    extract_client_ip_with_hops(headers, peer_ip, trust_proxy, 1)
+}
+
+/// Extracts client IP using right-to-left `X-Forwarded-For` indexing at `TRUSTED_PROXY_HOPS`.
+/// Only valid `IpAddr` values are accepted; invalid entries fall back to `peer_ip`.
+pub fn extract_client_ip_with_hops(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    trust_proxy: bool,
+    trusted_proxy_hops: usize,
+) -> String {
     if trust_proxy {
+        let mut xff_parts = Vec::new();
         for header_val in headers.get_all("x-forwarded-for") {
             if let Ok(raw) = header_val.to_str() {
-                if let Some(first_ip) = raw.split(',').map(str::trim).find(|s| !s.is_empty()) {
-                    return first_ip.to_string();
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    xff_parts.push(part);
                 }
             }
         }
-        if let Some(real_ip) = headers
+        if !xff_parts.is_empty() {
+            let hops = trusted_proxy_hops.max(1);
+            if let Some(idx) = xff_parts.len().checked_sub(hops)
+                && let Ok(ip) = xff_parts[idx].parse::<IpAddr>()
+            {
+                return ip.to_string();
+            }
+        } else if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && let Ok(ip) = real_ip.parse::<IpAddr>()
         {
-            return real_ip.to_string();
+            return ip.to_string();
         }
     }
 
@@ -145,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_adaptive_secure_cookie_policy() {
+    fn evaluates_adaptive_secure_cookie_policy_right_to_left() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
 
@@ -163,12 +200,20 @@ mod tests {
             true
         ));
 
-        // Auto + trust_proxy=true checks first hop of x-forwarded-proto
-        assert!(should_use_secure_cookie(
+        // Auto + trust_proxy=true with hops=1 takes rightmost (proxy-appended) hop -> http -> false
+        assert!(!should_use_secure_cookie(
+            &headers,
+            true,
+            CookieSecureMode::Auto,
+            true
+        ));
+        // With hops=2 takes second from right -> https -> true
+        assert!(should_use_secure_cookie_with_hops(
             &headers,
             false,
             CookieSecureMode::Auto,
-            true
+            true,
+            2
         ));
 
         // Auto + trust_proxy=false ignores x-forwarded-proto and uses scheme_is_https
@@ -185,17 +230,17 @@ mod tests {
             false
         ));
 
-        // First hop http followed by https must evaluate to false
-        let mut spoof_headers = HeaderMap::new();
-        spoof_headers.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
-        assert!(!should_use_secure_cookie(
-            &spoof_headers,
-            true,
+        // Client spoofing http followed by proxy appending https -> rightmost is https -> true
+        let mut appended_https = HeaderMap::new();
+        appended_https.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+        assert!(should_use_secure_cookie(
+            &appended_https,
+            false,
             CookieSecureMode::Auto,
             true
         ));
 
-        // Missing x-forwarded-proto with trust_proxy=true falls back to scheme_is_https
+        // Missing x-forwarded-proto falls back to scheme_is_https
         let empty_headers = HeaderMap::new();
         assert!(should_use_secure_cookie(
             &empty_headers,
@@ -232,23 +277,51 @@ mod tests {
     }
 
     #[test]
-    fn extracts_client_ip_respecting_proxy_trust_order() {
+    fn extracts_client_ip_right_to_left_and_rejects_invalid_ips() {
         let peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
-            HeaderValue::from_static(" , 203.0.113.42, 10.0.0.1"),
+            HeaderValue::from_static(" , 198.51.100.99, 203.0.113.42, 10.0.0.1"),
         );
         headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.9"));
 
-        assert_eq!(extract_client_ip(&headers, peer, true), "203.0.113.42");
+        // trust_proxy=false always uses peer IP
         assert_eq!(extract_client_ip(&headers, peer, false), "10.0.0.2");
+        // hops=1 takes rightmost entry (proxy-appended)
+        assert_eq!(
+            extract_client_ip_with_hops(&headers, peer, true, 1),
+            "10.0.0.1"
+        );
+        // hops=2 skips one downstream proxy hop
+        assert_eq!(
+            extract_client_ip_with_hops(&headers, peer, true, 2),
+            "203.0.113.42"
+        );
+        // hops larger than chain length falls back to peer_ip
+        assert_eq!(
+            extract_client_ip_with_hops(&headers, peer, true, 5),
+            "10.0.0.2"
+        );
 
-        // Fallback to x-real-ip when x-forwarded-for has no non-empty hop
+        // Non-IP garbage at target position falls back to peer_ip
+        let mut garbage = HeaderMap::new();
+        garbage.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.10, not-an-ip-at-all"),
+        );
+        assert_eq!(extract_client_ip(&garbage, peer, true), "10.0.0.2");
+
+        // Fallback to valid x-real-ip when x-forwarded-for has no non-empty hop
         let mut real_only = HeaderMap::new();
         real_only.insert("x-forwarded-for", HeaderValue::from_static(" , "));
         real_only.insert("x-real-ip", HeaderValue::from_static(" 198.51.100.9 "));
         assert_eq!(extract_client_ip(&real_only, peer, true), "198.51.100.9");
+
+        // Invalid x-real-ip falls back to peer_ip
+        let mut bad_real = HeaderMap::new();
+        bad_real.insert("x-real-ip", HeaderValue::from_static("spoofed-garbage"));
+        assert_eq!(extract_client_ip(&bad_real, peer, true), "10.0.0.2");
 
         // Fallback to peer_ip (including IPv6) and then "unknown"
         let empty = HeaderMap::new();

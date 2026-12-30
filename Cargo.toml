@@ -21,12 +21,14 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws", "macros"] }
 base64 = "0.22"
 bcrypt = "0.17"
+brotli = "8"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1.4"
 dashmap = "6"
 dotenvy = "0.15"
+flate2 = "1.2"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
