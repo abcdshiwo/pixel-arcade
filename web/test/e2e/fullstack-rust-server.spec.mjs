@@ -535,6 +535,16 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
 
   // 13. Host leaves via real Back button click -> new 3-option dialog
   // 13a. Verify affected friend count, 10-min auto-close, default focus on 取消, and Escape cancels cleanly
+  // Hold animation frames: the focus trap repairs a stolen focus one frame later and would hide the theft
+  await hostPage.evaluate(() => {
+    const original = window.requestAnimationFrame
+    const held = []
+    window.requestAnimationFrame = (callback) => held.push(callback)
+    window.__releaseFrames = () => {
+      window.requestAnimationFrame = original
+      held.forEach((callback) => original.call(window, callback))
+    }
+  })
   await hostPage.locator('[data-testid="back-button"], .player-bar button[aria-label="返回"]').first().click()
   const leaveDialog = hostPage.locator('[data-testid="global-dialog"]')
   await leaveDialog.waitFor({ timeout: 5000 })
@@ -547,6 +557,7 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
     true,
     'Default focus must be on 取消',
   )
+  await hostPage.evaluate(() => window.__releaseFrames())
   await hostPage.keyboard.press('Escape')
   await leaveDialog.waitFor({ state: 'hidden', timeout: 5000 })
   assert.equal(new URL(hostPage.url()).searchParams.get('room'), roomCode, 'Escape keeps host in room')

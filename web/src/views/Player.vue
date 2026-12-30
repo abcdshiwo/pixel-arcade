@@ -461,7 +461,7 @@ import { setNativeGamepadMask } from '../utils/physicalGamepads.js'
 import { useAuth } from '../composables/useAuth.js'
 import { useSettings } from '../composables/useSettings.js'
 import { useRecentPlays } from '../composables/useRecentPlays.js'
-import { useDialog, useToast } from '../composables/useDialog.js'
+import { activeDialog, useDialog, useToast } from '../composables/useDialog.js'
 import { usePlayerLoading, formatPlayerError } from '../composables/usePlayerLoading.js'
 import { safeGetItem, safeSetItem } from '../utils/safeStorage.js'
 import { usePlayerRoom, formatRoomApiError } from '../composables/usePlayerRoom.js'
@@ -1253,7 +1253,8 @@ async function switchVersion(v) {
 // -- Save states (delegated to usePlayerSaves composable) --
 
 function refocusEmulatorCanvas() {
-  if (showInput.value || showShareCard.value) return
+  // The click that opens a dialog also bubbles to the page background; keys must not reach the game.
+  if (activeDialog.value || showInput.value || showShareCard.value) return
   const overlayStillOpen = Boolean(
     showControls.value || showSaves.value || versionMenuOpen.value,
   )
