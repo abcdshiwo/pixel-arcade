@@ -1,6 +1,7 @@
 # ==============================================================================
 # 像素游戏厅 · Pixel Arcade Docker 构建上下文忽略规则
-# 仅保留 Cargo 工作区源码、migrations、web 前端源码以及内置 data/cores 与 data/bios
+# 仅保留 Cargo 工作区源码、migrations、contracts、web 前端源码、许可证文档与 data/cores
+# 注意：专有 BIOS 固件（data/bios）严禁进入构建上下文与镜像层，请改用运行时只读卷挂载
 # ==============================================================================
 
 # Git 与 CI 元数据
@@ -26,14 +27,14 @@ web/dist
 *.log
 *.db*
 
-# 运行时持久化数据目录（保留内置核心 data/cores 与固件 data/bios）
+# 运行时持久化数据与专有 BIOS 目录（仅保留内置核心 data/cores）
 data/*
 !data/cores
 !data/cores/**
-!data/bios
-!data/bios/**
+data/bios
+data/bios/**
 
-# 本地测试集群、编辑器配置与文档/部署模板
+# 本地测试集群、编辑器配置与部署模板
 .pg-test
 .superpowers
 .qa-input
