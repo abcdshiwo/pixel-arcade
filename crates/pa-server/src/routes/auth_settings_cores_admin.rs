@@ -640,6 +640,8 @@ async fn public_settings_handler(State(state): State<AppState>) -> AppResult<Jso
         "defaultUserQuotaBytes": default_quota_num,
         "defaultUserQuotaNote": "默认 2 GiB，设为 0 表示不限",
         "maxUploadBytes": state.config().max_upload_bytes,
+        "maxStateBytes": state.config().max_state_bytes,
+        "maxUserSaveQuotaBytes": state.config().max_user_save_quota_bytes,
     })))
 }
 

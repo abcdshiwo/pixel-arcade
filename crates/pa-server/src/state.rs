@@ -47,6 +47,7 @@ pub struct AppStateInner {
     pub auth_limiter: KeyedRateLimiter,
     pub upload_limiter: KeyedRateLimiter,
     pub download_limiter: KeyedRateLimiter,
+    pub save_limiter: KeyedRateLimiter,
     pub session_cache: Cache<String, CachedSession>,
     pub user_sessions: Arc<DashMap<i64, HashSet<String>>>,
     pub auth_epoch: AtomicU64,
@@ -62,6 +63,7 @@ impl AppState {
         let auth_limiter = KeyedRateLimiter::new(config.rate_limit_auth_per_min);
         let upload_limiter = KeyedRateLimiter::new(config.rate_limit_upload_per_min);
         let download_limiter = KeyedRateLimiter::new(config.rate_limit_download_per_min);
+        let save_limiter = KeyedRateLimiter::new(config.rate_limit_save_per_min);
         let user_sessions: Arc<DashMap<i64, HashSet<String>>> = Arc::new(DashMap::new());
         let user_sessions_for_eviction = user_sessions.clone();
         let session_cache = Cache::builder()
@@ -114,6 +116,7 @@ impl AppState {
                 auth_limiter,
                 upload_limiter,
                 download_limiter,
+                save_limiter,
                 session_cache,
                 user_sessions,
                 auth_epoch: AtomicU64::new(0),

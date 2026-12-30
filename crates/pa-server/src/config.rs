@@ -20,9 +20,11 @@ pub const DEFAULT_TRUSTED_PROXY_HOPS: usize = 1;
 pub const DEFAULT_RATE_LIMIT_AUTH_PER_MIN: u32 = 30;
 pub const DEFAULT_RATE_LIMIT_UPLOAD_PER_MIN: u32 = 60;
 pub const DEFAULT_RATE_LIMIT_DOWNLOAD_PER_MIN: u32 = 120;
+pub const DEFAULT_RATE_LIMIT_SAVE_PER_MIN: u32 = 120;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 536_870_912; // 512 MiB
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 16_777_216; // 16 MiB
+pub const DEFAULT_MAX_USER_SAVE_QUOTA_BYTES: i64 = 536_870_912; // 512 MiB
 pub const DEFAULT_USER_QUOTA_BYTES: i64 = 2 * 1024 * 1024 * 1024; // 2 GiB (0 = unlimited)
 
 pub const MIN_INITIAL_ADMIN_PASSWORD_CHARS: usize = 10;
@@ -106,9 +108,11 @@ pub struct ServerConfig {
     pub rate_limit_auth_per_min: u32,
     pub rate_limit_upload_per_min: u32,
     pub rate_limit_download_per_min: u32,
+    pub rate_limit_save_per_min: u32,
     pub request_timeout_secs: u64,
     pub max_upload_bytes: u64,
     pub max_state_bytes: u64,
+    pub max_user_save_quota_bytes: i64,
     pub default_user_quota_bytes: i64,
     pub registration_enabled_default: bool,
     pub experimental_unverified_enabled: bool,
@@ -245,6 +249,13 @@ impl ServerConfig {
                 .map_err(|_| format!("invalid RATE_LIMIT_DOWNLOAD_PER_MIN: '{v}'"))?,
         };
 
+        let rate_limit_save_per_min = match get_trimmed(map, "RATE_LIMIT_SAVE_PER_MIN") {
+            None => DEFAULT_RATE_LIMIT_SAVE_PER_MIN,
+            Some(v) => v
+                .parse::<u32>()
+                .map_err(|_| format!("invalid RATE_LIMIT_SAVE_PER_MIN: '{v}'"))?,
+        };
+
         let request_timeout_secs = match get_trimmed(map, "REQUEST_TIMEOUT_SECS") {
             None => DEFAULT_REQUEST_TIMEOUT_SECS,
             Some(v) => v
@@ -260,6 +271,19 @@ impl ServerConfig {
                     .map_err(|_| format!("invalid MAX_UPLOAD_BYTES: '{v}'"))?;
                 if parsed == 0 {
                     return Err("MAX_UPLOAD_BYTES must be greater than 0".to_string());
+                }
+                parsed
+            }
+        };
+
+        let max_user_save_quota_bytes = match get_trimmed(map, "MAX_USER_SAVE_QUOTA_BYTES") {
+            None => DEFAULT_MAX_USER_SAVE_QUOTA_BYTES,
+            Some(v) => {
+                let parsed: i64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid MAX_USER_SAVE_QUOTA_BYTES: '{v}'"))?;
+                if parsed < 0 {
+                    return Err("MAX_USER_SAVE_QUOTA_BYTES must be >= 0".to_string());
                 }
                 parsed
             }
@@ -331,9 +355,11 @@ impl ServerConfig {
             rate_limit_auth_per_min,
             rate_limit_upload_per_min,
             rate_limit_download_per_min,
+            rate_limit_save_per_min,
             request_timeout_secs,
             max_upload_bytes,
             max_state_bytes,
+            max_user_save_quota_bytes,
             default_user_quota_bytes,
             registration_enabled_default,
             experimental_unverified_enabled,
