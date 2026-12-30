@@ -300,7 +300,7 @@ test('renders clean Pixel Arcade branding across header, footer, and 360px mobil
   assert.equal(await page.locator('.app-header .orb-brand').textContent(), '像')
   assert.equal(await page.locator('.app-header .brand-text').textContent(), '像素游戏厅')
   const footerText = (await page.locator('.app-footer').textContent() || '').replace(/\s+/g, ' ').trim()
-  assert.equal(footerText, '像素游戏厅 · Pixel Arcade v1.0 · Maintained by abcdshiwo')
+  assert.equal(footerText, '像素游戏厅 · v1.0 · 由 abcdshiwo 维护 · 开源许可')
 
   const fullHtml = await page.content()
   assert.doesNotMatch(fullHtml, /童年游戏厅/)

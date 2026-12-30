@@ -132,7 +132,10 @@ describe('Pixel Arcade Rebranding, Registration Toggle & Public Storage Quota UI
       },
     })
     const footerText = appWrapper.get('.app-footer').text()
-    expect(footerText).toBe('像素游戏厅 · Pixel Arcade v1.0 · Maintained by abcdshiwo')
+    expect(footerText).toBe('像素游戏厅 · v1.0 · 由 abcdshiwo 维护 · 开源许可')
+    expect(appWrapper.get('.app-footer .footer-link').attributes('href')).toBe(
+      'https://github.com/abcdshiwo/pixel-arcade/blob/main/THIRD_PARTY_NOTICES.md',
+    )
     expect(footerText).not.toContain('童年游戏厅')
     expect(footerText).not.toContain('YiZe')
 
