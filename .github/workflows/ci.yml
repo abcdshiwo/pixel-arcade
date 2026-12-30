@@ -65,6 +65,9 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U pixel -d pixel_arcade -v ON_ERROR_STOP=1 -c "SELECT current_setting('is_superuser'); CREATE EXTENSION IF NOT EXISTS pg_trgm;"
 
+      - name: Install share-image fonts (same packages as the Dockerfile)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-core fonts-symbola fonts-dejavu-core
+
       - name: Run workspace unit and PostgreSQL 17 integration tests
         run: cargo test --workspace
 

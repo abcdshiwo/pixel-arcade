@@ -116,6 +116,12 @@ fn load_system_fonts() -> Vec<FontVec> {
         }
     }
 
+    if find_font_for_char(&out, '游').is_none() {
+        tracing::warn!(
+            "no Chinese font found, share images will omit Chinese text; install fonts-noto-cjk or set OG_FONT_PATH"
+        );
+    }
+
     out
 }
 
