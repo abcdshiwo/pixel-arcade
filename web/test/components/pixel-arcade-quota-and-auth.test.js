@@ -9,12 +9,16 @@ const harness = vi.hoisted(() => ({
     romsTrash: vi.fn(),
     romFavorite: vi.fn(),
     romUnfavorite: vi.fn(),
+    adminStats: vi.fn(),
     adminSettings: vi.fn(),
     adminUpdateSettings: vi.fn(),
     adminUsers: vi.fn(),
     adminRoms: vi.fn(),
     adminUpdateUser: vi.fn(),
     adminDeleteUser: vi.fn(),
+    adminResetUserPassword: vi.fn(),
+    adminRooms: vi.fn(),
+    adminCloseRoom: vi.fn(),
   },
   auth: null,
   settings: null,
@@ -91,6 +95,17 @@ beforeEach(() => {
     netplayEnabled: '1',
     guestPlayEnabled: '0',
     allowUserPublicUpload: '0',
+  })
+  harness.api.adminStats.mockResolvedValue({
+    userCount: 2,
+    adminCount: 1,
+    disabledUserCount: 0,
+    romCount: 0,
+    publicRomCount: 0,
+    activeRoomCount: 0,
+    onlineRoomCount: 0,
+    totalUsedBytes: 0,
+    saveCount: 0,
   })
   harness.api.adminUsers.mockResolvedValue({ users: [] })
   harness.api.adminRoms.mockResolvedValue({ roms: [] })
