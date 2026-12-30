@@ -541,7 +541,7 @@ test('Full-stack Chromium E2E against release Rust pixel-arcade + PostgreSQL 17 
   const leaveDialogText = (await leaveDialog.textContent()) || ''
   assert.match(leaveDialogText, /1 位朋友/, 'Leave dialog shows affected friend count')
   assert.match(leaveDialogText, /10 分钟/, 'Leave dialog mentions 10-minute auto-close')
-  assert.match(leaveDialogText, /我的房间/, 'Leave dialog tells host where to resume')
+  assert.match(leaveDialogText, /我当房主的房间/, 'Leave dialog tells host where to resume')
   assert.equal(
     await hostPage.locator('[data-testid="global-dialog-cancel"]').evaluate((el) => document.activeElement === el),
     true,
