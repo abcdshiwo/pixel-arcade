@@ -13,8 +13,9 @@ const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ]
 const MAX_PENDING_ICE_CANDIDATES = 256
+const MAX_HANDLED_CONTROL_IDS = 256
 const DEFAULT_ANSWER_TIMEOUT_MS = 10_000
-const DEFAULT_DISCONNECT_GRACE_MS = 3_000
+const DEFAULT_DISCONNECT_GRACE_MS = 7_000
 
 const CONTROL_BUTTONS = new Set(['select', 'start'])
 const DEFAULT_CONTROL_ACK_TIMEOUT_MS = 250
@@ -23,6 +24,26 @@ const DEFAULT_PING_INTERVAL_MS = 2_000
 const INVALID_MESSAGE = Symbol('invalid-message')
 let fallbackControlEpoch = 0
 let negotiationSequence = 0
+
+function createSessionNegotiationEpoch() {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return `s${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+    }
+  } catch {}
+  return `s${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+export function resolveVideoEncodingProfile(viewerCount = 1) {
+  const count = Number.isFinite(viewerCount) ? Math.max(1, Math.floor(viewerCount)) : 1
+  if (count <= 1) {
+    return { maxBitrate: 3_000_000, maxFramerate: 60, degradationPreference: 'maintain-framerate' }
+  }
+  if (count <= 3) {
+    return { maxBitrate: 2_000_000, maxFramerate: 60, degradationPreference: 'maintain-framerate' }
+  }
+  return { maxBitrate: 1_200_000, maxFramerate: 30, degradationPreference: 'maintain-framerate' }
+}
 
 function defaultCreateControlEpoch() {
   try {
@@ -54,26 +75,42 @@ function validControlId(id) {
     && /^[1-9]\d*$/.test(id.slice(separator + 1))
 }
 
-function createNegotiationId() {
-  negotiationSequence += 1
-  return `${Date.now()}-${negotiationSequence}`
-}
-
 function normalizeNegotiationId(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 128) return null
   return value
 }
 
-function compareNegotiationIds(left, right) {
+export function compareNegotiationIds(left, right) {
   if (left === right) return 0
-  const a = /^(\d+)-(\d+)$/.exec(left || '')
-  const b = /^(\d+)-(\d+)$/.exec(right || '')
+  const a = /^([a-zA-Z0-9]+)-(\d+)$/.exec(left || '')
+  const b = /^([a-zA-Z0-9]+)-(\d+)$/.exec(right || '')
   if (!a || !b) return null
-  const at = Number(a[1]); const bt = Number(b[1])
-  const as = Number(a[2]); const bs = Number(b[2])
-  if (at !== bt) return at < bt ? -1 : 1
-  if (as !== bs) return as < bs ? -1 : 1
-  return 0
+  // Same monotonic session epoch: compare sequence directly (immune to clock rollback).
+  if (a[1] === b[1]) {
+    const as = Number(a[2]); const bs = Number(b[2])
+    if (as !== bs) return as < bs ? -1 : 1
+    return 0
+  }
+  // Legacy numeric-timestamp IDs from older clients.
+  if (/^\d+$/.test(a[1]) && /^\d+$/.test(b[1])) {
+    const at = Number(a[1]); const bt = Number(b[1])
+    if (at !== bt) return at < bt ? -1 : 1
+    const as = Number(a[2]); const bs = Number(b[2])
+    if (as !== bs) return as < bs ? -1 : 1
+    return 0
+  }
+  // Different random session epochs (e.g., host refreshed): treat as incomparable.
+  return null
+}
+
+function rememberBoundedId(set, id, maxSize = MAX_HANDLED_CONTROL_IDS) {
+  if (set.has(id)) return false
+  set.add(id)
+  if (set.size > maxSize) {
+    const oldest = set.values().next().value
+    if (oldest !== undefined) set.delete(oldest)
+  }
+  return true
 }
 
 function normalizeTurnIceServers(servers) {
@@ -105,6 +142,7 @@ export function useWebRTC({
   signal,
   onRemoteStream,
   onDataMessage,
+  onInputState,
   onControlPulse,
   onLatency,
   onStateChange,
@@ -122,11 +160,74 @@ export function useWebRTC({
   const maxControlAttempts = positiveInteger(controlMaxAttempts, DEFAULT_CONTROL_MAX_ATTEMPTS)
   const rttIntervalMs = positiveNumber(pingIntervalMs, DEFAULT_PING_INTERVAL_MS)
   const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())
+  const negotiationEpoch = createSessionNegotiationEpoch()
+  let currentViewerCount = 1
+  let inputStateSeq = 0
+
+  function createNegotiationId() {
+    negotiationSequence += 1
+    return `${negotiationEpoch}-${negotiationSequence}`
+  }
 
   // peerId → channel state and reliability bookkeeping for that peer.
   const peers = new Map()
   const pendingIceCandidates = new Map()
   let iceServers = [...DEFAULT_ICE_SERVERS]
+
+  function applySenderEncoding(sender, viewerCount = currentViewerCount) {
+    if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return
+    if (sender.track && sender.track.kind !== 'video') return
+    const profile = resolveVideoEncodingProfile(viewerCount)
+    try {
+      const params = sender.getParameters() || {}
+      const encodings = Array.isArray(params.encodings) && params.encodings.length > 0
+        ? params.encodings.map((enc) => ({ ...enc }))
+        : [{}]
+      encodings[0].maxBitrate = profile.maxBitrate
+      encodings[0].maxFramerate = profile.maxFramerate
+      encodings[0].priority = 'high'
+      encodings[0].networkPriority = 'high'
+      const nextParams = {
+        ...params,
+        encodings,
+        degradationPreference: profile.degradationPreference,
+      }
+      Promise.resolve(sender.setParameters(nextParams)).catch(() => {
+        // Fallback for browsers rejecting optional priority/degradation fields.
+        try {
+          const fallbackEnc = encodings.map((enc) => {
+            const copy = { ...enc }
+            delete copy.priority
+            delete copy.networkPriority
+            return copy
+          })
+          Promise.resolve(sender.setParameters({ ...params, encodings: fallbackEnc })).catch(() => {})
+        } catch {}
+      })
+    } catch {}
+  }
+
+  function applyVideoEncodingToEntry(entry, viewerCount = currentViewerCount) {
+    if (!entry?.isInitiator || !entry.pc || typeof entry.pc.getSenders !== 'function') return
+    try {
+      for (const sender of entry.pc.getSenders() || []) {
+        if (sender?.track?.kind === 'video') {
+          applySenderEncoding(sender, viewerCount)
+        }
+      }
+    } catch {}
+  }
+
+  function updateViewerCount(count) {
+    const next = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1
+    if (next === currentViewerCount) return
+    currentViewerCount = next
+    for (const entry of peers.values()) {
+      if (isCurrentEntry(entry) && entry.isInitiator) {
+        applyVideoEncodingToEntry(entry, currentViewerCount)
+      }
+    }
+  }
 
   function isCurrentEntry(entry) {
     return !entry.closed && peers.get(entry.peerId) === entry
@@ -188,7 +289,38 @@ export function useWebRTC({
     }, answerWaitMs)
   }
 
+  async function attemptIceRestart(entry) {
+    if (!isCurrentEntry(entry) || !entry.isInitiator || entry.iceRestartAttempted) return false
+    const { pc } = entry
+    if (typeof pc.restartIce !== 'function' || typeof pc.createOffer !== 'function') return false
+    entry.iceRestartAttempted = true
+    entry.iceRestartSeq = (entry.iceRestartSeq || 0) + 1
+    const restartNegId = entry.negotiationId
+      ? `${entry.negotiationId}#r${entry.iceRestartSeq}`
+      : createNegotiationId()
+    try {
+      pc.restartIce()
+      const offer = await pc.createOffer({ iceRestart: true })
+      if (!isCurrentEntry(entry)) return false
+      await pc.setLocalDescription(offer)
+      if (!isCurrentEntry(entry)) return false
+      entry.pendingRestartNegotiationId = restartNegId
+      if (signal.sendOffer(entry.peerId, offer, restartNegId) === false) {
+        entry.pendingRestartNegotiationId = null
+        return false
+      }
+      armAnswerTimeout(entry)
+      return true
+    } catch {
+      entry.pendingRestartNegotiationId = null
+      return false
+    }
+  }
+
   function armDisconnectTimeout(entry, reason) {
+    if (entry.isInitiator && !entry.iceRestartAttempted) {
+      attemptIceRestart(entry).catch(() => {})
+    }
     if (entry.disconnectTimer) return
     entry.disconnectTimer = setTimeout(() => {
       entry.disconnectTimer = null
@@ -329,6 +461,13 @@ export function useWebRTC({
       return
     }
 
+    if (message.type === 'input-state') {
+      if (Number.isInteger(message.seq) && Array.isArray(message.buttons)) {
+        onInputState?.(message, entry.peerId)
+      }
+      return
+    }
+
     if (message.type === 'control-ack') {
       if (validControlId(message.id)) settleControl(entry, message.id, true)
       return
@@ -343,8 +482,7 @@ export function useWebRTC({
     if (dc.readyState === 'open') {
       try { dc.send(JSON.stringify({ type: 'control-ack', id: message.id })) } catch {}
     }
-    if (entry.handledControlIds.has(message.id)) return
-    entry.handledControlIds.add(message.id)
+    if (!rememberBoundedId(entry.handledControlIds, message.id)) return
     onControlPulse?.(message, entry.peerId)
   }
 
@@ -427,6 +565,10 @@ export function useWebRTC({
     entry = {
       peerId,
       negotiationId,
+      isInitiator: Boolean(initiatorStream),
+      iceRestartAttempted: false,
+      iceRestartSeq: 0,
+      pendingRestartNegotiationId: null,
       pc,
       inputDc: null,
       controlsDc: null,
@@ -451,6 +593,14 @@ export function useWebRTC({
     }
     pc.ontrack = (ev) => {
       if (!isCurrentEntry(entry)) return
+      if (ev.receiver) {
+        try {
+          if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.05
+        } catch {}
+        try {
+          if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 50
+        } catch {}
+      }
       let stream = ev.streams?.[0] || entry.remoteStream
       if (!stream && typeof MediaStream === 'function') {
         stream = new MediaStream()
@@ -488,7 +638,11 @@ export function useWebRTC({
       onStateChange?.(state, entry.peerId)
       if (state === 'failed') failPeer(entry, 'connection-failed')
       else if (state === 'disconnected') armDisconnectTimeout(entry, 'connection-disconnected')
-      else if (state === 'connected') clearDisconnectTimer(entry)
+      else if (state === 'connected') {
+        entry.iceRestartAttempted = false
+        entry.pendingRestartNegotiationId = null
+        clearDisconnectTimer(entry)
+      }
     }
     pc.oniceconnectionstatechange = () => {
       if (!isCurrentEntry(entry)) return
@@ -503,7 +657,11 @@ export function useWebRTC({
       onStateChange?.('ice:' + state, entry.peerId)
       if (state === 'failed') failPeer(entry, 'ice-failed')
       else if (state === 'disconnected') armDisconnectTimeout(entry, 'ice-disconnected')
-      else if (state === 'connected' || state === 'completed') clearDisconnectTimer(entry)
+      else if (state === 'connected' || state === 'completed') {
+        entry.iceRestartAttempted = false
+        entry.pendingRestartNegotiationId = null
+        clearDisconnectTimer(entry)
+      }
     }
     pc.ondatachannel = (ev) => {
       // Guest (non-initiator) receives the host's labeled channels here.
@@ -515,7 +673,15 @@ export function useWebRTC({
 
     if (initiatorStream) {
       for (const track of initiatorStream.getTracks()) {
-        pc.addTrack(track, initiatorStream)
+        if (track?.kind === 'video') {
+          try {
+            if (!track.contentHint) track.contentHint = 'motion'
+          } catch {}
+        }
+        const sender = pc.addTrack(track, initiatorStream)
+        if (track?.kind === 'video') {
+          applySenderEncoding(sender, currentViewerCount)
+        }
       }
       attachInputChannel(
         entry,
@@ -537,9 +703,15 @@ export function useWebRTC({
     const negotiationId = createNegotiationId()
     const entry = getOrCreate(peerId, { initiatorStream: stream, negotiationId })
     const { pc } = entry
-    const offer = await pc.createOffer()
-    if (!isCurrentEntry(entry)) return false
-    await pc.setLocalDescription(offer)
+    let offer
+    try {
+      offer = await pc.createOffer()
+      if (!isCurrentEntry(entry)) return false
+      await pc.setLocalDescription(offer)
+    } catch {
+      if (isCurrentEntry(entry)) failPeer(entry, 'offer-error')
+      return false
+    }
     if (!isCurrentEntry(entry)) return false
     if (signal.sendOffer(peerId, offer, negotiationId) === false) {
       closePeer(peerId)
@@ -552,18 +724,30 @@ export function useWebRTC({
   async function handleOffer(fromPeerId, sdp, rawNegotiationId = null) {
     const negotiationId = normalizeNegotiationId(rawNegotiationId)
     const existing = peers.get(fromPeerId)
+    let entry = null
+    let isInPlaceRestart = false
     if (existing) {
-      if (!negotiationId && existing.negotiationId) return false
-      if (negotiationId && existing.negotiationId) {
-        const comparison = compareNegotiationIds(negotiationId, existing.negotiationId)
-        if (comparison !== null && comparison <= 0) return false
-        if (comparison === null && negotiationId !== existing.negotiationId) return false
+      if (
+        negotiationId
+        && existing.negotiationId
+        && negotiationId.startsWith(`${existing.negotiationId}#r`)
+      ) {
+        entry = existing
+        isInPlaceRestart = true
+      } else {
+        if (!negotiationId && existing.negotiationId) return false
+        if (negotiationId && existing.negotiationId) {
+          const comparison = compareNegotiationIds(negotiationId, existing.negotiationId)
+          if (comparison !== null && comparison <= 0) return false
+        }
+        closePeer(fromPeerId)
       }
-      closePeer(fromPeerId)
     }
-    const entry = getOrCreate(fromPeerId, { negotiationId })
+    if (!entry) {
+      entry = getOrCreate(fromPeerId, { negotiationId })
+    }
     const { pc } = entry
-    entry.remoteDescriptionReady = false
+    if (!isInPlaceRestart) entry.remoteDescriptionReady = false
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(sdp))
     } catch (err) {
@@ -574,11 +758,17 @@ export function useWebRTC({
     entry.remoteDescriptionReady = true
     await drainIceCandidates(entry)
     if (!isCurrentEntry(entry)) return
-    const answer = await pc.createAnswer()
+    let answer
+    try {
+      answer = await pc.createAnswer()
+      if (!isCurrentEntry(entry)) return
+      await pc.setLocalDescription(answer)
+    } catch {
+      if (isCurrentEntry(entry)) failPeer(entry, 'answer-error')
+      return false
+    }
     if (!isCurrentEntry(entry)) return
-    await pc.setLocalDescription(answer)
-    if (!isCurrentEntry(entry)) return
-    signal.sendAnswer(fromPeerId, answer, entry.negotiationId)
+    signal.sendAnswer(fromPeerId, answer, isInPlaceRestart ? negotiationId : entry.negotiationId)
     return true
   }
 
@@ -586,8 +776,13 @@ export function useWebRTC({
     const entry = peers.get(fromPeerId)
     if (!entry) return
     const negotiationId = normalizeNegotiationId(rawNegotiationId)
-    if (entry.negotiationId !== negotiationId) return false
-    entry.remoteDescriptionReady = false
+    const matchesPrimary = entry.negotiationId === negotiationId
+    const matchesRestart = Boolean(
+      entry.pendingRestartNegotiationId && entry.pendingRestartNegotiationId === negotiationId,
+    )
+    if (!matchesPrimary && !matchesRestart) return false
+    if (matchesRestart) entry.pendingRestartNegotiationId = null
+    if (!matchesRestart) entry.remoteDescriptionReady = false
     try {
       await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp))
     } catch (err) {
@@ -618,6 +813,28 @@ export function useWebRTC({
         try { inputDc.send(data) } catch {}
       }
     }
+  }
+
+  // Send a complete button-state snapshot with a monotonic sequence number.
+  // Fast unreliable delivery goes on `input`; reliable ordered sync goes on
+  // `controls` so a dropped release packet can never leave a button stuck.
+  function sendInputState(buttons, { reliable = true, unreliable = true } = {}) {
+    inputStateSeq += 1
+    const payload = JSON.stringify({
+      type: 'input-state',
+      seq: inputStateSeq,
+      buttons: Array.isArray(buttons) ? buttons : [],
+    })
+    let sent = false
+    for (const { inputDc, controlsDc } of peers.values()) {
+      if (unreliable && inputDc && inputDc.readyState === 'open') {
+        try { inputDc.send(payload); sent = true } catch {}
+      }
+      if (reliable && controlsDc && controlsDc.readyState === 'open') {
+        try { controlsDc.send(payload); sent = true } catch {}
+      }
+    }
+    return sent
   }
 
   function sendControlPulse(button) {
@@ -680,11 +897,13 @@ export function useWebRTC({
 
   return {
     setIceServers,
+    updateViewerCount,
     startCall,
     handleOffer,
     handleAnswer,
     handleIce,
     sendData,
+    sendInputState,
     sendControlPulse,
     closePeer,
     close,

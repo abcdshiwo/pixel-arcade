@@ -106,6 +106,7 @@ function createInitialState() {
       {
         id: 7,
         title: "The King of Fighters '97 (NGM-2320)",
+        localizedTitle: { zh: '拳皇 97（NGM-2320）', en: "The King of Fighters '97 (NGM-2320)" },
         platform: 'arcade',
         setName: 'kof97',
         setNameNormalized: 'kof97',
@@ -128,6 +129,7 @@ function createInitialState() {
         onlineCount: 1,
         romId: 7,
         romTitle: "The King of Fighters '97 (NGM-2320)",
+        localizedTitle: { zh: '拳皇 97（NGM-2320）', en: "The King of Fighters '97 (NGM-2320)" },
         romPlatform: 'arcade',
         romSetName: 'kof97',
         romBuildId: 41,
@@ -218,6 +220,19 @@ function apiMockPlugin(state) {
           if (member) member.usedBytes += fileSize
           return sendJson(response, 200, created)
         }
+        if (url.pathname === '/api/admin/stats' && request.method === 'GET') {
+          return sendJson(response, 200, {
+            userCount: state.users.length,
+            adminCount: 1,
+            disabledUserCount: 0,
+            romCount: state.publicRoms.length,
+            publicRomCount: state.publicRoms.length,
+            activeRoomCount: state.rooms.length,
+            onlineRoomCount: 0,
+            totalUsedBytes: 0,
+            saveCount: 0,
+          })
+        }
         if (url.pathname === '/api/admin/settings' && request.method === 'GET') {
           return sendJson(response, 200, state.settings)
         }
@@ -251,7 +266,7 @@ function apiMockPlugin(state) {
         if (roomJoinMatch && request.method === 'POST') {
           const room = state.rooms.find((r) => r.code === roomJoinMatch[1])
           if (!room) return sendJson(response, 404, { error: '房间不存在' })
-          return sendJson(response, 200, room)
+          return sendJson(response, 200, { room, ticket: 'mock-ticket' })
         }
 
         return sendJson(response, 404, { error: `Unhandled mock route ${request.method} ${url.pathname}` })
@@ -300,7 +315,7 @@ test('renders clean Pixel Arcade branding across header, footer, and 360px mobil
   assert.equal(await page.locator('.app-header .orb-brand').textContent(), '像')
   assert.equal(await page.locator('.app-header .brand-text').textContent(), '像素游戏厅')
   const footerText = (await page.locator('.app-footer').textContent() || '').replace(/\s+/g, ' ').trim()
-  assert.equal(footerText, '像素游戏厅 · Pixel Arcade v1.0 · Maintained by abcdshiwo')
+  assert.equal(footerText, '像素游戏厅 · v1.0 · 由 abcdshiwo 维护 · 开源许可')
 
   const fullHtml = await page.content()
   assert.doesNotMatch(fullHtml, /童年游戏厅/)
@@ -381,7 +396,7 @@ test('enforces storage quota bar and over-quota upload guard in MyRoms, UploadDi
   assert.match(await myQuotaBar.textContent() || '', /95%/)
 
   // 2. Open UploadDialog -> queue 1 MB .nes file -> exceeds remaining 0.5 MB quota!
-  await page.locator('button', { hasText: '上传 ROM' }).first().click()
+  await page.locator('button', { hasText: '上传游戏' }).first().click()
   const uploadQuotaBar = page.locator('[data-testid="upload-quota-bar"]')
   await uploadQuotaBar.waitFor({ timeout: 5000 })
   assert.match(await uploadQuotaBar.textContent() || '', /存储空间：已用 9\.5 MB \/ 10\.0 MB/)

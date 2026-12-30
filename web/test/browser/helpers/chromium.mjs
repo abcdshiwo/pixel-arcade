@@ -72,7 +72,28 @@ export function resolveChromiumExecutable() {
     if (defaultPath && existsSync(defaultPath)) return defaultPath
   } catch {}
 
-  return scanCachedChromium()
+  return scanCachedChromium() || scanSystemBrowser()
+}
+
+function scanSystemBrowser() {
+  const candidates = process.platform === 'win32'
+    ? [
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      ]
+    : process.platform === 'darwin'
+    ? [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      ]
+    : [
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        '/usr/bin/google-chrome',
+        '/usr/bin/microsoft-edge',
+      ]
+  return candidates.find((p) => existsSync(p)) || null
 }
 
 export async function launchChromium(options = {}) {

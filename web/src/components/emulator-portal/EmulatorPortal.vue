@@ -1,11 +1,11 @@
 <template>
-  <div class="portal crt-screen" ref="wrapperRef">
+  <div class="portal crt-screen" ref="wrapperRef" @click="focusCanvas">
     <!-- Nostalgist's generated <canvas> is appended here on boot -->
   </div>
 </template>
 
 <script setup>
-import { onMounted, watch } from 'vue'
+import { onBeforeUnmount, onMounted, watch } from 'vue'
 import { useEmulator } from '../../composables/useEmulator.js'
 import { runtimeRomKey } from '../../composables/nostalgist.js'
 
@@ -22,7 +22,7 @@ const props = defineProps({
   muted: { type: Boolean, default: false },
   retroarchConfig: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['booted', 'error'])
+const emit = defineEmits(['booted', 'error', 'progress'])
 
 const {
   wrapperRef,
@@ -50,9 +50,21 @@ const {
   destroy,
 } = useEmulator()
 
-async function start() {
+let switchSeq = 0
+let unmounted = false
+let bootAbort = null
+
+function focusCanvas() {
+  try { canvas()?.focus?.({ preventScroll: true }) } catch {}
+}
+
+async function start(seq = switchSeq) {
+  try { bootAbort?.abort() } catch {}
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  bootAbort = controller
+
   try {
-    await boot({
+    const result = await boot({
       core: props.core,
       coreJsUrl: props.coreJsUrl,
       coreWasmUrl: props.coreWasmUrl,
@@ -62,23 +74,44 @@ async function start() {
       volume: props.volume,
       muted: props.muted,
       retroarchConfig: props.retroarchConfig,
+      signal: controller?.signal,
+      onProgress: (info) => {
+        if (!unmounted && seq === switchSeq) emit('progress', info)
+      },
     })
+    if (unmounted || seq !== switchSeq || result === null) return
     emit('booted')
   } catch (err) {
+    if (unmounted || seq !== switchSeq || err?.aborted) return
     console.error('[emulator] boot failed', err)
     emit('error', err)
+  } finally {
+    if (bootAbort === controller) bootAbort = null
   }
 }
 
-onMounted(() => start())
+onMounted(() => {
+  const seq = ++switchSeq
+  start(seq)
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
+  switchSeq += 1
+  try { bootAbort?.abort() } catch {}
+  bootAbort = null
+})
 
 watch(() => props.volume, (v) => setVolume?.(v))
 watch(() => props.muted, (m) => setMuted?.(m))
 
 watch(() => [runtimeRomKey(props.rom), props.core, props.coreJsUrl, props.coreWasmUrl], async ([newKey, newCore, newJs, newWasm], [oldKey, oldCore, oldJs, oldWasm]) => {
   if (newKey === oldKey && newCore === oldCore && newJs === oldJs && newWasm === oldWasm) return
+  const seq = ++switchSeq
+  try { bootAbort?.abort() } catch {}
   await destroy()
-  await start()
+  if (unmounted || seq !== switchSeq) return
+  await start(seq)
 })
 
 defineExpose({
@@ -134,5 +167,13 @@ defineExpose({
   image-rendering: crisp-edges;
   background: #000;
   outline: none;
+}
+@media (max-width: 768px) and (orientation: portrait) {
+  .portal {
+    align-items: flex-start;
+  }
+  .portal :deep(.portal-canvas) {
+    object-position: top center !important;
+  }
 }
 </style>

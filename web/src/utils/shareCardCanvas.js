@@ -67,7 +67,7 @@ function hexToRgba(hex, alpha = 1) {
     const b = parseInt(clean.slice(4, 6), 16)
     return `rgba(${r}, ${g}, ${b}, ${alpha})`
   }
-  return `rgba(99, 102, 241, ${alpha})`
+  return `rgba(8, 145, 178, ${alpha})`
 }
 
 function truncateText(ctx, text, maxWidth) {
@@ -208,7 +208,7 @@ function drawCoverPanel(ctx, drawable, { x, y, w, h, platformLabel, platformColo
     ctx.fillRect(cx - 33, cy - 15, 12, 30)
 
     // A / B arcade buttons
-    ctx.fillStyle = platformColor || '#6366F1'
+    ctx.fillStyle = platformColor || '#0E7490'
     ctx.beginPath()
     ctx.arc(cx + 18, cy + 6, 8, 0, Math.PI * 2)
     ctx.fill()
@@ -318,7 +318,7 @@ export async function renderShareCardPngBlob({
   gameTitle = '',
   gameTitleEn = '',
   platformLabel = 'ARCADE',
-  platformColor = '#6366F1',
+  platformColor = '#0E7490',
   roomCode = '',
   hostUsername = '',
   hasVacantP2 = true,
@@ -377,12 +377,12 @@ export async function renderShareCardPngBlob({
     // 2. Glowing top accent bar
     if (typeof ctx.createLinearGradient === 'function') {
       const bar = ctx.createLinearGradient(0, 0, WIDTH, 0)
-      bar.addColorStop(0, platformColor || '#6366F1')
-      bar.addColorStop(0.5, '#6366F1')
+      bar.addColorStop(0, platformColor || '#0E7490')
+      bar.addColorStop(0.5, '#0E7490')
       bar.addColorStop(1, '#22D3EE')
       ctx.fillStyle = bar
     } else {
-      ctx.fillStyle = platformColor || '#6366F1'
+      ctx.fillStyle = platformColor || '#0E7490'
     }
     ctx.fillRect(0, 0, WIDTH, 6)
 
@@ -403,7 +403,7 @@ export async function renderShareCardPngBlob({
     const infoMaxW = 346
 
     // Header tag
-    ctx.fillStyle = '#818CF8'
+    ctx.fillStyle = '#22D3EE'
     ctx.font = '600 15px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
     const headerTag = mode === 'room' ? '联机邀请卡 · 一起来玩' : '游戏分享卡'
     ctx.fillText(`${headerTag}  ·  ${resolvedSiteTitle}`, infoX, 74)
@@ -421,7 +421,7 @@ export async function renderShareCardPngBlob({
     pillX += pWidth + 8
 
     if (mode === 'room') {
-      const statusLabel = hasVacantP2 ? '缺 2P · 来一起玩' : '可围观'
+      const statusLabel = hasVacantP2 ? '缺 2P · 来一起玩' : '可观战'
       const sWidth = drawPill(ctx, {
         x: pillX,
         y: 96,
@@ -447,9 +447,9 @@ export async function renderShareCardPngBlob({
         x: pillX,
         y: 96,
         text: '免装客户端 · 即点即玩',
-        bgColor: 'rgba(99, 102, 241, 0.18)',
-        textColor: '#A5B4FC',
-        borderColor: 'rgba(129, 140, 248, 0.36)',
+        bgColor: 'rgba(8, 145, 178, 0.18)',
+        textColor: '#67E8F9',
+        borderColor: 'rgba(34, 211, 238, 0.36)',
       })
     }
 
@@ -487,7 +487,7 @@ export async function renderShareCardPngBlob({
     roundedRectPath(ctx, infoX, boxY, infoMaxW, boxH, 16)
     ctx.fillStyle = 'rgba(30, 41, 59, 0.78)'
     ctx.fill()
-    ctx.strokeStyle = 'rgba(129, 140, 248, 0.28)'
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.28)'
     ctx.lineWidth = 1.5
     ctx.stroke()
     ctx.restore()
@@ -505,7 +505,7 @@ export async function renderShareCardPngBlob({
       ctx.font = '600 14px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
       ctx.fillText('好友邀你一起玩', infoX + 20, boxY + 110)
     } else {
-      ctx.fillStyle = '#A5B4FC'
+      ctx.fillStyle = '#67E8F9'
       ctx.font = '600 15px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif'
       ctx.fillText('网页在线怀旧游戏厅', infoX + 20, boxY + 42)
 

@@ -1,5 +1,10 @@
 <template>
-  <div v-if="enabled" class="vpad" :class="{ 'vpad-landscape': landscape }">
+  <div
+    v-if="enabled"
+    class="vpad"
+    :class="{ 'vpad-landscape': landscape }"
+    @contextmenu.prevent
+  >
     <!-- Left: virtual analog stick — supports diagonals by finger position -->
     <div class="vpad-group vpad-left">
       <div
@@ -35,12 +40,16 @@
         v-if="has('select')"
         class="sys-btn"
         :class="{ pressed: pressed.select }"
+        :aria-label="platform === 'arcade' ? '投币' : '选择'"
+        :title="platform === 'arcade' ? '投币 (SELECT)' : '选择 (SELECT)'"
         data-btn-key="select"
       >SELECT</button>
       <button
         v-if="has('start')"
         class="sys-btn sys-btn-start"
         :class="{ pressed: pressed.start }"
+        aria-label="开始"
+        title="开始 (START)"
         data-btn-key="start"
       >START</button>
       <!-- 连发开关：持久化的 turbo toggle。开启后 A/B/X/Y/L/R 按住即 16Hz 自动射击 -->
@@ -86,6 +95,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, reactive, watch } from 'vue'
 import { getPlatform } from '../../constants/platforms.js'
 import { keyboardEventInit, useInputMapping } from '../../composables/useInputMapping.js'
+import { safeGetItem, safeSetItem } from '../../utils/safeStorage.js'
 
 const props = defineProps({
   platform: { type: String, default: null },
@@ -101,19 +111,32 @@ const stickActive = ref(false)
 const stickKnob = reactive({ x: 0, y: 0 })
 let dpadPointerId = null
 
-// Show on touch devices OR narrow viewports
+// Show on touch devices (including large landscape phones ≥900px and tablets)
+// so coarse-pointer players always have usable controls.
 const hasTouch = typeof window !== 'undefined'
   && ('ontouchstart' in window || navigator.maxTouchPoints > 0)
-const narrow = ref(typeof window !== 'undefined' ? window.innerWidth < 900 : false)
-function onResize() { narrow.value = window.innerWidth < 900 }
-onMounted(() => window.addEventListener('resize', onResize))
-onBeforeUnmount(() => window.removeEventListener('resize', onResize))
-
-const landscape = computed(() =>
-  typeof window !== 'undefined' && window.innerWidth > window.innerHeight,
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280)
+const viewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 720)
+const coarsePointer = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(pointer: coarse)').matches
+    : false,
 )
+let coarseQuery = null
 
-const enabled = computed(() => hasTouch && narrow.value)
+function syncViewport() {
+  if (typeof window === 'undefined') return
+  viewportWidth.value = window.innerWidth
+  viewportHeight.value = window.innerHeight
+  if (typeof window.matchMedia === 'function') {
+    coarsePointer.value = window.matchMedia('(pointer: coarse)').matches
+  }
+}
+
+const landscape = computed(() => viewportWidth.value > viewportHeight.value)
+const enabled = computed(() => (
+  hasTouch && (coarsePointer.value || viewportWidth.value < 1180 || viewportHeight.value < 650)
+))
 
 const platButtons = computed(() => {
   if (!props.platform) return null
@@ -216,23 +239,13 @@ const TURBO_ELIGIBLE = new Set(['a', 'b', 'x', 'y', 'l', 'r', 'l2', 'r2'])
 const TURBO_FIRE_MS = 60          // ~16 Hz — 经典 NES 连发芯片频率
 const TURBO_STORAGE_KEY = 'vpad:turbo'
 function readStoredTurbo() {
-  try {
-    return typeof localStorage !== 'undefined' && typeof localStorage?.getItem === 'function'
-      ? localStorage.getItem(TURBO_STORAGE_KEY) === '1'
-      : false
-  } catch {
-    return false
-  }
+  return safeGetItem('local', TURBO_STORAGE_KEY, '0') === '1'
 }
 const turboEnabled = ref(readStoredTurbo())
 const turboLoops = new Map()      // btn → setInterval id
 
 watch(turboEnabled, (v) => {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage?.setItem === 'function') {
-      localStorage.setItem(TURBO_STORAGE_KEY, v ? '1' : '0')
-    }
-  } catch {}
+  safeSetItem('local', TURBO_STORAGE_KEY, v ? '1' : '0')
 })
 
 function emitDown(btn) {
@@ -295,16 +308,56 @@ function onGlobalPointerEnd(e) {
     pointerMap.delete(e.pointerId)
   }
 }
-onMounted(() => {
-  window.addEventListener('pointerup', onGlobalPointerEnd)
-  window.addEventListener('pointercancel', onGlobalPointerEnd)
-})
-onBeforeUnmount(() => {
-  window.removeEventListener('pointerup', onGlobalPointerEnd)
-  window.removeEventListener('pointercancel', onGlobalPointerEnd)
-  // Clear any pending turbo state on teardown
+function releaseAll() {
+  dpadPointerId = null
+  stickActive.value = false
+  stickKnob.x = 0
+  stickKnob.y = 0
+  pointerMap.clear()
   for (const l of turboLoops.values()) clearInterval(l)
   turboLoops.clear()
+  for (const btn of Object.keys(pressed)) {
+    if (pressed[btn]) {
+      pressed[btn] = false
+      emitUp(btn)
+    }
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    releaseAll()
+  }
+}
+
+watch(enabled, (isEnabled) => {
+  if (!isEnabled) releaseAll()
+})
+
+onMounted(() => {
+  syncViewport()
+  window.addEventListener('resize', syncViewport)
+  window.addEventListener('orientationchange', syncViewport)
+  window.addEventListener('pointerup', onGlobalPointerEnd)
+  window.addEventListener('pointercancel', onGlobalPointerEnd)
+  window.addEventListener('blur', releaseAll)
+  window.addEventListener('pagehide', releaseAll)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  if (typeof window.matchMedia === 'function') {
+    coarseQuery = window.matchMedia('(pointer: coarse)')
+    coarseQuery?.addEventListener?.('change', syncViewport)
+  }
+})
+onBeforeUnmount(() => {
+  releaseAll()
+  window.removeEventListener('resize', syncViewport)
+  window.removeEventListener('orientationchange', syncViewport)
+  window.removeEventListener('pointerup', onGlobalPointerEnd)
+  window.removeEventListener('pointercancel', onGlobalPointerEnd)
+  window.removeEventListener('blur', releaseAll)
+  window.removeEventListener('pagehide', releaseAll)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  coarseQuery?.removeEventListener?.('change', syncViewport)
 })
 
 // ── MOBA-style multi-touch ─────────────────────────────
@@ -657,13 +710,15 @@ function onDpadEnd(e) {
 /* ===== Shoulders ===== */
 .shoulders { display: flex; gap: 10px; margin-right: 4px; }
 .sh-btn {
+  min-width: 44px;
+  min-height: 44px;
   padding: 8px 18px;
   border-radius: 10px 10px 20px 20px;
   border: none;
-  background: rgba(20, 20, 22, 0.72);
-  color: rgba(255,255,255,0.85);
+  background: rgba(20, 20, 22, 0.78);
+  color: rgba(255,255,255,0.92);
   font-weight: 700;
-  font-size: 12px;
+  font-size: 13px;
   font-family: inherit;
   backdrop-filter: blur(14px);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 3px 8px rgba(0,0,0,0.3);
@@ -678,15 +733,18 @@ function onDpadEnd(e) {
 
 /* ===== System (Start/Select) ===== */
 .sys-btn {
-  padding: 7px 16px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 7px 14px;
   border-radius: 999px;
-  border: 1px solid rgba(255,255,255,0.12);
-  background: rgba(20, 20, 22, 0.72);
-  color: rgba(255,255,255,0.85);
+  border: 1px solid rgba(255,255,255,0.18);
+  background: rgba(20, 20, 22, 0.78);
+  color: rgba(255,255,255,0.92);
   font-weight: 700;
-  font-size: 10.5px;
-  letter-spacing: 0.1em;
+  font-size: 11px;
+  letter-spacing: 0.08em;
   font-family: inherit;
+  white-space: nowrap;
   backdrop-filter: blur(14px);
   transition: background 0.08s ease;
   touch-action: none;
@@ -699,42 +757,126 @@ function onDpadEnd(e) {
 
 /* 连发开关 — 默认灰色，开启时发橙色光示警 */
 .turbo-toggle {
-  border-color: rgba(255,255,255,0.18);
+  border-color: rgba(255,255,255,0.22);
 }
 .turbo-toggle.on {
-  background: color-mix(in srgb, #FF9500 70%, transparent);
+  background: color-mix(in srgb, #FF9500 75%, transparent);
   color: #fff;
   border-color: #FF9500;
   box-shadow: 0 0 8px color-mix(in srgb, #FF9500 60%, transparent);
 }
 
-/* Portrait mobile: compact */
-@media (max-width: 480px) {
-  .stick, .face { width: 132px; height: 132px; }
-  .face-md { width: 168px; height: 112px; }
-  .face-sms { width: 128px; height: 64px; }
-  .stick-knob { width: 58px; height: 58px; margin: -29px 0 0 -29px; }
-  .face-btn { width: 46px; height: 46px; font-size: 14px; }
-  .face-fc .face-btn, .face-gba .face-btn { width: 54px; height: 54px; font-size: 16px; }
-  .face-md .face-btn { width: 42px; height: 42px; font-size: 13px; }
+/* Portrait mobile: sit in normal flex flow below the game canvas so SELECT/START/连发
+   never overlap the canvas at 320px/375px/414px (or larger portrait phones/tablets). */
+@media (max-width: 768px) and (orientation: portrait) {
+  .vpad {
+    position: relative;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    flex-shrink: 0;
+    width: 100%;
+    box-sizing: border-box;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    grid-template-areas:
+      "center center"
+      "left   right";
+    gap: 8px;
+    padding:
+      8px
+      calc(10px + env(safe-area-inset-right))
+      calc(10px + env(safe-area-inset-bottom))
+      calc(10px + env(safe-area-inset-left));
+    background: #050507;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .vpad-center {
+    grid-area: center;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    justify-content: center;
+    padding-bottom: 0;
+    gap: 8px;
+  }
+  .vpad-left { grid-area: left; justify-content: flex-start; min-width: 0; }
+  .vpad-right { grid-area: right; justify-content: flex-end; align-items: flex-end; min-width: 0; }
+  .face-wrap { gap: 6px; max-width: 100%; }
+  .shoulders { gap: 8px; margin-right: 0; }
+  .stick, .face {
+    width: clamp(104px, 32vw, 132px);
+    height: clamp(104px, 32vw, 132px);
+  }
+  .stick-knob {
+    width: 44%;
+    height: 44%;
+    margin: -22% 0 0 -22%;
+  }
+  .face-snes, .face-ps {
+    width: clamp(128px, 38vw, 146px);
+    height: clamp(118px, 35vw, 136px);
+    gap: 0;
+  }
+  .face-md {
+    width: clamp(144px, 47vw, 168px);
+    height: clamp(96px, 31vw, 112px);
+    gap: 3px;
+  }
+  .face-sms {
+    width: clamp(112px, 36vw, 132px);
+    height: clamp(56px, 18vw, 66px);
+  }
+  .face-btn { width: 42px; height: 42px; font-size: 14px; }
+  .face-fc .face-btn, .face-gba .face-btn { width: 52px; height: 52px; font-size: 16px; }
+  .face-md .face-btn { width: 44px; height: 44px; font-size: 13px; }
+  .sys-btn { min-height: 38px; padding: 6px 12px; font-size: 10.5px; }
+  .sh-btn { min-height: 36px; padding: 5px 14px; }
 }
 
-/* Landscape: push stick / face buttons toward corners */
+/* Portrait compact phones (320px–480px) tighten spacing further for SNES L/R rows */
+@media (max-width: 480px) and (orientation: portrait) {
+  .vpad {
+    gap: 6px;
+    padding:
+      6px
+      calc(8px + env(safe-area-inset-right))
+      calc(8px + env(safe-area-inset-bottom))
+      calc(8px + env(safe-area-inset-left));
+  }
+}
+
+/* Landscape: push stick / face buttons toward corners and keep SNES/PS inside viewport */
 @media (orientation: landscape) and (max-height: 500px) {
   .vpad {
     padding:
-      8px
-      calc(12px + env(safe-area-inset-right))
+      6px
+      calc(10px + env(safe-area-inset-right))
       calc(8px + env(safe-area-inset-bottom))
-      calc(12px + env(safe-area-inset-left));
+      calc(10px + env(safe-area-inset-left));
+    gap: 8px;
   }
-  .vpad-center { padding-bottom: 8px; flex-direction: row; }
-  .stick, .face { width: 128px; height: 128px; }
-  .face-md { width: 162px; height: 106px; }
-  .face-sms { width: 122px; height: 60px; }
-  .stick-knob { width: 56px; height: 56px; margin: -28px 0 0 -28px; }
-  .face-btn { width: 44px; height: 44px; }
-  .face-fc .face-btn, .face-gba .face-btn { width: 52px; height: 52px; font-size: 15px; }
-  .face-md .face-btn { width: 40px; height: 40px; font-size: 13px; }
+  .vpad-center { padding-bottom: 6px; flex-direction: row; gap: 6px; }
+  .stick { width: 116px; height: 116px; }
+  .face { width: 118px; height: 118px; }
+  .face-wrap { gap: 6px; max-width: 100%; }
+  .shoulders { gap: 6px; margin-right: 0; }
+  .sh-btn { min-width: 44px; min-height: 32px; padding: 4px 12px; font-size: 12px; }
+  .face-snes, .face-ps {
+    width: 118px;
+    height: 114px;
+    gap: 0;
+  }
+  .face-snes .face-btn,
+  .face-ps .face-btn {
+    width: 38px;
+    height: 38px;
+    font-size: 13px;
+  }
+  .face-md { width: 158px; height: 104px; gap: 4px; }
+  .face-sms { width: 118px; height: 58px; }
+  .stick-knob { width: 52px; height: 52px; margin: -26px 0 0 -26px; }
+  .face-btn { width: 42px; height: 42px; }
+  .face-fc .face-btn, .face-gba .face-btn { width: 50px; height: 50px; font-size: 15px; }
+  .face-md .face-btn { width: 42px; height: 42px; font-size: 13px; }
+  .sys-btn { min-height: 36px; padding: 5px 12px; }
 }
 </style>

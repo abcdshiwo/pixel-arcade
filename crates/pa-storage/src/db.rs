@@ -6,8 +6,33 @@ use sqlx::{PgExecutor, PgPool, postgres::PgPoolOptions};
 
 use crate::{crypto::hash_password, error::StorageError};
 
-const MIGRATION_0001_VERSION: &str = "0001_init.sql";
-const MIGRATION_0001_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+/// Ordered schema migrations. Applied files are immutable; add a new numbered file instead.
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_init.sql",
+        include_str!("../../../migrations/0001_init.sql"),
+    ),
+    (
+        "0002_auth.sql",
+        include_str!("../../../migrations/0002_auth.sql"),
+    ),
+    (
+        "0003_upload.sql",
+        include_str!("../../../migrations/0003_upload.sql"),
+    ),
+    (
+        "0004_listing.sql",
+        include_str!("../../../migrations/0004_listing.sql"),
+    ),
+    (
+        "0005_saves.sql",
+        include_str!("../../../migrations/0005_saves.sql"),
+    ),
+    (
+        "0006_rooms.sql",
+        include_str!("../../../migrations/0006_rooms.sql"),
+    ),
+];
 
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x5041_5243_4144_4501;
 const ADMIN_BOOTSTRAP_ADVISORY_LOCK_KEY: i64 = 0x5041_5243_4144_4502;
@@ -29,96 +54,41 @@ pub async fn connect_pool(
     database_url: &str,
     max_connections: u32,
 ) -> Result<PgPool, StorageError> {
+    connect_pool_with_statement_timeout(database_url, max_connections, None).await
+}
+
+/// Connects to PostgreSQL 17 with hardened pool timeouts and an optional per-session `statement_timeout`.
+pub async fn connect_pool_with_statement_timeout(
+    database_url: &str,
+    max_connections: u32,
+    statement_timeout: Option<Duration>,
+) -> Result<PgPool, StorageError> {
     if database_url.trim().is_empty() {
         return Err(StorageError::Validation(
             "database_url must be non-empty".into(),
         ));
     }
-    let pool = PgPoolOptions::new()
+    let mut opts = PgPoolOptions::new()
         .max_connections(max_connections.max(1))
         .acquire_timeout(Duration::from_secs(15))
-        .connect(database_url)
-        .await?;
+        .idle_timeout(Duration::from_secs(300))
+        .max_lifetime(Duration::from_secs(1800));
+    if let Some(timeout) = statement_timeout {
+        let timeout_ms = timeout.as_millis().max(1);
+        let stmt = format!("SET statement_timeout = {timeout_ms}");
+        opts = opts.after_connect(move |conn, _meta| {
+            let stmt = stmt.clone();
+            Box::pin(async move {
+                sqlx::query(&stmt).execute(conn).await?;
+                Ok(())
+            })
+        });
+    }
+    let pool = opts.connect(database_url).await?;
     Ok(pool)
 }
 
-/// Splits a multi-statement SQL script into individual statements while respecting `--` line
-/// comments, `/* ... */` block comments, and single-quoted SQL strings.
-pub fn split_sql_statements(sql: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut in_single_quote = false;
-
-    while i < len {
-        let ch = sql[i..].chars().next().expect("valid utf-8 index");
-        let ch_len = ch.len_utf8();
-
-        if in_single_quote {
-            current.push(ch);
-            if ch == '\'' {
-                if i + 1 < len && bytes[i + 1] == b'\'' {
-                    // Escaped single quote ''
-                    current.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single_quote = false;
-            }
-            i += ch_len;
-            continue;
-        }
-
-        // Line comment --
-        if ch == '-' && i + 1 < len && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Block comment /* ... */
-        if ch == '/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            continue;
-        }
-
-        if ch == '\'' {
-            in_single_quote = true;
-            current.push(ch);
-            i += ch_len;
-            continue;
-        }
-
-        if ch == ';' {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                statements.push(trimmed.to_string());
-            }
-            current.clear();
-            i += 1;
-            continue;
-        }
-
-        current.push(ch);
-        i += ch_len;
-    }
-
-    let trailing = current.trim();
-    if !trailing.is_empty() {
-        statements.push(trailing.to_string());
-    }
-    statements
-}
-
-/// Runs Pixel Arcade's PostgreSQL 17 schema migration (`migrations/0001_init.sql`) inside an
+/// Runs Pixel Arcade's PostgreSQL 17 schema migrations (`migrations/*.sql`) inside an
 /// advisory-locked transaction (`0x5041_5243_4144_4501`), recording applied versions in
 /// `_pa_migrations` so concurrent or repeated server boots are 100% idempotent.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), StorageError> {
@@ -138,22 +108,21 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), StorageError> {
     .execute(&mut *tx)
     .await?;
 
-    let already_applied: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _pa_migrations WHERE version = $1)")
-            .bind(MIGRATION_0001_VERSION)
-            .fetch_one(&mut *tx)
-            .await?;
-
-    if !already_applied {
-        for stmt in split_sql_statements(MIGRATION_0001_SQL) {
-            sqlx::query(&stmt).execute(&mut *tx).await?;
+    for (version, sql) in MIGRATIONS {
+        let already_applied: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _pa_migrations WHERE version = $1)")
+                .bind(version)
+                .fetch_one(&mut *tx)
+                .await?;
+        if already_applied {
+            continue;
         }
-
+        sqlx::raw_sql(sql).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO _pa_migrations (version, applied_at) VALUES ($1, NOW())")
-            .bind(MIGRATION_0001_VERSION)
+            .bind(version)
             .execute(&mut *tx)
             .await?;
-        tracing::info!(version = MIGRATION_0001_VERSION, "applied PostgreSQL schema migration");
+        tracing::info!(version, "applied PostgreSQL schema migration");
     }
 
     tx.commit().await?;
@@ -343,24 +312,83 @@ where
     Ok(total)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Recomputes a user's authoritative storage usage across ALL retained assets owned by that user:
+/// - All `rom_builds.archive_asset_id` belonging to any of the user's `roms` (active OR trashed,
+///   current OR superseded old builds)
+/// - All manual `rom_asset_refs.asset_id` (`import_batch_id IS NULL`) belonging to any of the user's
+///   `roms` (active OR trashed)
+///
+/// Assets are deduplicated per user by `asset_id`.
+pub async fn compute_user_used_bytes<'e, E>(executor: E, user_id: i64) -> Result<i64, StorageError>
+where
+    E: PgExecutor<'e>,
+{
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(a.file_size), 0)::BIGINT
+         FROM assets a
+         WHERE a.id IN (
+             SELECT rb.archive_asset_id
+             FROM rom_builds rb
+             INNER JOIN roms r ON r.id = rb.rom_id
+             WHERE r.user_id = $1 AND rb.archive_asset_id IS NOT NULL
+             UNION
+             SELECT rar.asset_id
+             FROM rom_asset_refs rar
+             INNER JOIN roms r ON r.id = rar.rom_id
+             WHERE r.user_id = $1 AND rar.import_batch_id IS NULL
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(executor)
+    .await?;
 
-    #[test]
-    fn splits_sql_statements_preserving_quotes_and_ignoring_comments() {
-        let script = r#"
-            -- leading comment; with semicolon
-            CREATE TABLE t1 (a TEXT DEFAULT 'semi;colon''s');
-            /* block; comment */
-            CREATE INDEX idx_t1 ON t1(a);
-        "#;
-        let stmts = split_sql_statements(script);
-        assert_eq!(stmts.len(), 2);
-        assert_eq!(
-            stmts[0],
-            "CREATE TABLE t1 (a TEXT DEFAULT 'semi;colon''s')"
-        );
-        assert_eq!(stmts[1], "CREATE INDEX idx_t1 ON t1(a)");
-    }
+    Ok(total)
+}
+
+/// Recomputes and persists `users.used_bytes` for one user using the unified quota formula.
+pub async fn recompute_user_used_bytes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+) -> Result<i64, StorageError> {
+    let used = compute_user_used_bytes(&mut **tx, user_id).await?;
+    sqlx::query("UPDATE users SET used_bytes = $1, updated_at = NOW() WHERE id = $2")
+        .bind(used)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(used)
+}
+
+/// Calibrates `users.used_bytes` for every user in the database, returning the number of rows
+/// whose stored `used_bytes` drifted and was corrected.
+pub async fn calibrate_all_users_used_bytes(pool: &PgPool) -> Result<u64, StorageError> {
+    let res = sqlx::query(
+        "WITH computed AS (
+             SELECT
+                 u.id,
+                 COALESCE((
+                     SELECT SUM(a.file_size)::BIGINT
+                     FROM assets a
+                     WHERE a.id IN (
+                         SELECT rb.archive_asset_id
+                         FROM rom_builds rb
+                         INNER JOIN roms r ON r.id = rb.rom_id
+                         WHERE r.user_id = u.id AND rb.archive_asset_id IS NOT NULL
+                         UNION
+                         SELECT rar.asset_id
+                         FROM rom_asset_refs rar
+                         INNER JOIN roms r ON r.id = rar.rom_id
+                         WHERE r.user_id = u.id AND rar.import_batch_id IS NULL
+                     )
+                 ), 0) AS actual_bytes
+             FROM users u
+         )
+         UPDATE users u
+         SET used_bytes = c.actual_bytes, updated_at = NOW()
+         FROM computed c
+         WHERE u.id = c.id AND u.used_bytes IS DISTINCT FROM c.actual_bytes",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }

@@ -73,9 +73,14 @@ function browserHarnessPlugin(controlMessages) {
   const virtualModules = new Map([
     ['test:router', `
       export function useRoute() {
-        return { query: window.__testRole === 'solo' ? {} : { room: 'ROOM1' } }
+        const isSolo = window.__testRole === 'solo'
+        return {
+          path: '/play/7',
+          fullPath: isSolo ? '/play/7' : '/play/7?room=ROOM1',
+          query: isSolo ? {} : { room: 'ROOM1' },
+        }
       }
-      export function useRouter() { return { push() {} } }
+      export function useRouter() { return { push() {}, replace() {}, beforeEach: () => () => {} } }
     `],
     ['test:api', `
       const build = {
@@ -87,20 +92,37 @@ function browserHarnessPlugin(controlMessages) {
           jsUrl: '/fbneo.js', wasmUrl: '/fbneo.wasm', bios: [],
         },
       }
-      const rom = { id: 7, title: '拳皇 97', platform: 'arcade', activeBuild: build }
+      const rom = {
+        id: 7,
+        title: '拳皇 97',
+        localizedTitle: { zh: '拳皇 97', en: "The King of Fighters '97" },
+        platform: 'arcade',
+        activeBuild: build,
+      }
+      export function defaultCodeForStatus(status) { return status >= 500 ? 'internal' : 'request_failed' }
+      export function localizeApiError(_status, raw, _code) { return raw || '请求失败' }
+      export function formatApiError(err, fallback = '操作失败') { return err?.message || fallback }
+      export function onAuthExpired() { return () => {} }
       export const api = {
-        romsMine: async () => ({ roms: [rom] }),
-        romsPublic: async () => ({ roms: [] }),
+        romDetail: async () => rom,
+        romsMine: async () => ({ roms: [rom], total: 1, page: 1, limit: 60, hasMore: false }),
+        romsPublic: async () => ({ roms: [], total: 0, page: 1, limit: 60, hasMore: false }),
         romVersions: async () => ({ versions: [rom] }),
         roomJoin: async () => ({
-          roomCode: 'ROOM1', romId: 7, romTitle: '拳皇 97', romPlatform: 'arcade',
-          romSetName: 'kof97', romVersionLabel: null, romVariantKind: null,
-          romBuildId: 41, coreName: 'fbneo', coreVersion: '1.0.0',
-          coreArtifactFingerprint: 'toolbar-test-core', allowPlay: true,
+          room: {
+            code: 'ROOM1', roomCode: 'ROOM1', romId: 7, romTitle: '拳皇 97',
+            localizedTitle: { zh: '拳皇 97', en: "The King of Fighters '97" },
+            romPlatform: 'arcade', romSetName: 'kof97', romVersionLabel: null, romVariantKind: null,
+            romBuildId: 41, coreName: 'fbneo', coreVersion: '1.0.0',
+            coreArtifactFingerprint: 'toolbar-test-core', allowPlay: true, romIsPublic: true,
+          },
+          ticket: 'toolbar-test-ticket',
         }),
         romBuild: async () => ({ build }),
         saveSlots: async () => ({ slots: [], sram: { exists: false, size: null, updatedAt: null } }),
+        savesMine: async () => ({ saves: [], total: 0, page: 1, limit: 50, hasMore: false }),
         saveUpload: async () => ({}),
+        saveUploadMultipart: async () => ({}),
         saveThumbnailUpload: async () => ({}),
         saveDelete: async () => ({ ok: true }),
         saveLoad: async () => null,
@@ -135,6 +157,7 @@ function browserHarnessPlugin(controlMessages) {
         return {
           connected,
           on: (event, handler) => handlers.set(event, handler),
+          setTicket() {},
           connect() {
             connected.value = true
             queueMicrotask(() => handlers.get('welcome')?.({
@@ -182,7 +205,7 @@ function browserHarnessPlugin(controlMessages) {
             })
             return true
           },
-          sendData() {}, startCall() {}, closePeer() {},
+          sendData() {}, sendInputState() {}, startCall() {}, closePeer() {}, updateViewerCount() {},
           async handleOffer() {}, async handleAnswer() {}, async handleIce() {},
           close() {
             closed = true
@@ -221,8 +244,8 @@ function browserHarnessPlugin(controlMessages) {
       if (source.endsWith('/composables/useAuth.js') || source === './useAuth.js') return '\0test:auth'
       if (source.endsWith('/composables/nostalgist.js')) return '\0test:nostalgist'
       if (source.endsWith('/composables/useGamepads.js')) return '\0test:gamepads'
-      if (source.endsWith('/composables/useRoomSignal.js')) return '\0test:signal'
-      if (source.endsWith('/composables/useWebRTC.js')) return '\0test:webrtc'
+      if (source.endsWith('/composables/useRoomSignal.js') || source === './useRoomSignal.js') return '\0test:signal'
+      if (source.endsWith('/composables/useWebRTC.js') || source === './useWebRTC.js') return '\0test:webrtc'
       if (source.endsWith('/components/emulator-portal/EmulatorPortal.vue')) return '\0test:emulator-portal'
       if (
         source.endsWith('/components/emulator-portal/VirtualGamepad.vue')
@@ -257,7 +280,7 @@ function browserHarnessPlugin(controlMessages) {
         }
         if (url.pathname !== TEST_PATH) return next()
         const html = url.searchParams.get('view') === 'player' ? playerTestPage() : toolbarTestPage()
-        viteServer.transformIndexHtml(request.url || TEST_PATH, html).then((transformed) => {
+        viteServer.transformIndexHtml(url.pathname, html).then((transformed) => {
           response.statusCode = 200
           response.setHeader('Content-Type', 'text/html; charset=utf-8')
           response.end(transformed)

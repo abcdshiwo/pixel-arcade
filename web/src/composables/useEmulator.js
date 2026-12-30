@@ -6,11 +6,19 @@ import { ref, shallowRef, onBeforeUnmount } from 'vue'
 import { prepareEmulator } from './nostalgist.js'
 import { installAudioContextCapture } from '../utils/audioGainBridge.js'
 
-// Some libretro cores probe `navigator.mediaDevices.getUserMedia` on boot,
-// which pops an unwanted camera-permission prompt. We null it out during
-// start() and restore immediately after — lifted from retroassembly.
-const originalGetUserMedia = globalThis.navigator?.mediaDevices?.getUserMedia
-  ?.bind(globalThis.navigator.mediaDevices)
+// Serialize the `emu.start()` global-hook window (AudioContext capture,
+// getUserMedia suppression, DOM listener tracking) across overlapping boots
+// so concurrent boots can never leave global AudioContext or addEventListener
+// permanently patched. `destroy()` never waits on this lock.
+let startCriticalSection = Promise.resolve()
+
+function acquireStartLock() {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const prev = startCriticalSection
+  startCriticalSection = prev.then(() => gate, () => gate)
+  return prev.then(() => release)
+}
 
 export function createPortalCanvas(documentRef = globalThis.document) {
   const canvas = documentRef.createElement('canvas')
@@ -41,6 +49,92 @@ export function normalizePortalCanvas(canvas) {
   return canvas
 }
 
+// Nostalgist's built-in `recordGlobalDOMEventListeners()` stores listeners in a
+// plain object keyed by event type, overwriting earlier listeners of the same
+// type so `exit()` leaks them on repeated play sessions. Patch the instance to
+// record every listener in an array and remove all of them on exit.
+function patchNostalgistListenerTracking(emu) {
+  const internal = emu?.getEmulator?.()
+  if (!internal || typeof internal.recordGlobalDOMEventListeners !== 'function') {
+    return { restoreTargets: () => {}, removeAll: () => {} }
+  }
+
+  const tracked = new Map()
+  const savedTargets = new Map()
+  let targetsRestored = false
+
+  const origRemove = typeof internal.removeGlobalDOMEventListeners === 'function'
+    ? internal.removeGlobalDOMEventListeners.bind(internal)
+    : null
+
+  const restoreTargets = () => {
+    if (targetsRestored) return
+    targetsRestored = true
+    for (const [eventTarget, saved] of savedTargets) {
+      try {
+        if (saved.hadOwn) eventTarget.addEventListener = saved.prevAdd
+        else delete eventTarget.addEventListener
+      } catch {}
+    }
+    savedTargets.clear()
+  }
+
+  const removeAll = () => {
+    restoreTargets()
+    for (const [eventTarget, list] of tracked) {
+      for (const { type, listener, options } of list) {
+        try { eventTarget.removeEventListener(type, listener, options) } catch {}
+      }
+      list.length = 0
+    }
+    tracked.clear()
+    try { origRemove?.() } catch {}
+  }
+
+  internal.recordGlobalDOMEventListeners = function recordAllGlobalDOMEventListeners() {
+    const targets = [globalThis, globalThis.document].filter(Boolean)
+    targetsRestored = false
+    for (const eventTarget of targets) {
+      if (savedTargets.has(eventTarget)) continue
+      const hadOwn = Object.prototype.hasOwnProperty.call(eventTarget, 'addEventListener')
+      const prevAdd = hadOwn ? eventTarget.addEventListener : null
+      savedTargets.set(eventTarget, { hadOwn, prevAdd })
+      eventTarget.addEventListener = (...args) => {
+        const [type, listener, options] = args
+        let list = tracked.get(eventTarget)
+        if (!list) {
+          list = []
+          tracked.set(eventTarget, list)
+        }
+        list.push({ type, listener, options })
+        return EventTarget.prototype.addEventListener.apply(eventTarget, args)
+      }
+    }
+  }
+
+  internal.removeGlobalDOMEventListeners = removeAll
+  return { restoreTargets, removeAll }
+}
+
+function releaseNostalgistReferences(emu) {
+  try {
+    const internal = emu?.getEmulator?.()
+    if (!internal) return
+    try { internal.emscripten?.JSEvents?.removeAllEventListeners?.() } catch {}
+    if (internal.emscripten?.Module) {
+      try { internal.emscripten.Module.canvas = null } catch {}
+    }
+    internal.emscripten = null
+    internal.fileSystem = null
+    internal.options = null
+    internal.messageQueue = []
+    if (internal.eventListeners) {
+      internal.eventListeners.beforeLaunch = []
+      internal.eventListeners.onLaunch = []
+    }
+  } catch {}
+}
+
 export function useEmulator({
   documentRef = globalThis.document,
   navigatorRef = globalThis.navigator,
@@ -61,9 +155,12 @@ export function useEmulator({
   let lifecycleEpoch = 0
   let activeBoots = 0
   let audioController = null
+  let audioCloseAll = null
   let currentVolume = 1
   let currentMuted = false
   let lastBootOptions = null
+  let currentListenerCleanup = null
+  const exitedEmus = new WeakSet()
 
   function closeAudioController(ctrl) {
     try {
@@ -71,12 +168,21 @@ export function useEmulator({
     } catch {}
   }
 
-  async function cleanupBoot(emu, canvasElement, emulatorCanvas = null, exitEmulator = true) {
+  async function exitEmulatorOnce(emu) {
+    if (!emu || exitedEmus.has(emu)) return
+    exitedEmus.add(emu)
+    try { await emu.exit?.() } catch {}
+  }
+
+  async function cleanupBoot(emu, canvasElement, emulatorCanvas = null, listenerCleanup = null, forceExit = true) {
     if (instance.value === emu) instance.value = null
     if (currentCanvas === emulatorCanvas || currentCanvas === canvasElement) currentCanvas = null
-    if (exitEmulator) {
-      try { await emu?.exit?.() } catch {}
+    if (forceExit) {
+      await exitEmulatorOnce(emu)
     }
+    try { listenerCleanup?.() } catch {}
+    if (listenerCleanup && currentListenerCleanup === listenerCleanup) currentListenerCleanup = null
+    releaseNostalgistReferences(emu)
     emulatorCanvas?.remove?.()
     if (canvasElement !== emulatorCanvas) canvasElement?.remove?.()
   }
@@ -95,6 +201,8 @@ export function useEmulator({
     muted,
     retroarchConfig = {},
     shader,
+    signal,
+    onProgress,
   }) {
     if (!wrapperRef.value) throw new Error('wrapper not mounted')
     if (instance.value) return instance.value
@@ -115,6 +223,7 @@ export function useEmulator({
     isPaused.value = false
     isFastForward.value = false
     audioController = null
+    audioCloseAll = null
     activeBoots += 1
     booting.value = true
     error.value = null
@@ -122,6 +231,9 @@ export function useEmulator({
     let canvasElement = null
     let emulatorCanvas = null
     let emu = null
+    let localAudioController = null
+    let localAudioCloseAll = null
+    let listenerTracker = { restoreTargets: () => {}, removeAll: () => {} }
     try {
       // Accept either a unified `rom` (object | array | url) or the legacy
       // romUrl/romFileName pair. Normalising here keeps callers flexible.
@@ -141,6 +253,8 @@ export function useEmulator({
         retroarchConfig,
         shader,
         element: canvasElement,
+        signal,
+        onProgress,
       })
 
       // Re-check mount: prepareEmulator is async (seconds), the component may
@@ -156,17 +270,43 @@ export function useEmulator({
       currentCanvas = emulatorCanvas
       if (!emulatorCanvas.isConnected) wrapperRef.value.append(emulatorCanvas)
 
-      const audioCapture = installAudioContextCapture(globalThis, {
-        volume: currentVolume,
-        muted: currentMuted,
-      })
-      try { navigatorRef.mediaDevices.getUserMedia = null } catch {}
-      try { await emu.start() }
-      finally {
-        audioCapture.restoreConstructor()
-        try { navigatorRef.mediaDevices.getUserMedia = originalGetUserMedia } catch {}
+      listenerTracker = patchNostalgistListenerTracking(emu)
+      currentListenerCleanup = listenerTracker.removeAll
+
+      const releaseStartLock = await acquireStartLock()
+      try {
+        if (bootEpoch !== lifecycleEpoch || !wrapperRef.value || instance.value !== emu) {
+          await cleanupBoot(emu, canvasElement, emulatorCanvas, listenerTracker.removeAll)
+          return null
+        }
+
+        const audioCapture = installAudioContextCapture(globalThis, {
+          volume: currentVolume,
+          muted: currentMuted,
+        })
+        const mediaDevices = navigatorRef?.mediaDevices
+        const hadGetUserMedia = Boolean(mediaDevices && 'getUserMedia' in mediaDevices)
+        const savedGetUserMedia = hadGetUserMedia ? mediaDevices.getUserMedia : undefined
+        try {
+          if (mediaDevices) mediaDevices.getUserMedia = null
+        } catch {}
+
+        try {
+          await emu.start()
+        } finally {
+          listenerTracker.restoreTargets()
+          localAudioController = audioCapture.controller
+          localAudioCloseAll = audioCapture.closeAll
+          audioController = localAudioController
+          audioCloseAll = localAudioCloseAll
+          audioCapture.restoreConstructor()
+          try {
+            if (mediaDevices && hadGetUserMedia) mediaDevices.getUserMedia = savedGetUserMedia
+          } catch {}
+        }
+      } finally {
+        releaseStartLock()
       }
-      audioController = audioCapture.controller
 
       // Keep the portal layout authoritative if a core/startup hook writes
       // Nostalgist's defaults again while the emulator is starting.
@@ -180,13 +320,18 @@ export function useEmulator({
         || !wrapperRef.value
         || instance.value !== emu
       ) {
-        closeAudioController(audioCapture.controller)
-        if (audioController === audioCapture.controller) audioController = null
+        if (localAudioCloseAll) {
+          try { localAudioCloseAll() } catch {}
+        } else {
+          closeAudioController(localAudioController)
+        }
+        if (audioController === localAudioController) audioController = null
+        if (audioCloseAll === localAudioCloseAll) audioCloseAll = null
         await cleanupBoot(
           emu,
           canvasElement,
           emulatorCanvas,
-          instance.value === emu,
+          listenerTracker.removeAll,
         )
         return null
       }
@@ -204,14 +349,19 @@ export function useEmulator({
         || !wrapperRef.value
         || instance.value !== emu
       ) {
-        closeAudioController(audioCapture.controller)
-        if (audioController === audioCapture.controller) audioController = null
+        if (localAudioCloseAll) {
+          try { localAudioCloseAll() } catch {}
+        } else {
+          closeAudioController(localAudioController)
+        }
+        if (audioController === localAudioController) audioController = null
+        if (audioCloseAll === localAudioCloseAll) audioCloseAll = null
         try { await acquiredWakeLock?.release?.() } catch {}
         await cleanupBoot(
           emu,
           canvasElement,
           emulatorCanvas,
-          instance.value === emu,
+          listenerTracker.removeAll,
         )
         return null
       }
@@ -219,14 +369,20 @@ export function useEmulator({
 
       return emu
     } catch (err) {
-      closeAudioController(audioController)
+      if (localAudioCloseAll || audioCloseAll) {
+        try { (localAudioCloseAll || audioCloseAll)() } catch {}
+      } else {
+        closeAudioController(localAudioController || audioController)
+      }
       audioController = null
+      audioCloseAll = null
       const staleBoot = bootEpoch !== lifecycleEpoch || !wrapperRef.value
         || (emu !== null && instance.value !== emu)
       await cleanupBoot(
         emu,
         canvasElement,
         emulatorCanvas,
+        listenerTracker.removeAll,
         !staleBoot,
       )
       if (staleBoot) return null
@@ -238,13 +394,36 @@ export function useEmulator({
     }
   }
 
+  async function captureCanvasPngBlob() {
+    if (typeof currentCanvas?.toBlob !== 'function') return null
+    const runCapture = () => new Promise((resolve) => {
+      try {
+        currentCanvas.toBlob((blob) => resolve(blob || null), 'image/png')
+      } catch {
+        resolve(null)
+      }
+    })
+    // Run inside requestAnimationFrame so WebGL canvases with preserveDrawingBuffer=false
+    // still contain the drawn frame instead of returning a transparent buffer.
+    if (typeof requestAnimationFrame === 'function') {
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => { runCapture().then(resolve) })
+      })
+    }
+    return runCapture()
+  }
+
   async function saveStateBundle() {
     if (!instance.value) return null
     const res = await instance.value.saveState()
     if (!res) return null
+    const raThumb = res.thumbnail ?? null
+    // Prefer RetroArch's software-rendered savestate thumbnail (never blank on WebGL),
+    // and fall back to a rAF-timed live canvas capture when the core omits one.
+    const thumbnail = (raThumb && raThumb.size > 0) ? raThumb : await captureCanvasPngBlob()
     return {
       state: res.state ?? res,
-      thumbnail: res.thumbnail ?? null,
+      thumbnail,
     }
   }
 
@@ -309,9 +488,32 @@ export function useEmulator({
     return rawBlob
   }
 
+  async function waitAnimationFrames(count = 3) {
+    if (typeof requestAnimationFrame !== 'function') return
+    for (let i = 0; i < count; i += 1) {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    }
+  }
+
   async function loadState(blobOrArrayBuffer) {
     if (!instance.value) return
-    await instance.value.loadState(blobOrArrayBuffer)
+    const inst = instance.value
+    const wasPaused = isPaused.value
+    await inst.loadState(blobOrArrayBuffer)
+    // RetroArch applies LOAD_STATE on the next running frame; briefly unpause
+    // for a few animation frames when paused so the emulator loop reliably
+    // decodes and renders the loaded frame before pausing again.
+    if (wasPaused && instance.value === inst && isPaused.value) {
+      try {
+        if (typeof inst.resume === 'function' && typeof inst.pause === 'function') {
+          inst.resume()
+          await waitAnimationFrames(3)
+          if (instance.value === inst && isPaused.value) {
+            inst.pause()
+          }
+        }
+      } catch {}
+    }
   }
 
   function extractSram() {
@@ -355,6 +557,7 @@ export function useEmulator({
 
   function restart() {
     if (!instance.value) return
+    if (isFastForward.value) setFastForward(false)
     instance.value.restart?.()
     isPaused.value = false
   }
@@ -428,20 +631,34 @@ export function useEmulator({
     }
   }
 
-  async function destroy() {
+  async function destroy({ keepBootOptions = false } = {}) {
     lifecycleEpoch += 1
     const inst = instance.value
     const ctrl = audioController
+    const closeAllAudio = audioCloseAll
+    const cleanupListeners = currentListenerCleanup
+    const canvasEl = currentCanvas
     instance.value = null
     currentCanvas = null
     audioController = null
+    audioCloseAll = null
+    currentListenerCleanup = null
+    if (!keepBootOptions) lastBootOptions = null
     isPaused.value = false
     isFastForward.value = false
-    closeAudioController(ctrl)
+    if (closeAllAudio) {
+      try { closeAllAudio() } catch {}
+    } else {
+      closeAudioController(ctrl)
+    }
     try { await wakeLock?.release() } catch {}
     wakeLock = null
-    if (!inst) return
-    try { await inst.exit() } catch {}
+    if (inst) {
+      await exitEmulatorOnce(inst)
+      releaseNostalgistReferences(inst)
+    }
+    try { cleanupListeners?.() } catch {}
+    canvasEl?.remove?.()
   }
 
   async function reboot({ retroarchConfig, sram, state } = {}) {
@@ -453,10 +670,11 @@ export function useEmulator({
       volume: currentVolume,
       muted: currentMuted,
     }
-    await destroy()
+    await destroy({ keepBootOptions: true })
     const bootedInstance = await boot(nextOptions)
     if (bootedInstance && state) {
       await loadState(state)
+      await waitAnimationFrames(2)
     }
     return bootedInstance
   }

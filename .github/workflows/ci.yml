@@ -17,8 +17,8 @@ permissions:
 
 jobs:
   rust:
-    name: Rust Workspace (Test & Release Build)
-    runs-on: ubuntu-latest
+    name: Rust Workspace (Fmt, Clippy, Test & Release Build)
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -45,17 +45,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
+      - name: Install stable Rust toolchain (rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Verify PostgreSQL 17 superuser & pg_trgm extension readiness
         env:
           PGPASSWORD: pixel
         run: |
           psql -h 127.0.0.1 -U pixel -d pixel_arcade -v ON_ERROR_STOP=1 -c "SELECT current_setting('is_superuser'); CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+
+      - name: Install share-image fonts (same packages as the Dockerfile)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-core fonts-symbola fonts-dejavu-core
 
       - name: Run workspace unit and PostgreSQL 17 integration tests
         run: cargo test --workspace
@@ -65,9 +76,18 @@ jobs:
           cargo build --release --bins
           ./target/release/pixel-arcade-cli --version
 
+      - name: Upload release binaries for E2E job
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-release-bins
+          path: |
+            target/release/pixel-arcade
+            target/release/pixel-arcade-cli
+          retention-days: 1
+
   web:
-    name: Vue 3 Frontend (Test & Build)
-    runs-on: ubuntu-latest
+    name: Vue 3 Frontend (Unit, Component, Browser & Build)
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web
@@ -89,8 +109,126 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev
 
-      - name: Run frontend test suite
+      - name: Run frontend unit and component tests
         run: npm test
 
       - name: Build production SPA bundle
         run: npm run build
+
+      - name: Install Playwright Chromium for browser suite
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Run frontend browser suite
+        run: npm run test:browser
+
+      - name: Upload web/dist bundle for E2E job
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  e2e:
+    name: Full-Stack Linux E2E (Rust Release + PG17 + Chromium)
+    needs: [rust, web]
+    runs-on: ubuntu-24.04
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-release-bins
+          path: target/release
+
+      - name: Mark binaries executable
+        run: chmod +x target/release/pixel-arcade target/release/pixel-arcade-cli
+
+      - name: Download built web/dist bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Install Playwright Chromium & locate executable
+        working-directory: web
+        run: |
+          npx playwright-core install --with-deps chromium
+          CHROME_PATH="$(node -e "import('playwright-core').then(({ chromium }) => console.log(chromium.executablePath()))")"
+          echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=${CHROME_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Ensure psql client is installed
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client)
+
+      - name: Run full-stack E2E suite
+        working-directory: web
+        env:
+          PG_TEST_PORT: "5432"
+        run: node --test test/e2e/*.spec.mjs
+
+  docker-and-config:
+    name: Docker Image & Config Validation
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell scripts syntax
+        run: sh -n deploy/healthcheck.sh
+
+      - name: Validate Nginx config template (nginx -t)
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          mkdir -p "${TMP_DIR}/etc/letsencrypt/live/arcade.example.com"
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 \
+            -subj "/CN=arcade.example.com" \
+            -keyout "${TMP_DIR}/etc/letsencrypt/live/arcade.example.com/privkey.pem" \
+            -out "${TMP_DIR}/etc/letsencrypt/live/arcade.example.com/fullchain.pem"
+          docker run --rm \
+            -v "${PWD}/deploy/nginx/pixel-arcade.conf:/etc/nginx/conf.d/pixel-arcade.conf:ro" \
+            -v "${TMP_DIR}/etc/letsencrypt:/etc/letsencrypt:ro" \
+            nginx:1.27-alpine \
+            nginx -t
+
+      - name: Build production Docker image (smoke check, no push)
+        run: docker build -t pixel-arcade:ci .
+
+      - name: Ensure no proprietary BIOS files are bundled into image
+        run: |
+          FOUND="$(docker run --rm --entrypoint sh pixel-arcade:ci -c 'find /app/data/bios -type f 2>/dev/null || true')"
+          if [ -n "${FOUND}" ]; then
+            echo "ERROR: proprietary BIOS files leaked into image:"
+            echo "${FOUND}"
+            exit 1
+          fi
+          echo "OK: /app/data/bios is empty in image."

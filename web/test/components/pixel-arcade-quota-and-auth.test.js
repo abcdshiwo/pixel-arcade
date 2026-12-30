@@ -9,12 +9,16 @@ const harness = vi.hoisted(() => ({
     romsTrash: vi.fn(),
     romFavorite: vi.fn(),
     romUnfavorite: vi.fn(),
+    adminStats: vi.fn(),
     adminSettings: vi.fn(),
     adminUpdateSettings: vi.fn(),
     adminUsers: vi.fn(),
     adminRoms: vi.fn(),
     adminUpdateUser: vi.fn(),
     adminDeleteUser: vi.fn(),
+    adminResetUserPassword: vi.fn(),
+    adminRooms: vi.fn(),
+    adminCloseRoom: vi.fn(),
   },
   auth: null,
   settings: null,
@@ -92,6 +96,17 @@ beforeEach(() => {
     guestPlayEnabled: '0',
     allowUserPublicUpload: '0',
   })
+  harness.api.adminStats.mockResolvedValue({
+    userCount: 2,
+    adminCount: 1,
+    disabledUserCount: 0,
+    romCount: 0,
+    publicRomCount: 0,
+    activeRoomCount: 0,
+    onlineRoomCount: 0,
+    totalUsedBytes: 0,
+    saveCount: 0,
+  })
   harness.api.adminUsers.mockResolvedValue({ users: [] })
   harness.api.adminRoms.mockResolvedValue({ roms: [] })
 })
@@ -132,13 +147,43 @@ describe('Pixel Arcade Rebranding, Registration Toggle & Public Storage Quota UI
       },
     })
     const footerText = appWrapper.get('.app-footer').text()
-    expect(footerText).toBe('像素游戏厅 · Pixel Arcade v1.0 · Maintained by abcdshiwo')
+    expect(footerText).toBe('像素游戏厅 · v1.0 · 由 abcdshiwo 维护 · 开源许可')
+    expect(appWrapper.get('.app-footer .footer-link').attributes('href')).toBe(
+      'https://github.com/abcdshiwo/pixel-arcade/blob/main/THIRD_PARTY_NOTICES.md',
+    )
     expect(footerText).not.toContain('童年游戏厅')
     expect(footerText).not.toContain('YiZe')
 
     appWrapper.unmount()
     headerWrapper.unmount()
     authWrapper.unmount()
+  })
+
+  test('AppHeader restores focus to user chip when ChangePasswordDialog closes', async () => {
+    const headerWrapper = mount(AppHeader, {
+      attachTo: document.body,
+      global: {
+        components: { RouterLink: RouterLinkStub },
+        stubs: {
+          ChangePasswordDialog: {
+            template: '<div data-testid="cp-stub"><button data-testid="cp-close" @click="$emit(\'close\')">close</button></div>',
+          },
+        },
+      },
+    })
+
+    await headerWrapper.get('.user-chip').trigger('click')
+    await nextTick()
+    const items = headerWrapper.findAll('[role="menuitem"]')
+    await items[0].trigger('click')
+    await nextTick()
+
+    await headerWrapper.get('[data-testid="cp-close"]').trigger('click')
+    await nextTick()
+    await nextTick()
+
+    expect(document.activeElement).toBe(headerWrapper.get('.user-chip').element)
+    headerWrapper.unmount()
   })
 
   test('hides register switch in Auth (clamping mode to login) and switches Gallery CTA to /auth when registrationEnabled is false', async () => {

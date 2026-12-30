@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 
 import * as emulatorModule from '../../src/composables/useEmulator.js'
@@ -132,7 +131,8 @@ test('buildEmulatorOptions retains emulator configuration and supplied canvas', 
   assert.equal(options.rom, rom)
   assert.equal(options.element, canvas)
   assert.equal(options.retroarchConfig.input_player1_a, 'k')
-  assert.equal(options.retroarchConfig.rewind_enable, true)
+  assert.equal(options.retroarchConfig.rewind_enable, false)
+  assert.equal(options.retroarchConfig.run_ahead_enabled, false)
 })
 
 test('resolveBuildArtifacts starts split builds with the primary archive while retaining its parent', async () => {
@@ -310,117 +310,4 @@ test('a wake lock resolved after destroy is released and the stale boot is cance
 
   await controls.destroy()
   assert.equal(releaseCalls, 1)
-})
-
-test('input settings explain that remapped controls apply after re-entering the game', async () => {
-  const source = await readFile(
-    new URL('../../src/components/InputSettings.vue', import.meta.url),
-    'utf8',
-  )
-
-  assert.match(source, /键位保存在当前浏览器，重新进入游戏后生效。/)
-})
-
-test('mobile toolbar does not hide the keyboard settings button', async () => {
-  const source = await readFile(
-    new URL('../../src/components/emulator-portal/GameOverlay.vue', import.meta.url),
-    'utf8',
-  )
-
-  assert.doesNotMatch(
-    source,
-    /\.bar-btn-keys\s*\{\s*display\s*:\s*none\s*;?\s*\}/,
-  )
-})
-
-test('player waits for user-specific input mapping before mounting the emulator', async () => {
-  const source = await readFile(
-    new URL('../../src/views/Player.vue', import.meta.url),
-    'utf8',
-  )
-
-  assert.match(source, /v-if="emulatorReady"/)
-  assert.match(source, /const emulatorReady = computed\([\s\S]*!!rom\.value[\s\S]*biosReady\.value[\s\S]*!authLoading\.value/)
-  assert.match(source, /watch\(emulatorReady,[\s\S]*freezeBootMappings\(\)/)
-})
-
-test('Player and EmulatorPortal wire generation and Blob identity guards into runtime switching', async () => {
-  const [player, portal] = await Promise.all([
-    readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8'),
-    readFile(new URL('../../src/components/emulator-portal/EmulatorPortal.vue', import.meta.url), 'utf8'),
-  ])
-
-  assert.match(player, /createArtifactGenerationGuard/)
-  assert.match(player, /isCurrent\(/)
-  assert.match(portal, /runtimeRomKey\(props\.rom\)/)
-})
-
-test('MyRoms can unpublish a public build even after compatibility regresses', async () => {
-  const source = await readFile(new URL('../../src/views/MyRoms.vue', import.meta.url), 'utf8')
-  assert.match(source, /:disabled="!canPublishRom\(rom\) && !rom\.isPublic"/)
-  assert.match(source, /if \(rom\.isPublic\) return '设为私密'/)
-})
-
-test('room Player boots only the room locked build and disables version switching', async () => {
-  const source = await readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8')
-
-  assert.match(source, /api\.roomJoin\(roomCode(?:\.value)?, pw\)/)
-  assert.match(source, /api\.romBuild\(room\.romBuildId\)/)
-  assert.match(source, /activeBuild:\s*locked\?\.build/)
-  assert.match(source, /v-if="!isRoomMode && siblings\.length > 1"/)
-  assert.match(source, /if \(isRoomMode(?:\.value)?\) return/)
-})
-
-test('save state client and Player scope cloud and local saves to the immutable build', async () => {
-  const [player, client] = await Promise.all([
-    readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8'),
-    readFile(new URL('../../src/api/client.js', import.meta.url), 'utf8'),
-  ])
-
-  assert.match(client, /saveLoad:\s*async \(romId, buildId, slot = 0\)/)
-  assert.match(client, /buildId=\$\{encodeURIComponent\(buildId\)\}/)
-  assert.match(client, /saveUpload:\s*async \(romId, buildId, blob, slot = 0\)/)
-  assert.match(player, /state:\$\{build\.id\}:\$\{build\.core\.artifactFingerprint\}:\$\{build\.contentManifestSha256\}/)
-  assert.match(player, /function legacySaveKey\(\)[\s\S]*state:\$\{platformInfo\.value\.core\}:\$\{romMeta\.value\.id\}/)
-  assert.match(player, /legacySaveDecisionKey/)
-  assert.match(player, /window\.confirm/)
-})
-
-test('arcade CRT preference controls both local canvas and guest video without rebooting', async () => {
-  const [player, overlay] = await Promise.all([
-    readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8'),
-    readFile(new URL('../../src/components/emulator-portal/GameOverlay.vue', import.meta.url), 'utf8'),
-  ])
-
-  assert.match(player, /const CRT_STORAGE_KEY = ['"]player:crt:arcade['"]/)
-  assert.match(player, /localStorage\.getItem\(CRT_STORAGE_KEY\) === ['"]1['"]/)
-  assert.match(player, /localStorage\.setItem\(CRT_STORAGE_KEY, crtEnabled\.value \? ['"]1['"] : ['"]0['"]\)/)
-  assert.match(player, /:can-toggle-crt="isArcade"/)
-  assert.match(player, /@toggle-crt="toggleCrt"/)
-  assert.match(player, /EmulatorPortal[\s\S]*'crt-enabled': crtEnabled/)
-  assert.match(player, /guest-view[\s\S]*'crt-enabled': crtEnabled/)
-  assert.match(player, /remote-video[\s\S]*'stream-visible': remoteStreamActive/)
-  assert.match(player, /\.crt-display\.crt-enabled::before[\s\S]*repeating-linear-gradient/)
-  assert.match(player, /\.crt-display\.crt-enabled::after[\s\S]*radial-gradient/)
-  assert.match(player, /pointer-events:\s*none/)
-  assert.match(player, /\.remote-video[\s\S]*opacity:\s*0[\s\S]*\.remote-video\.stream-visible\s*\{\s*opacity:\s*1/)
-  assert.match(overlay, /aria-pressed="crtEnabled"/)
-})
-
-test('arcade toolbar exposes mapped coin and start controls', async () => {
-  const [player, overlay] = await Promise.all([
-    readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8'),
-    readFile(new URL('../../src/components/emulator-portal/GameOverlay.vue', import.meta.url), 'utf8'),
-  ])
-
-  assert.match(player, /:can-use-arcade-controls="isArcade"/)
-  assert.match(player, /:arcade-controls-enabled="arcadeControlsEnabled"/)
-  assert.match(player, /@coin="pressArcadeControl\('select'\)"/)
-  assert.match(player, /@start="pressArcadeControl\('start'\)"/)
-  assert.match(player, /startMappedPulse\('p1', player1KeyMap\.value, button\)/)
-  assert.match(player, /CONTROL_PULSE_MS\s*=\s*150/)
-  assert.match(player, /for \(const target of \[window, document\]\)/)
-  assert.match(player, /ref="playerRef"/)
-  assert.match(overlay, /data-testid="coin-button"/)
-  assert.match(overlay, /data-testid="start-button"/)
 })

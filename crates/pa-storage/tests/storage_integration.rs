@@ -104,11 +104,10 @@ impl Drop for IsolatedTestDb {
                 rt.block_on(async move {
                     pool.close().await;
                     if let Ok(admin_pool) = connect_pool(&admin_url, 1).await {
-                        let _ = sqlx::query(&format!(
-                            "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
-                        ))
-                        .execute(&admin_pool)
-                        .await;
+                        let _ =
+                            sqlx::query(&format!("DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
+                                .execute(&admin_pool)
+                                .await;
                         admin_pool.close().await;
                     }
                 });
@@ -277,7 +276,13 @@ async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
     assert!(store.key_exists(&stored.key).await.unwrap());
     assert_eq!(
         store
-            .redirect_download_url(&stored.key, Some("rom.zip"))
+            .redirect_download_url(
+                &stored.key,
+                Some("rom.zip"),
+                true,
+                false,
+                Some("application/octet-stream")
+            )
             .unwrap(),
         None
     );
@@ -324,9 +329,7 @@ async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
         .expect_err("must reject stream exceeding 70 KiB");
     assert!(matches!(
         abort_err,
-        StorageError::PayloadTooLarge {
-            max_bytes: 71_680
-        }
+        StorageError::PayloadTooLarge { max_bytes: 71_680 }
     ));
     // 3 chunks * 32 KiB = 96 KiB > 70 KiB -> must stop immediately on chunk 3 and never poll chunks 4..10!
     assert_eq!(
@@ -353,9 +356,7 @@ async fn local_fs_blob_store_streaming_abort_dedup_and_ranges() {
         .expect_err("must reject stream exceeding 100 KiB after >64 KiB flush");
     assert!(matches!(
         flushed_abort_err,
-        StorageError::PayloadTooLarge {
-            max_bytes: 102_400
-        }
+        StorageError::PayloadTooLarge { max_bytes: 102_400 }
     ));
     assert_eq!(flushed_polled.load(Ordering::SeqCst), 4);
     assert_eq!(
@@ -512,7 +513,9 @@ fn verify_header_sigv4(
     let expected_scope = format!("{date_stamp}/{}/s3/aws4_request", state.region);
     let expected_cred = format!("{}/{expected_scope}", state.access_key);
     if cred != expected_cred {
-        return Err(format!("credential mismatch: got {cred}, expected {expected_cred}"));
+        return Err(format!(
+            "credential mismatch: got {cred}, expected {expected_cred}"
+        ));
     }
 
     let payload_sha = headers
@@ -553,11 +556,11 @@ fn verify_header_sigv4(
         expected_scope,
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key =
-        derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
-            .map_err(|e| e.to_string())?;
-    let expected_sig =
-        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?);
+    let signing_key = derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
+        .map_err(|e| e.to_string())?;
+    let expected_sig = hex::encode(
+        hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?,
+    );
 
     if provided_sig != expected_sig {
         return Err(format!(
@@ -573,7 +576,8 @@ fn verify_presigned_get_sigv4(
     raw_query: &str,
     headers: &HeaderMap,
 ) -> Result<Option<String>, String> {
-    let parsed = Url::parse(&format!("http://localhost/?{raw_query}")).map_err(|e| e.to_string())?;
+    let parsed =
+        Url::parse(&format!("http://localhost/?{raw_query}")).map_err(|e| e.to_string())?;
     let mut params: Vec<(String, String)> = Vec::new();
     let mut provided_sig = None;
     let mut amz_date = None;
@@ -625,11 +629,11 @@ fn verify_presigned_get_sigv4(
         scope,
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key =
-        derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
-            .map_err(|e| e.to_string())?;
-    let expected_sig =
-        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?);
+    let signing_key = derive_sigv4_signing_key(&state.secret_key, date_stamp, &state.region, "s3")
+        .map_err(|e| e.to_string())?;
+    let expected_sig = hex::encode(
+        hmac_sha256(&signing_key, string_to_sign.as_bytes()).map_err(|e| e.to_string())?,
+    );
 
     if provided_sig != expected_sig {
         return Err(format!(
@@ -706,6 +710,19 @@ async fn mock_s3_handler(
             }
         }
         Method::PUT => {
+            if headers.get("x-amz-copy-source").is_some() {
+                // In-place CopyObject metadata refresh (dedup hit touch) preserves stored payload
+                let exists = state.objects.lock().unwrap().contains_key(&store_key);
+                let status = if exists {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                return Response::builder()
+                    .status(status)
+                    .body(Body::empty())
+                    .unwrap();
+            }
             state.put_calls.fetch_add(1, Ordering::SeqCst);
             state.objects.lock().unwrap().insert(store_key, body);
             Response::builder()
@@ -868,9 +885,7 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
         .expect_err("S3 put_cas_stream must abort immediately over max_bytes");
     assert!(matches!(
         s3_abort,
-        StorageError::PayloadTooLarge {
-            max_bytes: 102_400
-        }
+        StorageError::PayloadTooLarge { max_bytes: 102_400 }
     ));
     assert_eq!(s3_polled.load(Ordering::SeqCst), 4);
     assert_eq!(state.head_calls.load(Ordering::SeqCst), head_before);
@@ -944,7 +959,7 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
 
     // 4. Presigned GET URL generation & live HTTP verification against mock S3 server
     let presigned_url = s3_store
-        .redirect_download_url(&cas1.key, Some("mslug.zip"))
+        .redirect_download_url(&cas1.key, Some("mslug.zip"), false, false, None)
         .expect("presign URL")
         .expect("Some(presigned_url)");
     assert!(presigned_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
@@ -962,23 +977,38 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "inline; filename=\"mslug.zip\""
+        "inline; filename=\"mslug.zip\"; filename*=UTF-8''mslug.zip"
     );
     assert_eq!(presigned_resp.bytes().await.unwrap().as_ref(), &payload[..]);
     assert_eq!(state.presigned_get_calls.load(Ordering::SeqCst), 1);
 
-    // 5. CDN public_base_url redirect mode
+    // 5. CDN public_base_url redirect mode (only when allow_public_cdn = true!)
     let mut cdn_cfg = base_config.clone();
     cdn_cfg.public_base_url = Some("https://cdn.pixel-arcade.example/assets/".to_string());
     let cdn_store = S3BlobStore::with_temp_dir(cdn_cfg, staging_dir.path()).unwrap();
     let cdn_url = cdn_store
-        .redirect_download_url(&cas1.key, Some("mslug.zip"))
+        .redirect_download_url(&cas1.key, Some("mslug.zip"), false, true, None)
         .unwrap()
         .unwrap();
     assert_eq!(
         cdn_url,
         format!("https://cdn.pixel-arcade.example/assets/{}", cas1.key)
     );
+    let private_cdn_url = cdn_store
+        .redirect_download_url(
+            &cas1.key,
+            Some("mslug.zip"),
+            true,
+            false,
+            Some("application/octet-stream"),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        private_cdn_url.contains("X-Amz-Signature="),
+        "private download must use presigned URL even when S3_PUBLIC_BASE_URL is configured"
+    );
+    assert!(!private_cdn_url.starts_with("https://cdn.pixel-arcade.example/assets/"));
 
     // 6. Keyed bytes CRUD over S3
     let save_key = "saves/7/fp123/slot_1.state";
@@ -991,10 +1021,7 @@ async fn s3_blob_store_sigv4_streaming_dedup_presign_and_cdn_redirect() {
         s3_store.get_keyed_bytes(save_key).await.unwrap(),
         Some(Bytes::from_static(b"SAVE_S3_V1"))
     );
-    s3_store
-        .delete_key(save_key)
-        .await
-        .expect("S3 delete_key");
+    s3_store.delete_key(save_key).await.expect("S3 delete_key");
     assert!(!s3_store.key_exists(save_key).await.unwrap());
 
     server_handle.abort();
@@ -1022,8 +1049,8 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    // 16 schema tables + _pa_migrations = 17
-    assert_eq!(table_count, 17);
+    // 16 original schema tables + import_operation_build_refs (0003_upload.sql) + _pa_migrations = 18
+    assert_eq!(table_count, 18);
 
     // Initial admin bootstrap when users table is empty
     ensure_initial_admin(&db.pool, "admin", "SuperSecret!123")
@@ -1034,12 +1061,11 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
         .await
         .expect("idempotent ensure_initial_admin");
 
-    let users: Vec<(i64, String, String, String, i16)> = sqlx::query_as(
-        "SELECT id, username, password_hash, role, status FROM users",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .unwrap();
+    let users: Vec<(i64, String, String, String, i16)> =
+        sqlx::query_as("SELECT id, username, password_hash, role, status FROM users")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(users.len(), 1);
     let (admin_id, username, pw_hash, role, status) = &users[0];
     assert_eq!(username, "admin");
@@ -1094,7 +1120,10 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
     )
     .await;
     assert!(matches!(kind_conflict, Err(StorageError::Conflict(_))));
-    assert_eq!(count_asset_references(&mut *tx, asset_a1.id).await.unwrap(), 0);
+    assert_eq!(
+        count_asset_references(&mut *tx, asset_a1.id).await.unwrap(),
+        0
+    );
     tx.commit().await.expect("transaction remains healthy");
 
     // Create core + rom + rom_build + rom_asset_ref + build_validation_run referencing assets
@@ -1228,14 +1257,20 @@ async fn postgres_migrations_admin_bootstrap_and_asset_reference_counting() {
     .await
     .unwrap();
 
-    assert_eq!(count_asset_references(&db.pool, js_asset.id).await.unwrap(), 1);
+    assert_eq!(
+        count_asset_references(&db.pool, js_asset.id).await.unwrap(),
+        1
+    );
     assert_eq!(
         count_asset_references(&db.pool, bios_member_asset.id)
             .await
             .unwrap(),
         1
     );
-    assert_eq!(count_asset_references(&db.pool, asset_a1.id).await.unwrap(), 1);
+    assert_eq!(
+        count_asset_references(&db.pool, asset_a1.id).await.unwrap(),
+        1
+    );
     assert_eq!(
         count_asset_references(&db.pool, thumb_asset.id)
             .await
@@ -1279,7 +1314,10 @@ async fn seed_builtin_cores_fixture_and_real_data_idempotency() {
     let seeded_first = seed_builtin_cores(&db.pool, &blob_store, &cores_dir, &bios_dir)
         .await
         .expect("first seed_builtin_cores");
-    assert_eq!(seeded_first, vec!["fbneo".to_string(), "snes9x".to_string()]);
+    assert_eq!(
+        seeded_first,
+        vec!["fbneo".to_string(), "snes9x".to_string()]
+    );
 
     // Verify CRLF -> LF normalization was applied to fbneo.js
     let expected_lf_js = b"console.log('fbneo');\nexport default 1;\n";
@@ -1300,7 +1338,9 @@ async fn seed_builtin_cores_fixture_and_real_data_idempotency() {
     assert_eq!(members[0]["fileName"], "neogeo.zip");
     let bios_asset_id = members[0]["assetId"].as_i64().unwrap();
     assert_eq!(
-        count_asset_references(&db.pool, bios_asset_id).await.unwrap(),
+        count_asset_references(&db.pool, bios_asset_id)
+            .await
+            .unwrap(),
         1
     );
 
@@ -1385,7 +1425,7 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
 
     let trgm_indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexname FROM pg_indexes
-         WHERE schemaname = 'public' AND indexname IN ('idx_roms_title_trgm', 'idx_roms_set_trgm')
+         WHERE schemaname = 'public' AND indexname IN ('idx_roms_pub_root_search_trgm', 'idx_roms_search_text_trgm', 'idx_roms_title_trgm', 'idx_roms_set_trgm')
          ORDER BY indexname",
     )
     .fetch_all(&db.pool)
@@ -1394,8 +1434,8 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
     assert_eq!(
         trgm_indexes,
         vec![
-            "idx_roms_set_trgm".to_string(),
-            "idx_roms_title_trgm".to_string()
+            "idx_roms_pub_root_search_trgm".to_string(),
+            "idx_roms_search_text_trgm".to_string()
         ]
     );
 
@@ -1589,12 +1629,11 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
         "roms_active_build_ownership_fk must reject build belonging to another ROM"
     );
 
-    let cross_thumb_fk =
-        sqlx::query("UPDATE roms SET active_thumbnail_ref_id = $1 WHERE id = $2")
-            .bind(ref_b)
-            .bind(rom_a)
-            .execute(&db.pool)
-            .await;
+    let cross_thumb_fk = sqlx::query("UPDATE roms SET active_thumbnail_ref_id = $1 WHERE id = $2")
+        .bind(ref_b)
+        .bind(rom_a)
+        .execute(&db.pool)
+        .await;
     assert!(
         cross_thumb_fk.is_err(),
         "roms_active_thumbnail_ownership_fk must reject asset_ref belonging to another ROM"
@@ -1671,5 +1710,797 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
         "rooms_build_ownership_fk must reject mismatched (rom_build_id, rom_id)"
     );
 
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn gc_respects_grace_period_dedup_mtime_and_cleans_orphans_and_temp_files() {
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    let root = TempDir::new().unwrap();
+    let store = LocalFsBlobStore::new(root.path());
+
+    // 1. Store an orphan CAS file (not registered in DB) and age it by 2 hours
+    let orphan_bytes = Bytes::from_static(b"ORPHAN_CAS_DATA_123");
+    let orphan_blob = store
+        .put_cas_bytes(orphan_bytes.clone(), None, None)
+        .await
+        .unwrap();
+    let orphan_path = root.path().join(&orphan_blob.key);
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan_path)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+
+    // 2. Store a second orphan CAS file, age it, then dedup-hit it -> mtime must refresh so GC skips it!
+    let refreshed_bytes = Bytes::from_static(b"REFRESHED_CAS_DATA_456");
+    let refreshed_blob = store
+        .put_cas_bytes(refreshed_bytes.clone(), None, None)
+        .await
+        .unwrap();
+    let refreshed_path = root.path().join(&refreshed_blob.key);
+    std::fs::File::options()
+        .write(true)
+        .open(&refreshed_path)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let _ = store
+        .put_cas_bytes(refreshed_bytes, None, None)
+        .await
+        .unwrap();
+
+    // 3. Create a stale .tmp file (2h old) and a recent .tmp file
+    let tmp_dir = root.path().join(".tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let stale_tmp = tmp_dir.join(".cas-upload-stale.part");
+    std::fs::write(&stale_tmp, b"STALE_TEMP").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_tmp)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let fresh_tmp = tmp_dir.join(".cas-upload-fresh.part");
+    std::fs::write(&fresh_tmp, b"FRESH_TEMP").unwrap();
+
+    // 4. Create an unreferenced DB asset row backdated 2 hours
+    let stale_db_blob = store
+        .put_cas_bytes(Bytes::from_static(b"STALE_DB_ASSET"), None, None)
+        .await
+        .unwrap();
+    let stale_db_path = root.path().join(&stale_db_blob.key);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale_db_path)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let stale_asset = ensure_asset_record(
+        &db.pool,
+        "rom",
+        "local",
+        &stale_db_blob.key,
+        Some("application/octet-stream"),
+        stale_db_blob.size as i64,
+        &stale_db_blob.sha256,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE assets SET created_at = NOW() - INTERVAL '2 hours' WHERE id = $1")
+        .bind(stale_asset.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Dry run must report deletions without removing anything
+    let dry = pa_storage::run_gc(
+        &db.pool,
+        &store,
+        &pa_storage::GcOptions {
+            grace_period: std::time::Duration::from_secs(3600),
+            dry_run: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry.deleted_temp_files, 1);
+    assert_eq!(dry.deleted_db_assets, 1);
+    assert_eq!(dry.deleted_orphan_cas_files, 1);
+    assert!(orphan_path.exists());
+    assert!(stale_tmp.exists());
+    assert!(stale_db_path.exists());
+
+    // Real GC run deletes ONLY stale unreferenced items
+    let report = pa_storage::run_gc(&db.pool, &store, &pa_storage::GcOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.deleted_temp_files, 1);
+    assert_eq!(report.deleted_db_assets, 1);
+    assert_eq!(report.deleted_orphan_cas_files, 1);
+    assert!(report.errors.is_empty());
+
+    assert!(!stale_tmp.exists());
+    assert!(fresh_tmp.exists());
+    assert!(!orphan_path.exists());
+    assert!(
+        refreshed_path.exists(),
+        "dedup hit must refresh mtime and protect from GC"
+    );
+    assert!(!stale_db_path.exists());
+
+    let db_still_has: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE id = $1)")
+            .bind(stale_asset.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!db_still_has);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn s3_head_size_mismatch_and_missing_content_length_are_rejected() {
+    async fn bad_s3_handler(req: axum::extract::Request) -> axum::response::Response {
+        match *req.method() {
+            axum::http::Method::HEAD => axum::response::Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header(axum::http::header::CONTENT_LENGTH, "999999")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            axum::http::Method::GET => axum::response::Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header(axum::http::header::TRANSFER_ENCODING, "chunked")
+                .body(axum::body::Body::from_stream(stream::once(async {
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(b"chunked-body"))
+                })))
+                .unwrap(),
+            _ => axum::response::Response::builder()
+                .status(axum::http::StatusCode::NOT_FOUND)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        }
+    }
+
+    let app = Router::new().route("/{bucket}/{*key}", any(bad_s3_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let staging = TempDir::new().unwrap();
+    let store = S3BlobStore::with_temp_dir(
+        S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "auto".to_string(),
+            bucket: "b".to_string(),
+            access_key: "ak".to_string(),
+            secret_key: "sk".to_string(),
+            public_base_url: None,
+            presign_ttl_secs: 600,
+            force_path_style: true,
+        },
+        staging.path(),
+    )
+    .unwrap();
+
+    // HEAD size mismatch must fail with Conflict
+    let put_err = store
+        .put_cas_bytes(Bytes::from_static(b"tiny"), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(put_err, StorageError::Conflict(_)),
+        "got {put_err:?}"
+    );
+
+    // GET 200 without Content-Length must fail with Http error instead of returning content_length=0
+    let get_res = store.open_range("sha256/ab/abcd", None).await;
+    assert!(matches!(get_res, Err(StorageError::Http(_))));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn count_asset_references_covers_every_fk_to_assets() {
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    // Enumerate every single-column FK in public schema referencing public.assets(id).
+    // If a future migration adds a new FK column referencing `assets` without updating
+    // `pa_storage::db::count_asset_references` (and this test), this assertion MUST fail.
+    let fk_cols: Vec<(String, String)> = sqlx::query_as(
+        "SELECT
+             src.relname AS table_name,
+             att.attname AS column_name
+         FROM pg_constraint con
+         INNER JOIN pg_class src ON src.oid = con.conrelid
+         INNER JOIN pg_namespace src_ns ON src_ns.oid = src.relnamespace
+         INNER JOIN pg_class dst ON dst.oid = con.confrelid
+         INNER JOIN pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
+         CROSS JOIN LATERAL unnest(con.conkey) AS ck(attnum)
+         INNER JOIN pg_attribute att ON att.attrelid = src.oid AND att.attnum = ck.attnum
+         WHERE con.contype = 'f'
+           AND src_ns.nspname = 'public'
+           AND dst_ns.nspname = 'public'
+           AND dst.relname = 'assets'
+         ORDER BY src.relname ASC, att.attname ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("query pg_constraint for FKs referencing assets");
+
+    let expected_covered: Vec<(String, String)> = vec![
+        ("build_validation_runs", "frame_asset_id"),
+        ("build_validation_runs", "log_asset_id"),
+        ("core_artifacts", "bios_asset_id"),
+        ("core_artifacts", "dat_asset_id"),
+        ("core_artifacts", "js_asset_id"),
+        ("core_artifacts", "wasm_asset_id"),
+        ("rom_asset_refs", "asset_id"),
+        ("rom_builds", "archive_asset_id"),
+    ]
+    .into_iter()
+    .map(|(t, c)| (t.to_string(), c.to_string()))
+    .collect();
+
+    assert_eq!(
+        fk_cols, expected_covered,
+        "FKs referencing public.assets drifted! Update pa_storage::db::count_asset_references and this test"
+    );
+
+    // Also verify count_asset_references actually counts each column (including JSONB bios.members)
+    let make_asset = |tag: u8, kind: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            let sha = format!("{:064x}", tag);
+            ensure_asset_record(
+                &pool,
+                kind,
+                "local",
+                &format!("sha256/{}/{sha}", &sha[..2]),
+                None,
+                16,
+                &sha,
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let a_js = make_asset(1, "core_js").await;
+    let a_wasm = make_asset(2, "core_wasm").await;
+    let a_dat = make_asset(3, "core_dat").await;
+    let a_bios = make_asset(4, "bios").await;
+    let a_bios_member = make_asset(5, "bios").await;
+    let a_arch = make_asset(6, "rom_archive").await;
+    let a_thumb = make_asset(7, "thumbnail").await;
+    let a_log = make_asset(8, "validation_log").await;
+    let a_frame = make_asset(9, "validation_frame").await;
+    let a_unused = make_asset(10, "rom_archive").await;
+
+    let prov = serde_json::json!({
+        "bios": {
+            "members": [{ "name": "neogeo.zip", "assetId": a_bios_member.id }]
+        }
+    });
+    let core_id: i64 = sqlx::query_scalar(
+        "INSERT INTO core_artifacts (
+            core_name, display_version, artifact_fingerprint,
+            js_asset_id, js_sha256, wasm_asset_id, wasm_sha256,
+            dat_asset_id, dat_sha256, bios_asset_id, bios_manifest_sha256, provenance_json
+         ) VALUES (
+            'testcore', '1.0', $1,
+            $2, $3, $4, $5,
+            $6, $7, $8, $9, $10
+         ) RETURNING id",
+    )
+    .bind(format!("{:064x}", 101))
+    .bind(a_js.id)
+    .bind(a_js.sha256.trim())
+    .bind(a_wasm.id)
+    .bind(a_wasm.sha256.trim())
+    .bind(a_dat.id)
+    .bind(a_dat.sha256.trim())
+    .bind(a_bios.id)
+    .bind(a_bios.sha256.trim())
+    .bind(sqlx::types::Json(prov))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let uid: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, password_hash, role, status) VALUES ('fk_u', 'hash', 'user', 1) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let rom_id: i64 = sqlx::query_scalar(
+        "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, is_public, set_name_normalized)
+         VALUES ($1, 'FK Test', 'arcade', 'fk.zip', $2, 16, FALSE, 'fktest')
+         RETURNING id",
+    )
+    .bind(uid)
+    .bind(&a_arch.file_path)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let build_id: i64 = sqlx::query_scalar(
+        "INSERT INTO rom_builds (
+            rom_id, core_artifact_id, archive_asset_id, archive_sha256,
+            content_manifest_sha256, build_fingerprint, static_status, archive_layout
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'complete', 'standalone')
+         RETURNING id",
+    )
+    .bind(rom_id)
+    .bind(core_id)
+    .bind(a_arch.id)
+    .bind(a_arch.sha256.trim())
+    .bind(format!("{:064x}", 102))
+    .bind(format!("{:064x}", 103))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rom_asset_refs (rom_id, asset_id, match_kind) VALUES ($1, $2, 'exact')",
+    )
+    .bind(rom_id)
+    .bind(a_thumb.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO build_validation_runs (
+            rom_build_id, browser_sha256, harness_version, core_artifact_fingerprint,
+            policy_version, result, acceptance, accepted_at, log_asset_id, frame_asset_id
+         ) VALUES ($1, $2, 'h1', $3, 'p1', 'passed', 'accepted', NOW(), $4, $5)",
+    )
+    .bind(build_id)
+    .bind(format!("{:064x}", 104))
+    .bind(format!("{:064x}", 101))
+    .bind(a_log.id)
+    .bind(a_frame.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for (label, asset_id, expected_count) in [
+        ("core_artifacts.js_asset_id", a_js.id, 1),
+        ("core_artifacts.wasm_asset_id", a_wasm.id, 1),
+        ("core_artifacts.dat_asset_id", a_dat.id, 1),
+        ("core_artifacts.bios_asset_id", a_bios.id, 1),
+        (
+            "core_artifacts.provenance_json.bios.members",
+            a_bios_member.id,
+            1,
+        ),
+        ("rom_builds.archive_asset_id", a_arch.id, 1),
+        ("rom_asset_refs.asset_id", a_thumb.id, 1),
+        ("build_validation_runs.log_asset_id", a_log.id, 1),
+        ("build_validation_runs.frame_asset_id", a_frame.id, 1),
+        ("unused", a_unused.id, 0),
+    ] {
+        let got = count_asset_references(&db.pool, asset_id).await.unwrap();
+        assert_eq!(got, expected_count, "reference count mismatch for {label}");
+    }
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn s3_gc_lists_paginated_orphans_respects_dedup_touch_and_fails_closed_without_mtime() {
+    use axum::{
+        Router,
+        body::Body,
+        extract::{Path as AxumPath, Query as AxumQuery, State as AxumState},
+        http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+        response::Response,
+        routing::any,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[derive(Clone)]
+    struct MockObj {
+        body: Bytes,
+        content_type: String,
+        last_modified: Option<chrono::DateTime<chrono::Utc>>,
+        omit_last_modified_in_list: bool,
+        touched_count: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockS3State {
+        objects: Arc<Mutex<BTreeMap<String, MockObj>>>,
+        list_pages_served: Arc<Mutex<u64>>,
+        fail_copy_object: Arc<Mutex<bool>>,
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    async fn mock_s3_bucket(
+        AxumState(st): AxumState<MockS3State>,
+        AxumQuery(params): AxumQuery<BTreeMap<String, String>>,
+    ) -> Response {
+        let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+        let token = params
+            .get("continuation-token")
+            .and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or(0);
+        let page_size = 2usize;
+
+        let map = st.objects.lock().await;
+        let matching: Vec<(String, MockObj)> = map
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        drop(map);
+
+        *st.list_pages_served.lock().await += 1;
+        let start = token.min(matching.len());
+        let end = (start + page_size).min(matching.len());
+        let is_truncated = end < matching.len();
+
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        );
+        xml.push_str(&format!("<IsTruncated>{is_truncated}</IsTruncated>"));
+        if is_truncated {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{end}</NextContinuationToken>"
+            ));
+        }
+        for (k, o) in &matching[start..end] {
+            xml.push_str("<Contents>");
+            xml.push_str(&format!("<Key>{}</Key>", xml_escape(k)));
+            if !o.omit_last_modified_in_list
+                && let Some(lm) = o.last_modified
+            {
+                xml.push_str(&format!(
+                    "<LastModified>{}</LastModified>",
+                    lm.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                ));
+            }
+            xml.push_str(&format!("<Size>{}</Size>", o.body.len()));
+            xml.push_str("</Contents>");
+        }
+        xml.push_str("</ListBucketResult>");
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(Body::from(xml))
+            .unwrap()
+    }
+
+    async fn mock_s3_object(
+        AxumState(st): AxumState<MockS3State>,
+        AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        method: Method,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> Response {
+        match method {
+            Method::HEAD => {
+                let map = st.objects.lock().await;
+                let Some(obj) = map.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, obj.body.len().to_string())
+                    .header(header::CONTENT_TYPE, obj.content_type.clone());
+                if let Some(lm) = obj.last_modified {
+                    builder = builder.header(header::LAST_MODIFIED, lm.to_rfc2822());
+                }
+                builder.body(Body::empty()).unwrap()
+            }
+            Method::PUT => {
+                if headers.get("x-amz-copy-source").is_some() {
+                    if *st.fail_copy_object.lock().await {
+                        return Response::builder()
+                            .status(StatusCode::NOT_IMPLEMENTED)
+                            .body(Body::from("CopyObject unsupported"))
+                            .unwrap();
+                    }
+                    let mut map = st.objects.lock().await;
+                    let Some(obj) = map.get_mut(&key) else {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    };
+                    if let Some(ct) = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        obj.content_type = ct.to_string();
+                    }
+                    obj.last_modified = Some(chrono::Utc::now());
+                    obj.touched_count += 1;
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/xml")
+                        .body(Body::from("<CopyObjectResult/>"))
+                        .unwrap();
+                }
+                let ct = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let mut map = st.objects.lock().await;
+                map.insert(
+                    key,
+                    MockObj {
+                        body,
+                        content_type: ct,
+                        last_modified: Some(chrono::Utc::now()),
+                        omit_last_modified_in_list: false,
+                        touched_count: 0,
+                    },
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            Method::GET => {
+                let map = st.objects.lock().await;
+                let Some(obj) = map.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, obj.body.len().to_string())
+                    .header(header::CONTENT_TYPE, obj.content_type.clone())
+                    .body(Body::from(obj.body.clone()))
+                    .unwrap()
+            }
+            Method::DELETE => {
+                st.objects.lock().await.remove(&key);
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header("x-mock", HeaderValue::from_static("1"))
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    let s3_state = MockS3State::default();
+    let app = Router::new()
+        .route("/test-bucket", any(mock_s3_bucket))
+        .route("/{bucket}/{*key}", any(mock_s3_object))
+        .with_state(s3_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let staging = TempDir::new().unwrap();
+    let store = S3BlobStore::with_temp_dir(
+        S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "us-east-1".to_string(),
+            bucket: "test-bucket".to_string(),
+            access_key: "ak".to_string(),
+            secret_key: "sk".to_string(),
+            public_base_url: None,
+            presign_ttl_secs: 600,
+            force_path_style: true,
+        },
+        staging.path(),
+    )
+    .unwrap();
+
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    let make_blob = |tag: &[u8]| {
+        let b = Bytes::copy_from_slice(tag);
+        let sha = pa_core::canonical::sha256_hex(&b);
+        let key = pa_storage::cas_key_for_sha256(&sha).unwrap();
+        (b, sha, key)
+    };
+    let (b1, _sha1, k1) = make_blob(b"s3-old-orphan-1");
+    let (b2, _sha2, k2) = make_blob(b"s3-old-orphan-2");
+    let (b3, _sha3, k3) = make_blob(b"s3-touched-orphan");
+    let (b4, _sha4, k4) = make_blob(b"s3-missing-head-mtime");
+    let (b5, _sha5, k5) = make_blob(b"s3-missing-list-mtime");
+    let (b6, sha6, k6) = make_blob(b"s3-concurrent-active");
+
+    for b in [&b1, &b2, &b3, &b4, &b5] {
+        store
+            .put_cas_bytes(b.clone(), None, Some("application/octet-stream"))
+            .await
+            .unwrap();
+    }
+
+    let three_hours_ago = chrono::Utc::now() - chrono::Duration::hours(3);
+    {
+        let mut map = s3_state.objects.lock().await;
+        for k in [&k1, &k2, &k3, &k5] {
+            map.get_mut(k).unwrap().last_modified = Some(three_hours_ago);
+        }
+        map.get_mut(&k4).unwrap().last_modified = None;
+        map.get_mut(&k5).unwrap().omit_last_modified_in_list = true;
+    }
+
+    // Dedup hit on k3 must call CopyObject and refresh Last-Modified (and preserve content-type)
+    store
+        .put_cas_bytes(b3.clone(), None, Some("application/octet-stream"))
+        .await
+        .unwrap();
+    {
+        let map = s3_state.objects.lock().await;
+        let obj3 = map.get(&k3).unwrap();
+        assert_eq!(
+            obj3.touched_count, 1,
+            "dedup hit must refresh S3 object mtime via CopyObject"
+        );
+        assert_eq!(obj3.content_type, "application/octet-stream");
+    }
+
+    // Verify paginated listing spans multiple pages (page_size = 2)
+    let listed = store.list_cas_files().await.unwrap();
+    assert!(
+        *s3_state.list_pages_served.lock().await >= 2,
+        "ListObjectsV2 must paginate across multiple pages"
+    );
+    assert_eq!(
+        listed.len(),
+        3,
+        "entries without LastModified must be skipped, got {listed:?}"
+    );
+
+    // Run GC concurrently with uploading + registering b6 under asset advisory lock
+    let store_upload = store.clone();
+    let pool_upload = db.pool.clone();
+    let k6_upload = k6.clone();
+    let sha6_upload = sha6.clone();
+    let b6_upload = b6.clone();
+    let upload_task = tokio::spawn(async move {
+        let mut tx = pool_upload.begin().await.unwrap();
+        pa_storage::gc::lock_asset_xact(&mut *tx, &sha6_upload)
+            .await
+            .unwrap();
+        store_upload
+            .put_cas_bytes(b6_upload.clone(), None, Some("application/octet-stream"))
+            .await
+            .unwrap();
+        ensure_asset_record(
+            &mut *tx,
+            "rom_archive",
+            "s3",
+            &k6_upload,
+            Some("application/octet-stream"),
+            b6_upload.len() as i64,
+            &sha6_upload,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    });
+
+    let gc_task = tokio::spawn({
+        let pool_gc = db.pool.clone();
+        let store_gc = store.clone();
+        async move {
+            pa_storage::gc::run_gc(
+                &pool_gc,
+                &store_gc,
+                &pa_storage::gc::GcOptions {
+                    grace_period: std::time::Duration::from_secs(3600),
+                    dry_run: false,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    upload_task.await.unwrap();
+    let report = gc_task.await.unwrap();
+    assert_eq!(
+        report.deleted_orphan_cas_files, 2,
+        "expected exactly 2 expired orphans deleted, report={report:?}"
+    );
+
+    let map = s3_state.objects.lock().await;
+    assert!(!map.contains_key(&k1), "expired orphan 1 must be deleted");
+    assert!(!map.contains_key(&k2), "expired orphan 2 must be deleted");
+    assert!(
+        map.contains_key(&k3),
+        "dedup-touched orphan must be preserved"
+    );
+    assert!(
+        map.contains_key(&k4),
+        "orphan without HEAD Last-Modified must NOT be deleted"
+    );
+    assert!(
+        map.contains_key(&k5),
+        "orphan without LIST LastModified must NOT be deleted"
+    );
+    assert!(
+        map.contains_key(&k6),
+        "concurrently uploaded active asset must be preserved"
+    );
+    drop(map);
+
+    // Phase 2 fail-closed check: unreferenced DB asset without S3 Last-Modified must NOT be deleted
+    let (b7, sha7, k7) = make_blob(b"s3-db-asset-no-mtime");
+    store
+        .put_cas_bytes(b7.clone(), None, Some("application/octet-stream"))
+        .await
+        .unwrap();
+    s3_state
+        .objects
+        .lock()
+        .await
+        .get_mut(&k7)
+        .unwrap()
+        .last_modified = None;
+    let a7 = ensure_asset_record(
+        &db.pool,
+        "rom_archive",
+        "s3",
+        &k7,
+        Some("application/octet-stream"),
+        b7.len() as i64,
+        &sha7,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE assets SET created_at = NOW() - INTERVAL '3 hours' WHERE id = $1")
+        .bind(a7.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let report2 = pa_storage::gc::run_gc(
+        &db.pool,
+        &store,
+        &pa_storage::gc::GcOptions {
+            grace_period: std::time::Duration::from_secs(3600),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report2.deleted_db_assets, 0,
+        "must NOT delete DB asset when S3 mtime is unavailable"
+    );
+    assert!(s3_state.objects.lock().await.contains_key(&k7));
+
+    srv.abort();
     db.cleanup().await;
 }

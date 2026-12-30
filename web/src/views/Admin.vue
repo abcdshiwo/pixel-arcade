@@ -1,664 +1,366 @@
 <template>
-  <div class="admin container">
+  <main class="admin container">
     <header class="page-head">
       <div>
         <h1 class="page-title">管理后台</h1>
-        <p class="page-sub">管理用户、ROM 以及站点设置</p>
+        <p class="page-sub">管理用户、游戏、联机房间以及站点设置</p>
       </div>
     </header>
 
-    <div class="stats-row">
-      <div class="stat-card">
-        <span class="stat-icon icon-blue">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-        </span>
-        <div class="stat-body">
-          <div class="stat-label">用户</div>
-          <div class="stat-value">{{ users.length }}</div>
-        </div>
+    <div
+      v-if="bannerMeta"
+      class="admin-global-banner"
+      :class="`is-${bannerKind}`"
+      role="alert"
+      :data-testid="bannerMeta.testId"
+    >
+      <div class="banner-text">
+        <strong>{{ bannerMeta.title }}</strong>
+        <span>{{ bannerMeta.description }}</span>
       </div>
-      <div class="stat-card">
-        <span class="stat-icon icon-orange">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/><circle cx="8" cy="15" r="1"/><circle cx="16" cy="15" r="1"/></svg>
-        </span>
-        <div class="stat-body">
-          <div class="stat-label">ROM</div>
-          <div class="stat-value">{{ roms.length }}</div>
-        </div>
-      </div>
-      <div class="stat-card">
-        <span class="stat-icon icon-green">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10"/><path d="M12 2a15.3 15.3 0 0 0-4 10 15.3 15.3 0 0 0 4 10"/></svg>
-        </span>
-        <div class="stat-body">
-          <div class="stat-label">公开 ROM</div>
-          <div class="stat-value">{{ publicRomCount }}</div>
-        </div>
-      </div>
-      <div class="stat-card">
-        <span class="stat-icon icon-purple">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        </span>
-        <div class="stat-body">
-          <div class="stat-label">管理员</div>
-          <div class="stat-value">{{ adminCount }}</div>
-        </div>
+      <div class="banner-actions">
+        <button
+          v-if="bannerMeta.primaryLabel"
+          type="button"
+          class="btn btn-primary btn-sm touch-btn"
+          :data-testid="bannerKind === 'unauthorized' ? 'admin-relogin-btn' : 'admin-go-home-btn'"
+          @click="onBannerPrimaryAction"
+        >
+          {{ bannerMeta.primaryLabel }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm touch-btn"
+          :class="{ 'btn-primary': !bannerMeta.primaryLabel }"
+          data-testid="admin-banner-retry-btn"
+          @click="retryAll"
+        >
+          {{ bannerMeta.retryLabel }}
+        </button>
       </div>
     </div>
 
-    <nav class="seg admin-seg">
-      <button type="button" class="seg-btn" :class="{ active: tab === 'site' }" @click="tab = 'site'">站点</button>
-      <button type="button" class="seg-btn" :class="{ active: tab === 'users' }" @click="tab = 'users'">用户</button>
-      <button type="button" class="seg-btn" :class="{ active: tab === 'roms' }" @click="tab = 'roms'">ROM</button>
-    </nav>
+    <AdminStats
+      :stats="stats"
+      :loading="statsLoading"
+      :error="statsError"
+      :hide-error="bannerKind !== 'other'"
+      @retry="loadStats"
+    />
 
-    <section v-if="tab === 'site'" class="panel-card panel">
-      <h2 class="panel-title">站点设置</h2>
-      <div class="field">
-        <label class="label">网站名称</label>
-        <input v-model.trim="form.siteTitle" class="input" maxlength="40" placeholder="像素游戏厅" />
-      </div>
-      <div class="field">
-        <label class="label">副标题</label>
-        <input v-model.trim="form.siteSubtitle" class="input" maxlength="80" placeholder="Pixel Arcade 在线怀旧游戏厅" />
-      </div>
-      <div class="field">
-        <label class="label" for="admin-default-quota-mb">普通用户默认存储配额 (MB，0 为不限)</label>
-        <input
-          id="admin-default-quota-mb"
-          v-model.number="form.defaultUserQuotaMb"
-          type="number"
-          min="0"
-          step="1"
-          class="input"
-          data-testid="admin-default-quota-input"
-          placeholder="0"
-        />
-      </div>
-
-      <label class="toggle-row">
-        <div class="toggle-sw">
-          <input type="checkbox" v-model="form.registrationEnabled" data-testid="admin-registration-toggle" />
-          <span class="sw-track"><span class="sw-thumb"></span></span>
-        </div>
-        <div class="toggle-text">
-          <div class="tr-t">开放新用户公开注册</div>
-          <div class="tr-s">关闭后隐藏注册入口，仅允许已有账号登录</div>
-        </div>
-      </label>
-
-      <label class="toggle-row">
-        <div class="toggle-sw">
-          <input type="checkbox" v-model="form.netplayEnabled" />
-          <span class="sw-track"><span class="sw-thumb"></span></span>
-        </div>
-        <div class="toggle-text">
-          <div class="tr-t">开启对战功能</div>
-          <div class="tr-s">关闭后用户无法创建或加入房间；管理员不受影响</div>
-        </div>
-      </label>
-
-      <label class="toggle-row">
-        <div class="toggle-sw">
-          <input type="checkbox" v-model="form.guestPlayEnabled" />
-          <span class="sw-track"><span class="sw-thumb"></span></span>
-        </div>
-        <div class="toggle-text">
-          <div class="tr-t">允许游客试玩</div>
-          <div class="tr-s">开启后未登录用户可以试玩公开 ROM；存档和对战仍然需要登录</div>
-        </div>
-      </label>
-
-      <label class="toggle-row">
-        <div class="toggle-sw">
-          <input type="checkbox" v-model="form.allowUserPublicUpload" />
-          <span class="sw-track"><span class="sw-thumb"></span></span>
-        </div>
-        <div class="toggle-text">
-          <div class="tr-t">允许普通用户公开手动上传的 ROM</div>
-          <div class="tr-s">开启后普通用户可将自己上传的 ROM 设为公开；关闭时仅管理员可公开</div>
-        </div>
-      </label>
-
-      <div class="row-end">
-        <button type="button" class="btn btn-primary" data-testid="admin-save-site-btn" :disabled="savingSite" @click="saveSite">
-          {{ savingSite ? '保存中…' : '保存' }}
+    <div class="seg-wrap">
+      <div class="seg admin-seg" role="tablist" aria-label="管理后台栏目">
+        <button
+          id="tab-site"
+          type="button"
+          role="tab"
+          :aria-selected="tab === 'site'"
+          aria-controls="panel-site"
+          class="seg-btn admin-tab-btn"
+          :class="{ active: tab === 'site' }"
+          @click="tab = 'site'"
+        >
+          站点
+          <span v-if="siteDirty" class="dirty-dot" title="有未保存的修改" aria-label="有未保存的修改"></span>
         </button>
-        <Transition name="saved">
-          <span v-if="siteSaved" class="saved">已保存</span>
-        </Transition>
+        <button
+          id="tab-users"
+          type="button"
+          role="tab"
+          :aria-selected="tab === 'users'"
+          aria-controls="panel-users"
+          class="seg-btn admin-tab-btn"
+          :class="{ active: tab === 'users' }"
+          @click="tab = 'users'"
+        >
+          用户
+        </button>
+        <button
+          id="tab-roms"
+          type="button"
+          role="tab"
+          :aria-selected="tab === 'roms'"
+          aria-controls="panel-roms"
+          class="seg-btn admin-tab-btn"
+          :class="{ active: tab === 'roms' }"
+          @click="tab = 'roms'"
+        >
+          游戏
+        </button>
+        <button
+          id="tab-rooms"
+          type="button"
+          role="tab"
+          :aria-selected="tab === 'rooms'"
+          aria-controls="panel-rooms"
+          class="seg-btn admin-tab-btn"
+          :class="{ active: tab === 'rooms' }"
+          @click="tab = 'rooms'"
+        >
+          房间
+        </button>
       </div>
-    </section>
+    </div>
 
-    <section v-if="tab === 'users'" class="panel-card panel">
-      <h2 class="panel-title">用户列表</h2>
-      <div class="tbl">
-        <div class="trow trow-head trow-users">
-          <div>用户名</div>
-          <div>角色</div>
-          <div>已用空间 / 配额</div>
-          <div>注册时间</div>
-          <div class="right">操作</div>
-        </div>
-        <div v-for="u in users" :key="u.id" class="trow trow-users" :data-testid="`admin-user-row-${u.id}`">
-          <div class="u-name">
-            <div class="avatar">{{ (u.username || '?').slice(0, 1).toUpperCase() }}</div>
-            <span>{{ u.username }}</span>
-          </div>
-          <div>
-            <span class="pill-tag" :class="u.role === 'admin' ? 'pill-admin' : 'pill-member'">
-              {{ u.role === 'admin' ? '管理员' : '用户' }}
-            </span>
-          </div>
-          <div class="quota-col" data-testid="admin-user-quota-cell">
-            <div v-if="editingQuotaId === u.id" class="quota-edit-inline">
-              <input
-                v-model.trim="quotaDraftMb"
-                type="number"
-                min="0"
-                step="1"
-                class="input quota-inline-input"
-                data-testid="admin-user-quota-input"
-                placeholder="MB (空=默认, 0=不限)"
-                @keydown.enter.prevent="saveUserQuota(u)"
-                @keydown.esc.prevent="cancelEditQuota"
-              />
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                data-testid="admin-user-quota-save"
-                :disabled="savingQuotaId === u.id"
-                @click="saveUserQuota(u)"
-              >
-                保存
-              </button>
-              <button type="button" class="btn btn-sm" @click="cancelEditQuota">取消</button>
-            </div>
-            <span v-else class="mono muted">{{ fmtSize(u.usedBytes ?? 0) }} / {{ fmtUserQuota(u) }}</span>
-          </div>
-          <div class="muted">{{ fmtTime(u.createdAt) }}</div>
-          <div class="actions">
-            <button
-              v-if="u.role !== 'admin'"
-              type="button"
-              class="btn btn-sm"
-              data-testid="admin-user-quota-edit"
-              @click="startEditQuota(u)"
-            >
-              配额
-            </button>
-            <template v-if="u.id !== me?.id">
-              <button type="button" class="btn btn-sm" @click="toggleRole(u)">
-                {{ u.role === 'admin' ? '降为用户' : '设为管理员' }}
-              </button>
-              <button type="button" class="btn btn-sm btn-danger" @click="removeUser(u)">删除</button>
-            </template>
-            <span v-else class="muted">（当前账号）</span>
-          </div>
-        </div>
-      </div>
-    </section>
+    <AdminSitePanel
+      v-show="tab === 'site'"
+      ref="sitePanelRef"
+      @saved-quota="onSavedQuota"
+      @dirty-change="siteDirty = $event"
+      @load-error="onPanelLoadError"
+      @load-ok="onPanelLoadOk"
+    />
 
-    <section v-if="tab === 'roms'" class="panel-card panel">
-      <div class="panel-head">
-        <h2 class="panel-title">全部 ROM</h2>
-        <button type="button" class="btn btn-primary btn-sm" @click="openUpload">上传</button>
-      </div>
-      <div class="tbl">
-        <div class="trow trow-head trow-roms">
-          <div>游戏</div><div>平台</div><div>上传者</div><div>上传时间</div><div>状态</div><div class="right">操作</div>
-        </div>
-        <div v-for="r in roms" :key="r.id" class="trow trow-roms">
-          <div class="u-name">
-            <div class="pdot" :style="{ background: platColor(r.platform) }"></div>
-            <div>
-              <div class="rt">{{ r.title }}</div>
-              <div class="rf">{{ r.fileName }} · {{ fmtSize(r.fileSize) }} · {{ buildStatusLabel(r) }}</div>
-            </div>
-          </div>
-          <div>
-            <span class="plat-badge" :style="{ '--pc': platColor(r.platform) }">{{ platLabel(r.platform) }}</span>
-          </div>
-          <div class="muted">@{{ r.owner?.username || '—' }}</div>
-          <div class="muted">{{ fmtTime(r.createdAt) }}</div>
-          <div>
-            <button
-              type="button"
-              class="pill-tag pill-toggle"
-              :class="r.isPublic ? 'pill-pub' : 'pill-priv'"
-              :disabled="togglingId === r.id || (!canAdminPublishRom(r) && !r.isPublic)"
-              @click="togglePublic(r)"
-              :title="r.isPublic ? '点击设为私密' : '点击设为公开'"
-            >
-              {{ togglingId === r.id ? '…' : (r.isPublic ? '公开' : '私密') }}
-            </button>
-          </div>
-          <div class="actions">
-            <button type="button" class="btn btn-sm" @click="play(r)">试玩</button>
-            <button type="button" class="btn btn-sm btn-danger" @click="deleteRom(r)">删除</button>
-          </div>
-        </div>
-      </div>
-    </section>
+    <AdminUsersPanel
+      v-if="tab === 'users'"
+      ref="usersPanelRef"
+      :current-user-id="me?.id ?? null"
+      :saved-default-quota-bytes="savedDefaultQuotaBytes"
+      :active-admin-count="stats?.adminCount ?? null"
+      @mutated="onPanelMutated"
+      @load-error="onPanelLoadError"
+      @load-ok="onPanelLoadOk"
+    />
+
+    <AdminRomsPanel
+      v-if="tab === 'roms'"
+      ref="romsPanelRef"
+      :current-user-id="me?.id ?? null"
+      :current-username="me?.username || ''"
+      @open-upload="showUpload = true"
+      @mutated="onPanelMutated"
+      @load-error="onPanelLoadError"
+      @load-ok="onPanelLoadOk"
+    />
+
+    <AdminRoomsPanel
+      v-if="tab === 'rooms'"
+      ref="roomsPanelRef"
+      @mutated="onPanelMutated"
+      @load-error="onPanelLoadError"
+      @load-ok="onPanelLoadOk"
+    />
 
     <UploadDialog v-if="showUpload" @close="showUpload = false" @uploaded="onUploaded" />
-  </div>
+  </main>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api/client.js'
 import { useAuth } from '../composables/useAuth.js'
-import { useSettings } from '../composables/useSettings.js'
-import { getPlatform } from '../constants/platforms.js'
 import UploadDialog from '../components/UploadDialog.vue'
+import AdminStats from '../components/admin/AdminStats.vue'
+import AdminSitePanel from '../components/admin/AdminSitePanel.vue'
+import AdminUsersPanel from '../components/admin/AdminUsersPanel.vue'
+import AdminRomsPanel from '../components/admin/AdminRomsPanel.vue'
+import AdminRoomsPanel from '../components/admin/AdminRoomsPanel.vue'
+import { classifyAdminError, formatAdminError, getAdminErrorBannerMeta } from '../components/admin/adminErrors.js'
 
 const router = useRouter()
 const auth = useAuth() || {}
 const { user: me } = auth
-const { updateLocal } = useSettings()
 
 const tab = ref('site')
-const form = reactive({
-  siteTitle: '',
-  siteSubtitle: '',
-  registrationEnabled: true,
-  defaultUserQuotaMb: 0,
-  netplayEnabled: true,
-  guestPlayEnabled: false,
-  allowUserPublicUpload: false,
-})
-const savingSite = ref(false)
-const siteSaved = ref(false)
-
-const users = ref([])
-const roms = ref([])
+const siteDirty = ref(false)
+const savedDefaultQuotaBytes = ref(0)
 const showUpload = ref(false)
+const sitePanelRef = ref(null)
+const usersPanelRef = ref(null)
+const romsPanelRef = ref(null)
+const roomsPanelRef = ref(null)
 
-const editingQuotaId = ref(null)
-const quotaDraftMb = ref('')
-const savingQuotaId = ref(null)
+const stats = ref(null)
+const statsLoading = ref(false)
+const statsError = ref('')
+const statsErrorKind = ref('other')
 
-const publicRomCount = computed(() => roms.value.filter((r) => r.isPublic && Boolean(r.publicationMode)).length)
-const adminCount = computed(() => users.value.filter((u) => u.role === 'admin').length)
-
-function parseBoolSetting(val, fallback) {
-  if (typeof val === 'boolean') return val
-  if (typeof val === 'number') return val !== 0
-  if (typeof val === 'string') {
-    const s = val.trim().toLowerCase()
-    if (s === '1' || s === 'true') return true
-    if (s === '0' || s === 'false') return false
-  }
-  return fallback
-}
-
-onMounted(async () => {
-  loadUsers(); loadRoms()
-  try {
-    const s = await api.adminSettings()
-    if (s && typeof s === 'object') {
-      form.siteTitle = s.siteTitle || ''
-      form.siteSubtitle = s.siteSubtitle || ''
-      form.registrationEnabled = parseBoolSetting(s.registrationEnabled, true)
-      const rawQuota = Number(s.defaultUserQuotaBytes ?? 0)
-      form.defaultUserQuotaMb = Number.isFinite(rawQuota) && rawQuota > 0
-        ? Math.round(rawQuota / (1024 * 1024))
-        : 0
-      form.netplayEnabled = parseBoolSetting(s.netplayEnabled, true)
-      form.guestPlayEnabled = parseBoolSetting(s.guestPlayEnabled, false)
-      form.allowUserPublicUpload = parseBoolSetting(s.allowUserPublicUpload, false)
-    }
-  } catch {}
+const panelErrorKinds = reactive({
+  site: 'other',
+  users: 'other',
+  roms: 'other',
+  rooms: 'other',
 })
 
-async function saveSite() {
-  savingSite.value = true
-  siteSaved.value = false
+const bannerKind = computed(() => {
+  const activeKinds = [statsErrorKind.value, panelErrorKinds[tab.value] || 'other']
+  if (activeKinds.includes('unauthorized')) return 'unauthorized'
+  if (activeKinds.includes('forbidden')) return 'forbidden'
+  if (activeKinds.includes('network')) return 'network'
+  return 'other'
+})
+
+const bannerMeta = computed(() => getAdminErrorBannerMeta(bannerKind.value))
+
+let statsAbort = null
+let statsEpoch = 0
+
+async function loadStats() {
+  statsAbort?.abort()
+  const controller = new AbortController()
+  statsAbort = controller
+  const epoch = ++statsEpoch
+  statsLoading.value = true
+  statsError.value = ''
+  statsErrorKind.value = 'other'
   try {
-    const mb = Number(form.defaultUserQuotaMb)
-    const defaultUserQuotaBytes = Number.isFinite(mb) && mb > 0
-      ? Math.round(mb * 1024 * 1024)
-      : 0
-    const next = await api.adminUpdateSettings({
-      siteTitle: form.siteTitle,
-      siteSubtitle: form.siteSubtitle,
-      registrationEnabled: form.registrationEnabled,
-      defaultUserQuotaBytes,
-      netplayEnabled: form.netplayEnabled,
-      guestPlayEnabled: form.guestPlayEnabled,
-      allowUserPublicUpload: form.allowUserPublicUpload,
-    })
-    updateLocal?.({
-      siteTitle: next?.siteTitle ?? form.siteTitle,
-      siteSubtitle: next?.siteSubtitle ?? form.siteSubtitle,
-      registrationEnabled: parseBoolSetting(next?.registrationEnabled, form.registrationEnabled),
-      defaultUserQuotaBytes: Number(next?.defaultUserQuotaBytes ?? defaultUserQuotaBytes) || 0,
-      netplayEnabled: parseBoolSetting(next?.netplayEnabled, form.netplayEnabled),
-      guestPlayEnabled: parseBoolSetting(next?.guestPlayEnabled, form.guestPlayEnabled),
-      allowUserPublicUpload: parseBoolSetting(next?.allowUserPublicUpload, form.allowUserPublicUpload),
-    })
-    siteSaved.value = true
-    setTimeout(() => { siteSaved.value = false }, 1600)
-  } catch (err) { alert(err?.message || '保存失败') }
-  finally { savingSite.value = false }
-}
-
-async function loadUsers() { try { users.value = (await api.adminUsers())?.users || [] } catch {} }
-async function loadRoms()  { try { roms.value  = (await api.adminRoms())?.roms || []   } catch {} }
-
-function fmtUserQuota(u) {
-  if (u?.role === 'admin') return '不限'
-  if (u?.quotaBytes === null || u?.quotaBytes === undefined) {
-    return form.defaultUserQuotaMb > 0
-      ? `默认 (${fmtSize(form.defaultUserQuotaMb * 1024 * 1024)})`
-      : '默认 (不限)'
-  }
-  const q = Number(u.quotaBytes)
-  if (!Number.isFinite(q) || q <= 0) return '不限'
-  return fmtSize(q)
-}
-
-function startEditQuota(u) {
-  editingQuotaId.value = u.id
-  if (u.quotaBytes === null || u.quotaBytes === undefined) {
-    quotaDraftMb.value = ''
-  } else {
-    const q = Number(u.quotaBytes)
-    quotaDraftMb.value = Number.isFinite(q) && q > 0 ? String(Math.round(q / (1024 * 1024))) : '0'
-  }
-}
-
-function cancelEditQuota() {
-  editingQuotaId.value = null
-  quotaDraftMb.value = ''
-}
-
-async function saveUserQuota(u) {
-  const raw = String(quotaDraftMb.value ?? '').trim()
-  let quotaBytes = null
-  if (raw !== '') {
-    const mb = Number(raw)
-    if (!Number.isFinite(mb) || mb < 0) {
-      alert('请输入大于等于 0 的配额 (MB)')
-      return
+    const res = await api.adminStats({ signal: controller.signal })
+    if (epoch !== statsEpoch) return
+    if (res && typeof res === 'object') {
+      stats.value = res
     }
-    quotaBytes = mb === 0 ? 0 : Math.round(mb * 1024 * 1024)
-  }
-  savingQuotaId.value = u.id
-  try {
-    const updated = await api.adminUpdateUser(u.id, { quotaBytes })
-    u.quotaBytes = updated && 'quotaBytes' in updated ? updated.quotaBytes : quotaBytes
-    editingQuotaId.value = null
   } catch (err) {
-    alert(err?.message || '更新配额失败')
+    if (epoch !== statsEpoch || err?.aborted) return
+    statsErrorKind.value = classifyAdminError(err)
+    statsError.value = formatAdminError(err, '无法加载统计数据')
   } finally {
-    savingQuotaId.value = null
+    if (epoch === statsEpoch) statsLoading.value = false
   }
 }
 
-async function toggleRole(u) {
-  const nextRole = u.role === 'admin' ? 'user' : 'admin'
-  if (!confirm(`确认将 ${u.username} 设为 ${nextRole === 'admin' ? '管理员' : '普通用户'} ？`)) return
-  try {
-    const updated = await api.adminUpdateUser(u.id, { role: nextRole })
-    u.role = updated.role
-  } catch (err) { alert(err.message) }
+function onPanelLoadError({ source, kind }) {
+  if (source && source in panelErrorKinds) {
+    panelErrorKinds[source] = kind || 'other'
+  }
 }
 
-async function removeUser(u) {
-  if (!confirm(`删除用户 ${u.username} 及其所有 ROM？该操作不可撤销。`)) return
-  try {
-    await api.adminDeleteUser(u.id)
-    users.value = users.value.filter((x) => x.id !== u.id)
-    loadRoms()
-  } catch (err) { alert(err.message) }
+function onPanelLoadOk(source) {
+  if (source && source in panelErrorKinds) {
+    panelErrorKinds[source] = 'other'
+  }
 }
 
-function openUpload() { showUpload.value = true }
+function onBannerPrimaryAction() {
+  if (bannerKind.value === 'unauthorized') {
+    router?.push?.({ path: '/auth', query: { redirect: '/admin' } })
+  } else if (bannerKind.value === 'forbidden') {
+    router?.push?.('/')
+  }
+}
+
+function retryAll() {
+  loadStats()
+  if (tab.value === 'site') sitePanelRef.value?.reload?.()
+  else if (tab.value === 'users') usersPanelRef.value?.reload?.()
+  else if (tab.value === 'roms') romsPanelRef.value?.reload?.()
+  else if (tab.value === 'rooms') roomsPanelRef.value?.reload?.()
+}
+
+function onNetworkOnline() {
+  if (bannerKind.value === 'network') {
+    retryAll()
+  }
+}
+
+function onSavedQuota(bytes) {
+  savedDefaultQuotaBytes.value = Number.isFinite(Number(bytes)) && Number(bytes) >= 0
+    ? Math.round(Number(bytes))
+    : 0
+}
+
+function onPanelMutated() {
+  loadStats()
+}
+
 function onUploaded(r, meta = {}) {
-  const existingIdx = roms.value.findIndex((item) => item.id === r?.id)
-  if (existingIdx !== -1) {
-    roms.value.splice(existingIdx, 1, r)
-  } else if (r) {
-    roms.value = [r, ...roms.value]
-  }
+  romsPanelRef.value?.handleUploaded?.(r)
+  loadStats()
   if (!meta?.keepOpen) {
     showUpload.value = false
   }
 }
 
-async function deleteRom(r) {
-  if (!confirm(`删除 "${r.title}" ？将移至回收站，用户可在「我的 ROM」里恢复。`)) return
-  await api.romDelete(r.id)
-  roms.value = roms.value.filter((x) => x.id !== r.id)
-}
+onMounted(() => {
+  loadStats()
+  window.addEventListener('online', onNetworkOnline)
+})
 
-function canAdminPublishRom(rom) {
-  return rom.compatStatus === 'ready' || rom.publicationMode === 'manual'
-}
-
-const togglingId = ref(null)
-async function togglePublic(r) {
-  if (!r.isPublic && !canAdminPublishRom(r)) {
-    alert('构建尚未通过验证，暂时不能公开')
-    return
-  }
-  togglingId.value = r.id
-  try {
-    const updated = await api.romUpdate(r.id, { isPublic: !r.isPublic })
-    const i = roms.value.findIndex((x) => x.id === r.id)
-    if (i !== -1) roms.value[i] = { ...roms.value[i], ...updated }
-  } catch (err) {
-    alert(err?.message || '切换失败')
-  } finally {
-    togglingId.value = null
-  }
-}
-
-function buildStatusLabel(rom) {
-  if (rom.compatStatus === 'ready') return '已验证'
-  if (rom.publicationMode === 'manual') return '手动上传'
-  return rom.compatStatus === 'unverified' ? '待验证' : (rom.compatStatus || '无构建')
-}
-
-function play(r) { router.push(`/play/${r.id}`) }
-function platColor(p) { return getPlatform(p).color }
-function platLabel(p) { return getPlatform(p).shortLabel }
-function fmtSize(b) {
-  if (b == null || !Number.isFinite(Number(b))) return '—'
-  b = Number(b)
-  if (b < 1024) return b + ' B'
-  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB'
-  if (b < 1024 ** 3) return (b / 1024 / 1024).toFixed(1) + ' MB'
-  return (b / 1024 ** 3).toFixed(2) + ' GB'
-}
-function fmtTime(v) {
-  if (v == null) return '—'
-  const d = typeof v === 'number' ? new Date(v * 1000) : new Date(v)
-  if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleString('zh-CN', { hour12: false })
-}
+onBeforeUnmount(() => {
+  statsAbort?.abort()
+  window.removeEventListener('online', onNetworkOnline)
+})
 </script>
 
 <style scoped>
-.admin { padding-bottom: 60px; }
-
-.stats-row {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  margin-bottom: 24px;
+.admin {
+  padding-bottom: 60px;
 }
-.stat-card {
+
+.admin-global-banner {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 14px;
-  padding: 16px 18px;
-  background: var(--bg-1);
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  box-shadow: var(--shadow-xs);
-  transition: box-shadow var(--t-fast), transform var(--t-fast);
-}
-.stat-card:hover { box-shadow: var(--shadow-sm); transform: translateY(-1px); }
-
-.stat-icon {
-  width: 44px; height: 44px;
-  border-radius: var(--r-md);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.icon-blue   { background: color-mix(in srgb, var(--sys-blue) 14%, transparent);   color: var(--sys-blue); }
-.icon-orange { background: color-mix(in srgb, var(--sys-orange) 14%, transparent); color: var(--sys-orange); }
-.icon-green  { background: color-mix(in srgb, var(--sys-green) 14%, transparent);  color: var(--sys-green); }
-.icon-purple { background: color-mix(in srgb, var(--sys-purple) 14%, transparent); color: var(--sys-purple); }
-
-.stat-body { min-width: 0; }
-.stat-label { font-size: 13px; color: var(--text-secondary); margin-bottom: 2px; }
-.stat-value {
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.15;
-}
-
-.admin-seg { margin-bottom: 20px; }
-
-.panel { padding: 24px; }
-.panel-title { font-size: 16px; font-weight: 600; margin: 0 0 16px; }
-.panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-
-.field { margin-bottom: 16px; max-width: 480px; }
-
-.toggle-row {
-  display: flex; align-items: center; gap: 14px;
-  margin: 18px 0 22px;
   padding: 14px 16px;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
+  margin-bottom: 16px;
   border-radius: var(--r-md);
-  cursor: pointer;
-  max-width: 480px;
+  border: 1px solid color-mix(in srgb, var(--error) 35%, var(--border));
+  background: color-mix(in srgb, var(--error) 10%, var(--bg-1));
+  color: var(--error-text);
+  flex-wrap: wrap;
 }
-.toggle-sw { position: relative; flex-shrink: 0; }
-.toggle-sw input { position: absolute; inset: 0; opacity: 0; cursor: pointer; margin: 0; }
-.sw-track {
-  display: block; width: 40px; height: 24px;
-  border-radius: 12px;
-  background: var(--bg-3);
-  border: 1px solid var(--border);
-  position: relative;
-  transition: all var(--t);
+.admin-global-banner.is-network {
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-1));
+  color: var(--warn-text);
 }
-.sw-thumb {
-  position: absolute; top: 2px; left: 2px;
-  width: 18px; height: 18px;
-  background: #fff;
-  border-radius: 50%;
-  box-shadow: var(--shadow-xs);
-  transition: transform var(--t) var(--ease-spring);
+.banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 1.45;
+  min-width: 0;
+  flex: 1;
 }
-.toggle-sw input:checked + .sw-track { background: var(--success); border-color: var(--success); }
-.toggle-sw input:checked + .sw-track .sw-thumb { transform: translateX(16px); }
-.tr-t { font-size: 14px; font-weight: 600; }
-.tr-s { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
-
-.row-end { display: flex; align-items: center; gap: 14px; margin-top: 8px; }
-.saved { color: var(--success); font-size: 13px; font-weight: 600; }
-.saved-enter-active, .saved-leave-active { transition: all 0.2s var(--ease-out); }
-.saved-enter-from, .saved-leave-to { opacity: 0; transform: translateY(4px); }
-
-.tbl { display: flex; flex-direction: column; gap: 2px; }
-.trow {
-  display: grid;
-  grid-template-columns: 1.5fr 0.8fr 1.5fr 1.1fr 220px;
-  gap: 14px;
-  align-items: center;
-  padding: 12px 14px;
-  border-radius: var(--r-md);
-  transition: background var(--t-fast);
+.banner-text strong {
+  font-size: 14px;
+  font-weight: 600;
 }
-.trow-roms { grid-template-columns: 2fr 110px 1fr 160px 90px 170px; }
-.trow:not(.trow-head):hover { background: var(--bg-3); }
-.trow-head {
-  font-size: 12px; font-weight: 500; color: var(--text-tertiary);
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-}
-.right { text-align: right; }
-
-.quota-col { min-width: 0; }
-.quota-edit-inline {
+.banner-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-.quota-inline-input {
-  width: 130px;
-  height: 28px;
-  padding: 0 8px;
-  font-size: 12px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-.u-name { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.avatar {
-  width: 32px; height: 32px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: #fff;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 13px; font-weight: 700;
+.seg-wrap {
+  margin-bottom: 18px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.admin-seg {
+  display: inline-flex;
+  max-width: 100%;
+}
+.admin-tab-btn {
+  gap: 6px;
+  white-space: nowrap;
   flex-shrink: 0;
 }
-.pdot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
-.rt { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rf { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.muted { color: var(--text-tertiary); font-size: 13px; }
-
-.actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
-
-.pill-tag {
-  display: inline-flex; align-items: center;
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
-  font-size: 11px;
-  font-weight: 600;
-  border: 1px solid transparent;
-}
-.pill-admin  { background: var(--accent-soft); color: var(--accent); }
-.pill-member { background: var(--bg-3); color: var(--text-secondary); }
-.pill-pub    { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
-.pill-priv   { background: var(--bg-3); color: var(--text-tertiary); }
-
-.pill-toggle {
-  cursor: pointer;
-  font-family: inherit;
-  transition: background var(--t-fast), border-color var(--t-fast);
-}
-.pill-toggle:hover:not(:disabled) { border-color: var(--border-strong); }
-.pill-toggle:disabled { opacity: 0.6; cursor: wait; }
-
-.plat-badge {
-  --pc: var(--accent);
-  display: inline-flex; align-items: center;
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
-  font-size: 11px;
-  font-weight: 600;
-  background: color-mix(in srgb, var(--pc) 14%, transparent);
-  color: var(--pc);
+.dirty-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn-text);
+  display: inline-block;
 }
 
-@media (max-width: 900px) {
-  .stats-row { grid-template-columns: repeat(2, 1fr); }
-  .trow, .trow-roms { grid-template-columns: 1fr 1fr; gap: 10px; }
-  .trow > div:nth-child(n+3), .trow-head > div:nth-child(n+3) { display: none; }
+@media (max-width: 768px), (pointer: coarse) {
+  .admin-seg {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+  }
+  .admin-tab-btn {
+    min-height: 44px;
+    padding: 0 8px;
+    font-size: 14px;
+  }
+  .touch-btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
 }
 </style>

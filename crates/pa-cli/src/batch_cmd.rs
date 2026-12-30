@@ -10,8 +10,10 @@ use pa_core::canonical::{canonicalize_lf_bytes, hash_canonical_library_json, sha
 use pa_core::fingerprint::{BuildIdentity, compute_build_fingerprint};
 use pa_core::normalize_sha256;
 use pa_core::platforms::detect_thumbnail_mime;
+use pa_core::titles::build_search_text;
 use pa_storage::{
-    AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, run_migrations,
+    AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, recompute_user_used_bytes,
+    run_migrations,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -19,13 +21,12 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::types::Json;
 
+use crate::legacy_sqlite::bfs_topological_sort;
 use crate::manifest::{
     CoreArtifactFileContract, CoreContractEntry, ImportBatchManifest, ManifestArchiveRecord,
     parse_and_verify_manifest,
 };
-use crate::zip_det::{
-    normalize_crc32_hex, validate_safe_zip_member_name, verify_manifest_archives_parallel,
-};
+use crate::zip_det::{normalize_crc32_hex, verify_manifest_archives_parallel};
 
 const BLOB_UPLOAD_CONCURRENCY: usize = 8;
 const CLI_PUBLISH_HARNESS_VERSION: &str = "pixel-arcade-cli-v1";
@@ -106,6 +107,8 @@ pub struct RollbackBatchReport {
     pub planned_operations: Option<usize>,
     #[serde(default)]
     pub deleted_blobs: usize,
+    #[serde(default)]
+    pub unreferenced_blobs: usize,
     pub preserved: Vec<PreservedEntity>,
 }
 
@@ -356,34 +359,11 @@ struct PlannedCasAsset {
 }
 
 fn ensure_regular_non_symlink_dir(path: &Path, label: &str) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("{label} is missing: {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        bail!(
-            "{label} must be a regular non-symlink directory: {}",
-            path.display()
-        );
-    }
-    Ok(())
+    crate::fs_safe::ensure_regular_non_symlink_dir(path, label)
 }
 
 fn resolve_safe_subpath(root: &Path, rel_posix: &str, label: &str) -> anyhow::Result<PathBuf> {
-    validate_safe_zip_member_name(rel_posix)
-        .with_context(|| format!("unsafe relative path for {label}: {rel_posix:?}"))?;
-    let mut cursor = root.to_path_buf();
-    for seg in rel_posix.split('/') {
-        cursor.push(seg);
-        if let Ok(meta) = fs::symlink_metadata(&cursor)
-            && meta.file_type().is_symlink()
-        {
-            bail!(
-                "{label} traverses a symlink inside {}: {}",
-                root.display(),
-                cursor.display()
-            );
-        }
-    }
-    Ok(cursor)
+    crate::fs_safe::resolve_non_symlink_subpath(root, rel_posix, label)
 }
 
 fn scan_for_forbidden_nvram_files(dir: &Path) -> anyhow::Result<()> {
@@ -393,11 +373,8 @@ fn scan_for_forbidden_nvram_files(dir: &Path) -> anyhow::Result<()> {
         let entry = entry_res?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            bail!(
-                "symlink is forbidden inside batch directory: {}",
-                path.display()
-            );
+        if crate::fs_safe::is_symlink_or_reparse(&meta) {
+            bail!("批次目录内禁止包含符号链接或目录联接：{}", path.display());
         }
         if meta.is_dir() {
             scan_for_forbidden_nvram_files(&path)?;
@@ -405,30 +382,17 @@ fn scan_for_forbidden_nvram_files(dir: &Path) -> anyhow::Result<()> {
             && let Some(ext) = path.extension().and_then(|e| e.to_str())
             && (ext.eq_ignore_ascii_case("fs") || ext.eq_ignore_ascii_case("nv"))
         {
-            bail!(
-                "runtime NVRAM file is forbidden in batch directory: {}",
-                path.display()
-            );
+            bail!("批次目录内禁止包含运行时 NVRAM 文件：{}", path.display());
         }
     }
     Ok(())
 }
 
 fn verify_single_thumbnail_target(target: &ThumbnailVerificationTarget) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(&target.full_path).with_context(|| {
-        format!(
-            "missing thumbnail WebP {}: {}",
-            target.asset_path,
-            target.full_path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!(
-            "thumbnail {} must be a regular non-symlink file: {}",
-            target.asset_path,
-            target.full_path.display()
-        );
-    }
+    let meta = crate::fs_safe::ensure_regular_non_symlink_file(
+        &target.full_path,
+        &format!("thumbnail {}", target.asset_path),
+    )?;
     if meta.len() != target.expected_size {
         bail!(
             "thumbnail {} size mismatch: expected {}, got {}",
@@ -520,8 +484,8 @@ pub fn verify_manifest_thumbnails_parallel(
             match (source_by_basename.get(&source_key), &thumb.sha256) {
                 (None, None) => {}
                 (Some(src), Some(t_sha)) => {
-                    let norm_t_sha = normalize_sha256(t_sha, "thumbnail.sha256")
-                        .map_err(|e| anyhow!(e))?;
+                    let norm_t_sha =
+                        normalize_sha256(t_sha, "thumbnail.sha256").map_err(|e| anyhow!(e))?;
                     let norm_src_sha = normalize_sha256(&src.sha256, "thumbnailSource.sha256")
                         .map_err(|e| anyhow!(e))?;
                     if norm_t_sha != norm_src_sha
@@ -573,8 +537,7 @@ pub fn verify_manifest_thumbnails_parallel(
                     &format!("thumbnail {}", thumb.candidate_id),
                 )?;
                 if let Some(existing) = targets_by_path.get(asset_path) {
-                    if existing.expected_sha256 != sha
-                        || existing.expected_size != thumb.file_size
+                    if existing.expected_sha256 != sha || existing.expected_size != thumb.file_size
                     {
                         bail!(
                             "conflicting thumbnail sha256/fileSize metadata for {}",
@@ -678,8 +641,9 @@ fn is_valid_canonical_set_name(set_name: &str) -> bool {
 fn canonicalize_core_file_bytes(raw: &[u8], hash_mode: Option<&str>) -> anyhow::Result<Vec<u8>> {
     match hash_mode.unwrap_or("raw") {
         "raw" => Ok(raw.to_vec()),
-        "lf-normalized-text" => canonicalize_lf_bytes(raw)
-            .map_err(|e| anyhow!("LF text canonicalization failed: {e}")),
+        "lf-normalized-text" => {
+            canonicalize_lf_bytes(raw).map_err(|e| anyhow!("LF text canonicalization failed: {e}"))
+        }
         other => bail!("unsupported core artifact hashMode: {other:?}"),
     }
 }
@@ -696,23 +660,12 @@ fn load_core_artifact_file_from_root(
         &format!("core {core_id} {kind} expected sha256"),
     )
     .map_err(|e| anyhow!(e))?;
-    let source_path = resolve_safe_subpath(
-        root,
-        &contract.path,
+    let source_path =
+        resolve_safe_subpath(root, &contract.path, &format!("core {core_id} {kind}"))?;
+    crate::fs_safe::ensure_regular_non_symlink_file(
+        &source_path,
         &format!("core {core_id} {kind}"),
     )?;
-    let meta = fs::symlink_metadata(&source_path).with_context(|| {
-        format!(
-            "core {core_id} {kind} file is missing: {}",
-            source_path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!(
-            "core {core_id} {kind} must be a regular non-symlink file: {}",
-            source_path.display()
-        );
-    }
 
     let raw_bytes = fs::read(&source_path).with_context(|| {
         format!(
@@ -723,11 +676,7 @@ fn load_core_artifact_file_from_root(
     let raw_sha256 = sha256_hex(&raw_bytes);
     let raw_size = raw_bytes.len() as u64;
 
-    let hash_mode = contract
-        .hash_mode
-        .as_deref()
-        .unwrap_or("raw")
-        .to_string();
+    let hash_mode = contract.hash_mode.as_deref().unwrap_or("raw").to_string();
     let canonical = canonicalize_core_file_bytes(&raw_bytes, Some(&hash_mode))?;
     let canonical_sha = sha256_hex(&canonical);
     if canonical_sha != expected_sha {
@@ -796,6 +745,14 @@ async fn verify_existing_asset_in_blob_store(
             expected_key
         );
     }
+    if asset.storage_backend != blob_store.backend_name() {
+        bail!(
+            "资产 id={} 的存储后端不匹配：数据库记录为 {:?}，当前环境为 {:?}",
+            asset.id,
+            asset.storage_backend,
+            blob_store.backend_name()
+        );
+    }
     if !blob_store.key_exists(&asset.file_path).await? {
         bail!(
             "asset {} blob {} is missing from BlobStore ({})",
@@ -809,7 +766,7 @@ async fn verify_existing_asset_in_blob_store(
 
 async fn plan_core_contracts(
     pool: &PgPool,
-    blob_store: &dyn BlobStore,
+    blob_store: Option<&dyn BlobStore>,
     manifest: &ImportBatchManifest,
     repo_root: Option<&Path>,
     batch_dir: &Path,
@@ -877,22 +834,24 @@ async fn plan_core_contracts(
                     core.id
                 );
             }
-            verify_existing_asset_in_blob_store(
-                pool,
-                blob_store,
-                existing.js_asset_id,
-                Some("core_js"),
-                Some(&js_sha),
-            )
-            .await?;
-            verify_existing_asset_in_blob_store(
-                pool,
-                blob_store,
-                existing.wasm_asset_id,
-                Some("core_wasm"),
-                Some(&wasm_sha),
-            )
-            .await?;
+            if let Some(store) = blob_store {
+                verify_existing_asset_in_blob_store(
+                    pool,
+                    store,
+                    existing.js_asset_id,
+                    Some("core_js"),
+                    Some(&js_sha),
+                )
+                .await?;
+                verify_existing_asset_in_blob_store(
+                    pool,
+                    store,
+                    existing.wasm_asset_id,
+                    Some("core_wasm"),
+                    Some(&wasm_sha),
+                )
+                .await?;
+            }
 
             plans.insert(
                 core.id.clone(),
@@ -1079,7 +1038,7 @@ fn plan_batch_cas_assets(
 
 async fn assert_existing_batch_integrity(
     pool: &PgPool,
-    blob_store: &dyn BlobStore,
+    blob_store: Option<&dyn BlobStore>,
     batch_row: &ImportBatchDbRow,
     manifest: &ImportBatchManifest,
 ) -> anyhow::Result<()> {
@@ -1229,16 +1188,17 @@ async fn assert_existing_batch_integrity(
         }
     }
 
-    let thumb_asset_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT asset_id FROM rom_asset_refs WHERE import_batch_id = $1",
-    )
-    .bind(&manifest.batch_id)
-    .fetch_all(pool)
-    .await?;
+    let thumb_asset_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT asset_id FROM rom_asset_refs WHERE import_batch_id = $1")
+            .bind(&manifest.batch_id)
+            .fetch_all(pool)
+            .await?;
     asset_ids.extend(thumb_asset_ids);
 
-    for asset_id in asset_ids {
-        verify_existing_asset_in_blob_store(pool, blob_store, asset_id, None, None).await?;
+    if let Some(store) = blob_store {
+        for asset_id in asset_ids {
+            verify_existing_asset_in_blob_store(pool, store, asset_id, None, None).await?;
+        }
     }
 
     Ok(())
@@ -1285,28 +1245,243 @@ async fn recompute_user_used_bytes_pg(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE users
-         SET used_bytes = COALESCE((
-             SELECT SUM(
-                 COALESCE(a_arch.file_size, r.file_size, 0) +
-                 COALESCE(a_thumb.file_size, 0)
-             )::BIGINT
-             FROM roms r
-             LEFT JOIN rom_builds rb ON rb.id = r.active_build_id
-             LEFT JOIN assets a_arch ON a_arch.id = rb.archive_asset_id
-             LEFT JOIN rom_asset_refs rar ON rar.id = r.active_thumbnail_ref_id AND rar.import_batch_id IS NULL
-             LEFT JOIN assets a_thumb ON a_thumb.id = rar.asset_id
-             WHERE r.user_id = $1 AND r.status = 1
-         ), 0),
-         updated_at = NOW()
-         WHERE id = $1",
-    )
-    .bind(user_id)
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("failed to recompute used_bytes for user {user_id}"))?;
+    recompute_user_used_bytes(tx, user_id)
+        .await
+        .with_context(|| format!("failed to recompute used_bytes for user {user_id}"))?;
     Ok(())
+}
+
+async fn publish_existing_private_batch(
+    pool: &PgPool,
+    manifest: &ImportBatchManifest,
+    owner_user_id: i64,
+    dry_run: bool,
+) -> anyhow::Result<ImportBatchReport> {
+    let mut tx = pool.begin().await?;
+    let batch = sqlx::query_as::<_, ImportBatchDbRow>(
+        "SELECT id, owner_user_id, cold_source_sha256, manifest_sha256,
+                planned_count, actual_count, total_bytes, status,
+                created_at, updated_at, published_at, rolled_back_at
+         FROM import_batches WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&manifest.batch_id)
+    .fetch_one(&mut *tx)
+    .await?
+    .normalized();
+
+    if batch.manifest_sha256 != manifest.manifest_sha256 {
+        bail!(
+            "批次 {} 已存在但 manifest_sha256 不一致（已有 {}，本次 {}）",
+            manifest.batch_id,
+            batch.manifest_sha256,
+            manifest.manifest_sha256
+        );
+    }
+    if batch.status == "published" {
+        tx.rollback().await?;
+        return Ok(ImportBatchReport {
+            kind: "w165-import-commit-evidence-v1".to_string(),
+            batch_id: manifest.batch_id.clone(),
+            manifest_sha256: manifest.manifest_sha256.clone(),
+            status: "published".to_string(),
+            noop: true,
+            dry_run: None,
+            writes: 0,
+            imported_candidates: None,
+            planned_assets: None,
+            planned_candidates: None,
+            total_bytes: None,
+        });
+    }
+    if batch.status != "committed_private" {
+        bail!(
+            "批次 {} 当前状态为 '{}'，无法直接发布",
+            manifest.batch_id,
+            batch.status
+        );
+    }
+
+    let mut seq: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sequence), 0) FROM import_operations WHERE import_batch_id = $1",
+    )
+    .bind(&manifest.batch_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let start_seq = seq;
+
+    let build_rows: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT b.id, b.rom_id, c.artifact_fingerprint, c.bios_manifest_sha256
+         FROM rom_builds b
+         JOIN batch_build_refs r ON r.rom_build_id = b.id
+         JOIN core_artifacts c ON c.id = b.core_artifact_id
+         WHERE r.import_batch_id = $1
+         ORDER BY b.id ASC",
+    )
+    .bind(&manifest.batch_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut seen_rom_ids = HashSet::new();
+    for &(_, rom_id, _, _) in &build_rows {
+        if !seen_rom_ids.insert(rom_id) {
+            continue;
+        }
+        let existing_rom: RomDbRow = sqlx::query_as(
+            "SELECT id, user_id, title, platform, file_name, file_path, file_size,
+                    is_public, parent_rom_id, set_name_normalized, variant_kind,
+                    dat_parent_set_name, family_root_set_name, version_label,
+                    active_build_id, active_thumbnail_ref_id, status, created_at, updated_at
+             FROM roms WHERE id = $1 FOR UPDATE",
+        )
+        .bind(rom_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if existing_rom.status == 0 {
+            bail!(
+                "批次 {} 关联的游戏 id={}（{}）已在回收站中，拒绝发布",
+                manifest.batch_id,
+                existing_rom.id,
+                existing_rom.title
+            );
+        }
+        if !existing_rom.is_public {
+            let updated: RomDbRow = sqlx::query_as(
+                "UPDATE roms
+                 SET is_public = TRUE, updated_at = NOW()
+                 WHERE id = $1
+                 RETURNING id, user_id, title, platform, file_name, file_path, file_size,
+                           is_public, parent_rom_id, set_name_normalized, variant_kind,
+                           dat_parent_set_name, family_root_set_name, version_label,
+                           active_build_id, active_thumbnail_ref_id, status, created_at, updated_at",
+            )
+            .bind(existing_rom.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            write_operation(
+                &mut tx,
+                &manifest.batch_id,
+                &mut seq,
+                "update",
+                "rom",
+                &updated.id.to_string(),
+                Some(serde_json::to_value(&existing_rom)?),
+                Some(serde_json::to_value(&updated)?),
+            )
+            .await?;
+        }
+    }
+
+    let publish_browser_sha = sha256_hex(b"pixel-arcade-cli/import-batch-publish-v1");
+    for (build_id, _, core_fp_raw, bios_sha_raw) in &build_rows {
+        let core_fp = core_fp_raw.trim().to_string();
+        let bios_sha = bios_sha_raw.as_deref().map(|s| s.trim().to_string());
+        let already_accepted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM build_validation_runs
+                WHERE rom_build_id = $1 AND acceptance = 'accepted'
+            )",
+        )
+        .bind(*build_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if !already_accepted {
+            let inserted_run = sqlx::query_as::<_, BuildValidationRunDbRow>(
+                "INSERT INTO build_validation_runs (
+                    rom_build_id, browser_sha256, harness_version,
+                    core_artifact_fingerprint, bios_manifest_sha256,
+                    result, acceptance, accepted_at, accepted_by, policy_version
+                 )
+                 VALUES ($1, $2, $3, $4, $5, 'passed', 'accepted', NOW(), $6, $7)
+                 RETURNING id, rom_build_id, browser_sha256, harness_version,
+                           core_artifact_fingerprint, bios_manifest_sha256, result,
+                           failure_code, log_asset_id, frame_asset_id, acceptance,
+                           accepted_at, accepted_by, policy_version, created_at",
+            )
+            .bind(*build_id)
+            .bind(&publish_browser_sha)
+            .bind(CLI_PUBLISH_HARNESS_VERSION)
+            .bind(&core_fp)
+            .bind(&bios_sha)
+            .bind(owner_user_id)
+            .bind(CLI_PUBLISH_POLICY_VERSION)
+            .fetch_one(&mut *tx)
+            .await?
+            .normalized();
+
+            write_operation(
+                &mut tx,
+                &manifest.batch_id,
+                &mut seq,
+                "create",
+                "build_validation_run",
+                &inserted_run.id.to_string(),
+                None,
+                Some(serde_json::to_value(&inserted_run)?),
+            )
+            .await?;
+        }
+    }
+
+    let after_batch = sqlx::query_as::<_, ImportBatchDbRow>(
+        "UPDATE import_batches
+         SET status = 'published', published_at = NOW(), updated_at = NOW()
+         WHERE id = $1 AND manifest_sha256 = $2 AND status = 'committed_private'
+         RETURNING id, owner_user_id, cold_source_sha256, manifest_sha256,
+                   planned_count, actual_count, total_bytes, status,
+                   created_at, updated_at, published_at, rolled_back_at",
+    )
+    .bind(&manifest.batch_id)
+    .bind(&manifest.manifest_sha256)
+    .fetch_one(&mut *tx)
+    .await?
+    .normalized();
+
+    write_operation(
+        &mut tx,
+        &manifest.batch_id,
+        &mut seq,
+        "update",
+        "import_batch",
+        &manifest.batch_id,
+        Some(serde_json::to_value(&batch)?),
+        Some(serde_json::to_value(&after_batch)?),
+    )
+    .await?;
+
+    if dry_run {
+        tx.rollback().await?;
+        return Ok(ImportBatchReport {
+            kind: "w165-import-commit-evidence-v1".to_string(),
+            batch_id: manifest.batch_id.clone(),
+            manifest_sha256: manifest.manifest_sha256.clone(),
+            status: "published".to_string(),
+            noop: false,
+            dry_run: Some(true),
+            writes: 0,
+            imported_candidates: None,
+            planned_assets: None,
+            planned_candidates: Some(build_rows.len()),
+            total_bytes: None,
+        });
+    }
+
+    tx.commit().await?;
+    let writes = (seq - start_seq) as usize;
+    Ok(ImportBatchReport {
+        kind: "w165-import-commit-evidence-v1".to_string(),
+        batch_id: manifest.batch_id.clone(),
+        manifest_sha256: manifest.manifest_sha256.clone(),
+        status: "published".to_string(),
+        noop: false,
+        dry_run: Some(false),
+        writes,
+        imported_candidates: Some(build_rows.len()),
+        planned_assets: None,
+        planned_candidates: None,
+        total_bytes: Some(after_batch.total_bytes.max(0) as u64),
+    })
 }
 
 /// Imports a verified `w165-import-batch-v1` directory into `BlobStore` and PostgreSQL 17 with
@@ -1316,11 +1491,23 @@ pub async fn import_batch(
     blob_store: &dyn BlobStore,
     options: &ImportBatchOptions,
 ) -> anyhow::Result<ImportBatchReport> {
+    import_batch_with_optional_store(pool, Some(blob_store), options).await
+}
+
+/// 支持 `--dry-run` 时不初始化/不访问对象存储的批次导入入口。
+pub async fn import_batch_with_optional_store(
+    pool: &PgPool,
+    blob_store: Option<&dyn BlobStore>,
+    options: &ImportBatchOptions,
+) -> anyhow::Result<ImportBatchReport> {
     if options.owner_user_id <= 0 {
         bail!(
-            "owner_user_id must be a positive integer, got {}",
+            "owner_user_id 必须是正整数，实际收到 {}",
             options.owner_user_id
         );
+    }
+    if !options.dry_run && blob_store.is_none() {
+        bail!("非 dry-run 导入必须提供目标 BlobStore");
     }
 
     let (manifest, _verify_report) =
@@ -1328,9 +1515,9 @@ pub async fn import_batch(
 
     run_migrations(pool)
         .await
-        .context("failed to apply PostgreSQL 17 schema migrations")?;
+        .context("应用 PostgreSQL 17 数据库迁移失败")?;
 
-    // 1. Idempotency check
+    // 1. Idempotency / upgrade / re-import check
     let existing_batch: Option<ImportBatchDbRow> = sqlx::query_as(
         "SELECT id, owner_user_id, cold_source_sha256, manifest_sha256,
                 planned_count, actual_count, total_bytes, status,
@@ -1342,36 +1529,70 @@ pub async fn import_batch(
     .await?
     .map(ImportBatchDbRow::normalized);
 
+    let mut reimporting_rolled_back = false;
     if let Some(existing) = existing_batch {
         if existing.manifest_sha256 != manifest.manifest_sha256 {
             bail!(
-                "batch {} already exists with a different manifest_sha256 (existing {}, got {})",
+                "批次 {} 已存在但 manifest_sha256 不一致（已有 {}，本次 {}）",
                 manifest.batch_id,
                 existing.manifest_sha256,
                 manifest.manifest_sha256
             );
         }
-        if matches!(existing.status.as_str(), "committed_private" | "published") {
-            assert_existing_batch_integrity(pool, blob_store, &existing, &manifest).await?;
-            return Ok(ImportBatchReport {
-                kind: "w165-import-commit-evidence-v1".to_string(),
-                batch_id: manifest.batch_id,
-                manifest_sha256: manifest.manifest_sha256,
-                status: existing.status,
-                noop: true,
-                dry_run: None,
-                writes: 0,
-                imported_candidates: None,
-                planned_assets: None,
-                planned_candidates: None,
-                total_bytes: None,
-            });
+        match existing.status.as_str() {
+            "published" => {
+                assert_existing_batch_integrity(pool, blob_store, &existing, &manifest).await?;
+                return Ok(ImportBatchReport {
+                    kind: "w165-import-commit-evidence-v1".to_string(),
+                    batch_id: manifest.batch_id,
+                    manifest_sha256: manifest.manifest_sha256,
+                    status: existing.status,
+                    noop: true,
+                    dry_run: None,
+                    writes: 0,
+                    imported_candidates: None,
+                    planned_assets: None,
+                    planned_candidates: None,
+                    total_bytes: None,
+                });
+            }
+            "committed_private" if !options.publish => {
+                assert_existing_batch_integrity(pool, blob_store, &existing, &manifest).await?;
+                return Ok(ImportBatchReport {
+                    kind: "w165-import-commit-evidence-v1".to_string(),
+                    batch_id: manifest.batch_id,
+                    manifest_sha256: manifest.manifest_sha256,
+                    status: existing.status,
+                    noop: true,
+                    dry_run: None,
+                    writes: 0,
+                    imported_candidates: None,
+                    planned_assets: None,
+                    planned_candidates: None,
+                    total_bytes: None,
+                });
+            }
+            "committed_private" => {
+                // `--publish` 对已私有提交的批次必须真正执行发布升级
+                assert_existing_batch_integrity(pool, blob_store, &existing, &manifest).await?;
+                return publish_existing_private_batch(
+                    pool,
+                    &manifest,
+                    options.owner_user_id,
+                    options.dry_run,
+                )
+                .await;
+            }
+            "rolled_back" => {
+                reimporting_rolled_back = true;
+            }
+            other => {
+                bail!(
+                    "批次 {} 当前状态为 '{other}'，无法继续导入",
+                    manifest.batch_id
+                );
+            }
         }
-        bail!(
-            "batch {} cannot resume from status '{}'",
-            manifest.batch_id,
-            existing.status
-        );
     }
 
     // 2. Owner user check
@@ -1381,10 +1602,7 @@ pub async fn import_batch(
             .fetch_one(pool)
             .await?;
     if !owner_active {
-        bail!(
-            "owner user {} does not exist or is disabled",
-            options.owner_user_id
-        );
+        bail!("归属用户 {} 不存在或已被禁用", options.owner_user_id);
     }
 
     // 3. Plan core contracts & deduplicated CAS blobs
@@ -1426,25 +1644,27 @@ pub async fn import_batch(
         });
     }
 
-    // 4. Upload deduplicated CAS blobs into BlobStore, tracking newly created keys for rollback on error
-    let newly_uploaded: Vec<Option<(String, String)>> = stream::iter(planned_assets.iter())
+    let store = blob_store.expect("checked non-None above");
+
+    // 4. Upload deduplicated CAS blobs into BlobStore (never delete CAS blobs on failure;
+    //    unreferenced uploads are reclaimed safely by `pa_storage::gc` after grace period).
+    if let Err(upload_err) = stream::iter(planned_assets.iter())
         .map(|asset| async move {
-            let existed_before = blob_store.key_exists(&asset.cas_key).await?;
             let bytes = match &asset.source {
                 AssetByteSource::InMemory(b) => b.clone(),
                 AssetByteSource::DiskPath(p) => Bytes::from(
                     tokio::fs::read(p)
                         .await
-                        .with_context(|| format!("failed to read planned asset {}", p.display()))?,
+                        .with_context(|| format!("读取计划资产失败：{}", p.display()))?,
                 ),
             };
-            let stored = blob_store
+            let stored = store
                 .put_cas_bytes(bytes, Some(&asset.sha256), Some(asset.mime_type))
                 .await
-                .with_context(|| format!("failed to upload CAS asset {}", asset.sha256))?;
+                .with_context(|| format!("上传 CAS 资产 {} 失败", asset.sha256))?;
             if stored.key != asset.cas_key || stored.size != asset.file_size {
                 bail!(
-                    "uploaded CAS blob mismatch for {}: expected ({}, {}), got ({}, {})",
+                    "上传后的 CAS 资产 {} 校验不一致：期望 ({}, {})，实际 ({}, {})",
                     asset.sha256,
                     asset.cas_key,
                     asset.file_size,
@@ -1452,17 +1672,18 @@ pub async fn import_batch(
                     stored.size
                 );
             }
-            if existed_before {
-                Ok::<Option<(String, String)>, anyhow::Error>(None)
-            } else {
-                Ok(Some((stored.key, stored.sha256)))
-            }
+            Ok::<(), anyhow::Error>(())
         })
         .buffer_unordered(BLOB_UPLOAD_CONCURRENCY)
-        .try_collect()
-        .await?;
-
-    let created_blobs: Vec<(String, String)> = newly_uploaded.into_iter().flatten().collect();
+        .try_collect::<Vec<()>>()
+        .await
+    {
+        tracing::warn!(
+            batch_id = %manifest.batch_id,
+            "import-batch 上传阶段失败；已写入但未被引用的 CAS 文件将保留给 gc 回收"
+        );
+        return Err(upload_err);
+    }
 
     // 5. Execute atomic PostgreSQL transaction (`staged` -> `committed_private` or `published`)
     let tx_result: anyhow::Result<(usize, u64, usize)> = async {
@@ -1473,21 +1694,84 @@ pub async fn import_batch(
             .map_err(|e| anyhow!(e))?;
         let planned_count_i32 = i32::try_from(manifest.candidate_resolutions.len())?;
 
-        sqlx::query(
-            "INSERT INTO import_batches (
-                id, owner_user_id, cold_source_sha256, manifest_sha256,
-                planned_count, actual_count, total_bytes, status
-             )
-             VALUES ($1, $2, $3, $4, $5, 0, 0, 'staged')",
-        )
-        .bind(&manifest.batch_id)
-        .bind(options.owner_user_id)
-        .bind(&cold_sha)
-        .bind(&manifest.manifest_sha256)
-        .bind(planned_count_i32)
-        .execute(&mut *tx)
-        .await
-        .context("failed to insert staged import_batch")?;
+        if reimporting_rolled_back {
+            let before_rb = sqlx::query_as::<_, ImportBatchDbRow>(
+                "SELECT id, owner_user_id, cold_source_sha256, manifest_sha256,
+                        planned_count, actual_count, total_bytes, status,
+                        created_at, updated_at, published_at, rolled_back_at
+                 FROM import_batches WHERE id = $1 FOR UPDATE",
+            )
+            .bind(&manifest.batch_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .normalized();
+            if before_rb.status != "rolled_back"
+                || before_rb.manifest_sha256 != manifest.manifest_sha256
+            {
+                bail!(
+                    "批次 {} 状态已变化为 '{}'，无法重新导入",
+                    manifest.batch_id,
+                    before_rb.status
+                );
+            }
+            seq = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(sequence), 0) FROM import_operations WHERE import_batch_id = $1",
+            )
+            .bind(&manifest.batch_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let staged_batch = sqlx::query_as::<_, ImportBatchDbRow>(
+                "UPDATE import_batches
+                 SET owner_user_id = $1,
+                     planned_count = $2,
+                     actual_count = 0,
+                     total_bytes = 0,
+                     status = 'staged',
+                     published_at = NULL,
+                     rolled_back_at = NULL,
+                     updated_at = NOW()
+                 WHERE id = $3 AND status = 'rolled_back'
+                 RETURNING id, owner_user_id, cold_source_sha256, manifest_sha256,
+                           planned_count, actual_count, total_bytes, status,
+                           created_at, updated_at, published_at, rolled_back_at",
+            )
+            .bind(options.owner_user_id)
+            .bind(planned_count_i32)
+            .bind(&manifest.batch_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .normalized();
+
+            write_operation(
+                &mut tx,
+                &manifest.batch_id,
+                &mut seq,
+                "status",
+                "import_batch",
+                &manifest.batch_id,
+                Some(serde_json::to_value(&before_rb)?),
+                Some(serde_json::to_value(&staged_batch)?),
+            )
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO import_batches (
+                    id, owner_user_id, cold_source_sha256, manifest_sha256,
+                    planned_count, actual_count, total_bytes, status
+                 )
+                 VALUES ($1, $2, $3, $4, $5, 0, 0, 'staged')",
+            )
+            .bind(&manifest.batch_id)
+            .bind(options.owner_user_id)
+            .bind(&cold_sha)
+            .bind(&manifest.manifest_sha256)
+            .bind(planned_count_i32)
+            .execute(&mut *tx)
+            .await
+            .context("创建 staged 状态 import_batches 记录失败")?;
+        }
+        let start_seq = seq;
 
         // 5a. Audit candidate_resolution records sorted by candidate_id
         let mut sorted_resolutions = manifest.candidate_resolutions.clone();
@@ -1506,12 +1790,32 @@ pub async fn import_batch(
             .await?;
         }
 
-        // 5b. Upsert / create assets and record `asset` operations only for newly inserted rows
-        let storage_backend = blob_store.backend_name();
+        // 5b. Acquire per-asset advisory lock (sorted by sha256) & verify file exists before inserting/referencing
+        let storage_backend = store.backend_name();
+        let mut sorted_planned_assets: Vec<&PlannedCasAsset> = planned_assets.iter().collect();
+        sorted_planned_assets.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+
         let mut asset_rows_by_sha: HashMap<String, AssetRow> =
             HashMap::with_capacity(planned_assets.len());
 
-        for asset in &planned_assets {
+        for asset in sorted_planned_assets {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('asset:' || $1, 0))")
+                .bind(&asset.sha256)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("获取资产 {} 咨询锁失败", asset.sha256))?;
+
+            if !store
+                .key_exists(&asset.cas_key)
+                .await
+                .with_context(|| format!("提交前复核资产 {} 存在性失败", asset.cas_key))?
+            {
+                bail!(
+                    "提交前复核失败：目标存储缺少 CAS 资产文件 {}（可能被并发回收）",
+                    asset.cas_key
+                );
+            }
+
             let existing_asset: Option<AssetRow> = sqlx::query_as(
                 "SELECT id, kind, storage_backend, file_path, mime_type, file_size, sha256, created_at
                  FROM assets WHERE sha256 = $1",
@@ -1525,9 +1829,10 @@ pub async fn import_batch(
                 if row.kind != asset.kind
                     || row.file_size != asset.file_size as i64
                     || row.file_path != asset.cas_key
+                    || row.storage_backend != storage_backend
                 {
                     bail!(
-                        "existing asset {} conflicts with planned batch asset metadata",
+                        "已有资产 {} 元数据与本批计划冲突（kind/size/path/storage_backend 不一致）",
                         asset.sha256
                     );
                 }
@@ -1661,7 +1966,7 @@ pub async fn import_batch(
             cores_by_contract_id.insert(plan.contract_id.clone(), inserted_core);
         }
 
-        // 5d. Order buildable archives (`standalone` before `split`) and ensure `roms` rows
+        // 5d. Filter buildable archives and topologically sort multi-level `split` parent chains
         let resolution_by_id: HashMap<&str, &str> = manifest
             .candidate_resolutions
             .iter()
@@ -1673,33 +1978,60 @@ pub async fn import_batch(
             .map(|t| (t.candidate_id.as_str(), t))
             .collect();
 
-        let ordered_archives: Vec<&ManifestArchiveRecord> = manifest
+        let buildable_archives: Vec<&ManifestArchiveRecord> = manifest
             .archives
             .iter()
-            .filter(|a| a.archive_layout == "standalone")
-            .chain(
-                manifest
-                    .archives
-                    .iter()
-                    .filter(|a| a.archive_layout == "split"),
-            )
+            .filter(|a| {
+                let state = resolution_by_id
+                    .get(a.candidate_id.as_str())
+                    .copied()
+                    .unwrap_or("blocked");
+                !matches!(state, "blocked" | "unsupported")
+            })
             .collect();
+
+        let mut parent_by_candidate: HashMap<String, Option<String>> =
+            HashMap::with_capacity(buildable_archives.len());
+        for archive in &buildable_archives {
+            let parent_mounts: Vec<&str> = archive
+                .mounts
+                .iter()
+                .filter(|m| m.role == "parent")
+                .map(|m| m.candidate_id.as_str())
+                .collect();
+            if parent_mounts.len() > 1 {
+                bail!(
+                    "候选项 {} 存在多个 parent 挂载依赖：{:?}",
+                    archive.candidate_id,
+                    parent_mounts
+                );
+            }
+            if archive.archive_layout == "split" && parent_mounts.is_empty() {
+                bail!(
+                    "split 候选项 {} 缺少 parent 挂载依赖",
+                    archive.candidate_id
+                );
+            }
+            parent_by_candidate.insert(
+                archive.candidate_id.clone(),
+                parent_mounts.first().map(|s| (*s).to_string()),
+            );
+        }
+
+        let ordered_archives = bfs_topological_sort(
+            buildable_archives,
+            "批次归档",
+            |a| a.candidate_id.clone(),
+            |a| parent_by_candidate.get(&a.candidate_id).cloned().flatten(),
+        )?;
 
         let mut rom_by_candidate: HashMap<String, RomDbRow> = HashMap::new();
 
         for archive in &ordered_archives {
-            let state = resolution_by_id
-                .get(archive.candidate_id.as_str())
-                .copied()
-                .unwrap_or("blocked");
-            if matches!(state, "blocked" | "unsupported") {
-                continue;
-            }
-
             let platform = normalize_batch_platform(&archive.platform);
             let set_name = archive.set_name.trim().to_ascii_lowercase();
             if !is_valid_canonical_set_name(&set_name) {
-                bail!("invalid canonical set name: {:?}", archive.set_name);
+                bail!("规范化集名非法：{:?}", archive.set_name);
             }
 
             let existing_rom: Option<RomDbRow> = sqlx::query_as(
@@ -1708,13 +2040,31 @@ pub async fn import_batch(
                         dat_parent_set_name, family_root_set_name, version_label,
                         active_build_id, active_thumbnail_ref_id, status, created_at, updated_at
                  FROM roms
-                 WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3",
+                 WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3 AND status = 1",
             )
             .bind(options.owner_user_id)
             .bind(&platform)
             .bind(&set_name)
             .fetch_optional(&mut *tx)
             .await?;
+
+            // 若仅命中回收站（status = 0）条目，绝不将新构建挂到回收站条目上或暗中复活
+            if existing_rom.is_none()
+                && let Some(trashed_id) = sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM roms
+                     WHERE user_id = $1 AND platform = $2 AND set_name_normalized = $3 AND status = 0
+                     LIMIT 1",
+                )
+                .bind(options.owner_user_id)
+                .bind(&platform)
+                .bind(&set_name)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                bail!(
+                    "回收站中已存在同名游戏（id={trashed_id}，platform={platform}，set={set_name}），禁止挂载到回收站条目，请先恢复或彻底删除后再导入"
+                );
+            }
 
             let rom_row = if let Some(existing) = existing_rom {
                 if options.publish && !existing.is_public {
@@ -1773,13 +2123,18 @@ pub async fn import_batch(
                     archive.family_root_set_name.to_ascii_lowercase()
                 };
 
+                let initial_core_name = cores_by_contract_id
+                    .get(&archive.core_artifact_id)
+                    .map(|c| c.core_name.as_str());
+                let search_text = build_search_text(title, &set_name, initial_core_name);
                 let inserted: RomDbRow = sqlx::query_as(
                     "INSERT INTO roms (
                         user_id, title, platform, file_name, file_path, file_size,
                         is_public, parent_rom_id, set_name_normalized, variant_kind,
-                        dat_parent_set_name, family_root_set_name, version_label, status
+                        dat_parent_set_name, family_root_set_name, version_label, status,
+                        search_text
                      )
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14)
                      RETURNING id, user_id, title, platform, file_name, file_path, file_size,
                                is_public, parent_rom_id, set_name_normalized, variant_kind,
                                dat_parent_set_name, family_root_set_name, version_label,
@@ -1798,6 +2153,7 @@ pub async fn import_batch(
                 .bind(&archive.dat_parent_set_name)
                 .bind(&family_root)
                 .bind(title)
+                .bind(&search_text)
                 .fetch_one(&mut *tx)
                 .await?;
 
@@ -2111,16 +2467,22 @@ pub async fn import_batch(
             // Set `roms.active_build_id` if unset
             if rom.active_build_id.is_none() {
                 let before_rom = rom.clone();
+                let search_text = build_search_text(
+                    &rom.title,
+                    &rom.set_name_normalized,
+                    Some(&core.core_name),
+                );
                 rom = sqlx::query_as(
                     "UPDATE roms
-                     SET active_build_id = $1, updated_at = NOW()
-                     WHERE id = $2
+                     SET active_build_id = $1, search_text = $2, updated_at = NOW()
+                     WHERE id = $3
                      RETURNING id, user_id, title, platform, file_name, file_path, file_size,
                                is_public, parent_rom_id, set_name_normalized, variant_kind,
                                dat_parent_set_name, family_root_set_name, version_label,
                                active_build_id, active_thumbnail_ref_id, status, created_at, updated_at",
                 )
                 .bind(build.id)
+                .bind(&search_text)
                 .bind(rom.id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -2287,7 +2649,7 @@ pub async fn import_batch(
         recompute_user_used_bytes_pg(&mut tx, options.owner_user_id).await?;
 
         tx.commit().await?;
-        Ok((imported_count, total_bytes, seq as usize))
+        Ok((imported_count, total_bytes, (seq - start_seq) as usize))
     }
     .await;
 
@@ -2316,19 +2678,11 @@ pub async fn import_batch(
             })
         }
         Err(err) => {
-            // Best-effort cleanup of blobs uploaded during this failed attempt if still unreferenced
-            for (key, sha) in &created_blobs {
-                let referenced = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)",
-                )
-                .bind(sha)
-                .fetch_one(pool)
-                .await
-                .unwrap_or(true);
-                if !referenced {
-                    let _ = blob_store.delete_key(key).await;
-                }
-            }
+            // 按统一约定：禁止在此直接删除 CAS 文件，未引用的已上传对象留给 `pa_storage::gc` 在宽限期后回收。
+            tracing::warn!(
+                batch_id = %manifest.batch_id,
+                "import-batch 事务提交失败；已上传但未被引用的 CAS 文件将保留给 gc 回收"
+            );
             Err(err)
         }
     }
@@ -2420,6 +2774,7 @@ async fn reverse_single_operation(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     op: &ImportOperationDbRow,
     preserved: &mut Vec<PreservedEntity>,
+    unreferenced_blobs: &mut usize,
 ) -> anyhow::Result<()> {
     if op.operation_kind == "record" && op.entity_type == "candidate_resolution" {
         return Ok(());
@@ -2434,11 +2789,10 @@ async fn reverse_single_operation(
                     .as_ref()
                     .map(|j| j.0.clone())
                     .ok_or_else(|| anyhow!("rom update operation {} lacks before_json", op.id))?;
-                let after_val = op
-                    .after_json
-                    .as_ref()
-                    .map(|j| j.0.clone())
-                    .ok_or_else(|| anyhow!("rom update operation {} lacks after_json", op.id))?;
+                let after_val =
+                    op.after_json.as_ref().map(|j| j.0.clone()).ok_or_else(|| {
+                        anyhow!("rom update operation {} lacks after_json", op.id)
+                    })?;
 
                 let before_rom: RomDbRow = serde_json::from_value(before_val)
                     .with_context(|| format!("failed to parse rom before_json on op {}", op.id))?;
@@ -2457,13 +2811,66 @@ async fn reverse_single_operation(
                 .await?;
 
                 if let Some(curr) = current_rom {
-                    let mut restored_active_build =
-                        if curr.active_build_id == after_rom.active_build_id {
-                            before_rom.active_build_id
+                    fn pick_owned<T: PartialEq + Clone>(
+                        before: &T,
+                        after: &T,
+                        curr: &T,
+                    ) -> (T, bool) {
+                        if before != after && curr == after {
+                            (before.clone(), true)
                         } else {
-                            curr.active_build_id
-                        };
-                    if let Some(bid) = restored_active_build {
+                            (curr.clone(), false)
+                        }
+                    }
+
+                    let (restored_title, c1) =
+                        pick_owned(&before_rom.title, &after_rom.title, &curr.title);
+                    let (restored_platform, c2) =
+                        pick_owned(&before_rom.platform, &after_rom.platform, &curr.platform);
+                    let (restored_file_name, c3) =
+                        pick_owned(&before_rom.file_name, &after_rom.file_name, &curr.file_name);
+                    let (restored_file_path, c4) =
+                        pick_owned(&before_rom.file_path, &after_rom.file_path, &curr.file_path);
+                    let (restored_file_size, c5) =
+                        pick_owned(&before_rom.file_size, &after_rom.file_size, &curr.file_size);
+                    let (restored_is_public, c6) =
+                        pick_owned(&before_rom.is_public, &after_rom.is_public, &curr.is_public);
+                    let (restored_parent_rom_id, c7) = pick_owned(
+                        &before_rom.parent_rom_id,
+                        &after_rom.parent_rom_id,
+                        &curr.parent_rom_id,
+                    );
+                    let (restored_set_name, c8) = pick_owned(
+                        &before_rom.set_name_normalized,
+                        &after_rom.set_name_normalized,
+                        &curr.set_name_normalized,
+                    );
+                    let (restored_variant_kind, c9) = pick_owned(
+                        &before_rom.variant_kind,
+                        &after_rom.variant_kind,
+                        &curr.variant_kind,
+                    );
+                    let (restored_dat_parent, c10) = pick_owned(
+                        &before_rom.dat_parent_set_name,
+                        &after_rom.dat_parent_set_name,
+                        &curr.dat_parent_set_name,
+                    );
+                    let (restored_family_root, c11) = pick_owned(
+                        &before_rom.family_root_set_name,
+                        &after_rom.family_root_set_name,
+                        &curr.family_root_set_name,
+                    );
+                    let (restored_version_label, c12) = pick_owned(
+                        &before_rom.version_label,
+                        &after_rom.version_label,
+                        &curr.version_label,
+                    );
+                    let (mut restored_active_build, c13) = pick_owned(
+                        &before_rom.active_build_id,
+                        &after_rom.active_build_id,
+                        &curr.active_build_id,
+                    );
+                    if c13 && let Some(bid) = restored_active_build {
                         let build_exists: bool = sqlx::query_scalar(
                             "SELECT EXISTS(SELECT 1 FROM rom_builds WHERE id = $1 AND rom_id = $2)",
                         )
@@ -2475,14 +2882,12 @@ async fn reverse_single_operation(
                             restored_active_build = None;
                         }
                     }
-
-                    let mut restored_active_thumb =
-                        if curr.active_thumbnail_ref_id == after_rom.active_thumbnail_ref_id {
-                            before_rom.active_thumbnail_ref_id
-                        } else {
-                            curr.active_thumbnail_ref_id
-                        };
-                    if let Some(rid) = restored_active_thumb {
+                    let (mut restored_active_thumb, c14) = pick_owned(
+                        &before_rom.active_thumbnail_ref_id,
+                        &after_rom.active_thumbnail_ref_id,
+                        &curr.active_thumbnail_ref_id,
+                    );
+                    if c14 && let Some(rid) = restored_active_thumb {
                         let ref_exists: bool = sqlx::query_scalar(
                             "SELECT EXISTS(SELECT 1 FROM rom_asset_refs WHERE id = $1 AND rom_id = $2)",
                         )
@@ -2494,62 +2899,87 @@ async fn reverse_single_operation(
                             restored_active_thumb = None;
                         }
                     }
+                    let (restored_status, c15) =
+                        pick_owned(&before_rom.status, &after_rom.status, &curr.status);
 
-                    let restored_title = if curr.title == after_rom.title {
-                        &before_rom.title
-                    } else {
-                        &curr.title
-                    };
-                    let restored_is_public = if curr.is_public == after_rom.is_public {
-                        before_rom.is_public
-                    } else {
-                        curr.is_public
-                    };
-                    let restored_status = if curr.status == after_rom.status {
-                        before_rom.status
-                    } else {
-                        curr.status
-                    };
+                    let any_changed = c1
+                        || c2
+                        || c3
+                        || c4
+                        || c5
+                        || c6
+                        || c7
+                        || c8
+                        || c9
+                        || c10
+                        || c11
+                        || c12
+                        || c13
+                        || c14
+                        || c15;
 
-                    sqlx::query(
-                        "UPDATE roms
-                         SET title = $1,
-                             platform = $2,
-                             file_name = $3,
-                             file_path = $4,
-                             file_size = $5,
-                             is_public = $6,
-                             parent_rom_id = $7,
-                             set_name_normalized = $8,
-                             variant_kind = $9,
-                             dat_parent_set_name = $10,
-                             family_root_set_name = $11,
-                             version_label = $12,
-                             active_build_id = $13,
-                             active_thumbnail_ref_id = $14,
-                             status = $15,
-                             updated_at = $16
-                         WHERE id = $17",
-                    )
-                    .bind(restored_title)
-                    .bind(&before_rom.platform)
-                    .bind(&before_rom.file_name)
-                    .bind(&before_rom.file_path)
-                    .bind(before_rom.file_size)
-                    .bind(restored_is_public)
-                    .bind(before_rom.parent_rom_id)
-                    .bind(&before_rom.set_name_normalized)
-                    .bind(&before_rom.variant_kind)
-                    .bind(&before_rom.dat_parent_set_name)
-                    .bind(&before_rom.family_root_set_name)
-                    .bind(&before_rom.version_label)
-                    .bind(restored_active_build)
-                    .bind(restored_active_thumb)
-                    .bind(restored_status)
-                    .bind(before_rom.updated_at)
-                    .bind(before_rom.id)
-                    .execute(&mut **tx)
-                    .await?;
+                    if any_changed {
+                        let restored_core_name: Option<String> = match restored_active_build {
+                            Some(bid) => {
+                                sqlx::query_scalar(
+                                    "SELECT ca.core_name
+                                     FROM rom_builds rb
+                                     INNER JOIN core_artifacts ca ON ca.id = rb.core_artifact_id
+                                     WHERE rb.id = $1
+                                     LIMIT 1",
+                                )
+                                .bind(bid)
+                                .fetch_optional(&mut **tx)
+                                .await?
+                            }
+                            None => None,
+                        };
+                        let restored_search_text = build_search_text(
+                            &restored_title,
+                            &restored_set_name,
+                            restored_core_name.as_deref(),
+                        );
+                        sqlx::query(
+                            "UPDATE roms
+                             SET title = $1,
+                                 platform = $2,
+                                 file_name = $3,
+                                 file_path = $4,
+                                 file_size = $5,
+                                 is_public = $6,
+                                 parent_rom_id = $7,
+                                 set_name_normalized = $8,
+                                 variant_kind = $9,
+                                 dat_parent_set_name = $10,
+                                 family_root_set_name = $11,
+                                 version_label = $12,
+                                 active_build_id = $13,
+                                 active_thumbnail_ref_id = $14,
+                                 status = $15,
+                                 search_text = $16,
+                                 updated_at = NOW()
+                             WHERE id = $17",
+                        )
+                        .bind(&restored_title)
+                        .bind(&restored_platform)
+                        .bind(&restored_file_name)
+                        .bind(&restored_file_path)
+                        .bind(restored_file_size)
+                        .bind(restored_is_public)
+                        .bind(restored_parent_rom_id)
+                        .bind(&restored_set_name)
+                        .bind(&restored_variant_kind)
+                        .bind(&restored_dat_parent)
+                        .bind(&restored_family_root)
+                        .bind(&restored_version_label)
+                        .bind(restored_active_build)
+                        .bind(restored_active_thumb)
+                        .bind(restored_status)
+                        .bind(&restored_search_text)
+                        .bind(before_rom.id)
+                        .execute(&mut **tx)
+                        .await?;
+                    }
                 }
                 return Ok(());
             }
@@ -2598,30 +3028,24 @@ async fn reverse_single_operation(
             .await?;
         }
         "build_validation_run" => {
-            let run_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid build_validation_run id"))
-                })?;
+            let run_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid build_validation_run id"))
+            })?;
             sqlx::query("DELETE FROM build_validation_runs WHERE id = $1")
                 .bind(run_id)
                 .execute(&mut **tx)
                 .await?;
         }
         "rom_asset_ref" => {
-            let ref_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid rom_asset_ref id"))
-                })?;
+            let ref_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid rom_asset_ref id"))
+            })?;
             let in_use: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM roms WHERE active_thumbnail_ref_id = $1)",
             )
@@ -2642,15 +3066,12 @@ async fn reverse_single_operation(
             }
         }
         "rom_build" => {
-            let build_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid rom_build id"))
-                })?;
+            let build_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid rom_build id"))
+            })?;
             if build_is_protected(tx, build_id).await? {
                 preserved.push(PreservedEntity {
                     entity_type: "rom_build".to_string(),
@@ -2666,12 +3087,11 @@ async fn reverse_single_operation(
         }
         "core_artifact" => {
             let fp = op.entity_key.trim();
-            let core_id_opt: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM core_artifacts WHERE artifact_fingerprint = $1",
-            )
-            .bind(fp)
-            .fetch_optional(&mut **tx)
-            .await?;
+            let core_id_opt: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM core_artifacts WHERE artifact_fingerprint = $1")
+                    .bind(fp)
+                    .fetch_optional(&mut **tx)
+                    .await?;
             if let Some(core_id) = core_id_opt {
                 if core_is_protected(tx, core_id).await? {
                     preserved.push(PreservedEntity {
@@ -2688,15 +3108,12 @@ async fn reverse_single_operation(
             }
         }
         "rom" => {
-            let rom_id: i64 = op
-                .entity_key
-                .parse()
-                .or_else(|_| {
-                    after_val
-                        .get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("invalid rom id"))
-                })?;
+            let rom_id: i64 = op.entity_key.parse().or_else(|_| {
+                after_val
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("invalid rom id"))
+            })?;
             if rom_is_protected(tx, rom_id).await? {
                 preserved.push(PreservedEntity {
                     entity_type: "rom".to_string(),
@@ -2732,6 +3149,7 @@ async fn reverse_single_operation(
                         .bind(asset.id)
                         .execute(&mut **tx)
                         .await?;
+                    *unreferenced_blobs += 1;
                 }
             }
         }
@@ -2742,25 +3160,34 @@ async fn reverse_single_operation(
     Ok(())
 }
 
-/// Safely and atomically rolls back an imported batch (`committed_private` / `rollback_failed` /
-/// `rolling_back`), refusing `published` batches fail-closed, preserving any entities/assets still
-/// referenced elsewhere (`count_asset_references > 0`), deleting unreferenced blobs from
-/// `BlobStore`, and transitioning `import_batches.status` to `'rolled_back'`.
+/// 回滚导入批次（仅允许 `committed_private` / `rollback_failed` / `rolling_back`）。
+/// 按统一约定：回滚仅解除数据库引用，**不直接删除 CAS 文件**（未引用文件留给 `pa_storage::gc` 回收）。
 pub async fn rollback_batch(
     pool: &PgPool,
     blob_store: &dyn BlobStore,
     options: &RollbackBatchOptions,
 ) -> anyhow::Result<RollbackBatchReport> {
+    rollback_batch_with_optional_store(pool, Some(blob_store), options).await
+}
+
+/// 支持 `--dry-run` 时不初始化/不访问对象存储的批次回滚入口。
+pub async fn rollback_batch_with_optional_store(
+    pool: &PgPool,
+    blob_store: Option<&dyn BlobStore>,
+    options: &RollbackBatchOptions,
+) -> anyhow::Result<RollbackBatchReport> {
     let batch_id = options.batch_id.trim();
     if batch_id.is_empty() {
-        bail!("batch_id must be non-empty");
+        bail!("batch_id 不能为空");
+    }
+    if !options.dry_run && blob_store.is_none() {
+        bail!("非 dry-run 回滚必须提供目标 BlobStore 以校验存储后端与目录");
     }
 
     run_migrations(pool)
         .await
-        .context("failed to apply PostgreSQL 17 schema migrations")?;
+        .context("应用 PostgreSQL 17 数据库迁移失败")?;
 
-    // Transaction 1: Lock batch row, validate status, reverse DB operations in `sequence DESC` order
     let mut tx = pool.begin().await?;
 
     let batch_opt: Option<ImportBatchDbRow> = sqlx::query_as(
@@ -2775,7 +3202,7 @@ pub async fn rollback_batch(
     .map(ImportBatchDbRow::normalized);
 
     let Some(batch) = batch_opt else {
-        bail!("import batch does not exist: {batch_id}");
+        bail!("导入批次不存在：{batch_id}");
     };
 
     if batch.status == "rolled_back" {
@@ -2790,14 +3217,13 @@ pub async fn rollback_batch(
             writes: 0,
             planned_operations: None,
             deleted_blobs: 0,
+            unreferenced_blobs: 0,
             preserved: Vec::new(),
         });
     }
 
     if batch.status == "published" {
-        bail!(
-            "refusing to rollback published batch '{batch_id}' fail-closed (unpublish batch first)"
-        );
+        bail!("拒绝回滚已发布（published）批次 '{batch_id}'，请先取消发布");
     }
 
     if !matches!(
@@ -2805,7 +3231,7 @@ pub async fn rollback_batch(
         "committed_private" | "rollback_failed" | "rolling_back"
     ) {
         bail!(
-            "cannot rollback batch '{batch_id}' from status '{}'",
+            "批次 '{batch_id}' 当前状态为 '{}'，无法执行回滚",
             batch.status
         );
     }
@@ -2824,12 +3250,14 @@ pub async fn rollback_batch(
 
     if options.dry_run {
         let mut dry_preserved = Vec::new();
+        let mut dry_unreferenced = 0usize;
         let mut planned_ops = 0usize;
         for op in &operations {
             if op.reverted_at.is_some() {
                 continue;
             }
-            reverse_single_operation(&mut tx, op, &mut dry_preserved).await?;
+            reverse_single_operation(&mut tx, op, &mut dry_preserved, &mut dry_unreferenced)
+                .await?;
             planned_ops += 1;
         }
         tx.rollback().await?;
@@ -2843,34 +3271,98 @@ pub async fn rollback_batch(
             writes: 0,
             planned_operations: Some(planned_ops),
             deleted_blobs: 0,
+            unreferenced_blobs: dry_unreferenced,
             preserved: dry_preserved,
         });
     }
 
-    if batch.status != "rolling_back" {
-        let rolling_batch = sqlx::query_as::<_, ImportBatchDbRow>(
-            "UPDATE import_batches
-             SET status = 'rolling_back', updated_at = NOW()
-             WHERE id = $1 AND manifest_sha256 = $2
-             RETURNING id, owner_user_id, cold_source_sha256, manifest_sha256,
-                       planned_count, actual_count, total_bytes, status,
-                       created_at, updated_at, published_at, rolled_back_at",
-        )
-        .bind(&batch.id)
-        .bind(&batch.manifest_sha256)
-        .fetch_one(&mut *tx)
-        .await?
-        .normalized();
-        write_status_operation(&mut tx, &batch.id, &batch, &rolling_batch).await?;
+    // 校验当前 STORAGE_BACKEND 与实际存储目录是否与该批次资产一致，避免在错误环境误标记 rolled_back
+    let store = blob_store.expect("checked non-None above");
+    let current_backend = store.backend_name();
+    for op in &operations {
+        if op.reverted_at.is_some() || op.operation_kind != "create" || op.entity_type != "asset" {
+            continue;
+        }
+        let sha = op.entity_key.trim();
+        let recorded_backend = op
+            .after_json
+            .as_ref()
+            .and_then(|j| j.0.get("storage_backend"))
+            .and_then(Value::as_str);
+        if let Some(backend) = recorded_backend
+            && backend != current_backend
+        {
+            bail!(
+                "存储后端不匹配：批次资产 {sha} 记录在后端 {backend:?}，但当前环境为 {current_backend:?}；请修正 STORAGE_BACKEND 后重试"
+            );
+        }
+        let db_asset: Option<(String, String)> =
+            sqlx::query_as("SELECT storage_backend, file_path FROM assets WHERE sha256 = $1")
+                .bind(sha)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let blob_key = if let Some((db_backend, db_path)) = db_asset {
+            if db_backend != current_backend {
+                bail!(
+                    "存储后端不匹配：数据库资产 {sha} 位于后端 {db_backend:?}，但当前环境为 {current_backend:?}；请修正 STORAGE_BACKEND 后重试"
+                );
+            }
+            db_path
+        } else {
+            op.after_json
+                .as_ref()
+                .and_then(|j| j.0.get("file_path"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    cas_key_for_sha256(sha)
+                        .unwrap_or_else(|_| format!("sha256/{}/{}", &sha[..2], sha))
+                })
+        };
+        if !store.key_exists(&blob_key).await? {
+            bail!(
+                "在当前存储（后端 {current_backend}）中找不到批次资产 {blob_key}；请检查 STORAGE_BACKEND 与 LIBRARY_ASSET_ROOT 是否指向正确目录"
+            );
+        }
+    }
+
+    // 校验本批次复用到的现有资产也匹配当前存储后端
+    let referenced_backends: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT a.id, a.storage_backend, a.file_path
+         FROM assets a
+         WHERE a.id IN (
+             SELECT rb.archive_asset_id FROM rom_builds rb
+             JOIN batch_build_refs bbr ON bbr.rom_build_id = rb.id
+             WHERE bbr.import_batch_id = $1 AND rb.archive_asset_id IS NOT NULL
+             UNION
+             SELECT rar.asset_id FROM rom_asset_refs rar
+             WHERE rar.import_batch_id = $1
+         )",
+    )
+    .bind(batch_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (aid, db_backend, db_path) in referenced_backends {
+        if db_backend != current_backend {
+            bail!(
+                "存储后端不匹配：批次引用的资产 id={aid} 位于 {db_backend:?}，但当前环境为 {current_backend:?}；请修正 STORAGE_BACKEND 后重试"
+            );
+        }
+        if !store.key_exists(&db_path).await? {
+            bail!(
+                "在当前存储（后端 {current_backend}）中找不到批次引用的资产 {db_path}；请检查 STORAGE_BACKEND 与 LIBRARY_ASSET_ROOT 是否指向正确目录"
+            );
+        }
     }
 
     let mut preserved = Vec::new();
+    let mut unreferenced_blobs = 0usize;
     let mut writes = 0usize;
     for op in &operations {
         if op.reverted_at.is_some() {
             continue;
         }
-        reverse_single_operation(&mut tx, op, &mut preserved).await?;
+        reverse_single_operation(&mut tx, op, &mut preserved, &mut unreferenced_blobs).await?;
         sqlx::query("UPDATE import_operations SET reverted_at = NOW() WHERE id = $1")
             .bind(op.id)
             .execute(&mut *tx)
@@ -2879,117 +3371,32 @@ pub async fn rollback_batch(
     }
 
     recompute_user_used_bytes_pg(&mut tx, batch.owner_user_id).await?;
-    tx.commit().await?;
-
-    // Phase 2: Delete any blobs created by this batch whose `sha256` is no longer in `assets`
-    let mut candidate_blob_deletions: BTreeMap<String, String> = BTreeMap::new();
-    for op in &operations {
-        if op.operation_kind == "create" && op.entity_type == "asset" {
-            let sha = op.entity_key.trim().to_string();
-            let file_path = op
-                .after_json
-                .as_ref()
-                .and_then(|j| j.0.get("file_path"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    cas_key_for_sha256(&sha).unwrap_or_else(|_| format!("sha256/{}/{}", &sha[..2], sha))
-                });
-            candidate_blob_deletions.insert(sha, file_path);
-        }
-    }
-
-    let mut deleted_blobs = 0usize;
-    for (sha, blob_key) in &candidate_blob_deletions {
-        let still_registered: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
-                .bind(sha)
-                .fetch_one(pool)
-                .await?;
-        if still_registered {
-            continue;
-        }
-        if let Err(blob_err) = blob_store.delete_key(blob_key).await {
-            // Transition batch to `rollback_failed` so subsequent `rollback-batch` retry recovers
-            if let Ok(mut fail_tx) = pool.begin().await
-                && let Ok(Some(before_fail)) = sqlx::query_as::<_, ImportBatchDbRow>(
-                    "SELECT id, owner_user_id, cold_source_sha256, manifest_sha256,
-                            planned_count, actual_count, total_bytes, status,
-                            created_at, updated_at, published_at, rolled_back_at
-                     FROM import_batches WHERE id = $1 FOR UPDATE",
-                )
-                .bind(&batch.id)
-                .fetch_optional(&mut *fail_tx)
-                .await
-            {
-                let before_fail = before_fail.normalized();
-                if let Ok(after_fail) = sqlx::query_as::<_, ImportBatchDbRow>(
-                    "UPDATE import_batches
-                     SET status = 'rollback_failed', updated_at = NOW()
-                     WHERE id = $1
-                     RETURNING id, owner_user_id, cold_source_sha256, manifest_sha256,
-                               planned_count, actual_count, total_bytes, status,
-                               created_at, updated_at, published_at, rolled_back_at",
-                )
-                .bind(&batch.id)
-                .fetch_one(&mut *fail_tx)
-                .await
-                {
-                    let after_fail = after_fail.normalized();
-                    let _ = write_status_operation(
-                        &mut fail_tx,
-                        &batch.id,
-                        &before_fail,
-                        &after_fail,
-                    )
-                    .await;
-                    let _ = fail_tx.commit().await;
-                }
-            }
-            return Err(blob_err)
-                .with_context(|| format!("failed to delete unreferenced blob {blob_key}"));
-        }
-        deleted_blobs += 1;
-    }
-
-    // Transaction 2: Finalize batch status -> `'rolled_back'`
-    let mut finish_tx = pool.begin().await?;
-    let before_finish = sqlx::query_as::<_, ImportBatchDbRow>(
-        "SELECT id, owner_user_id, cold_source_sha256, manifest_sha256,
-                planned_count, actual_count, total_bytes, status,
-                created_at, updated_at, published_at, rolled_back_at
-         FROM import_batches WHERE id = $1 FOR UPDATE",
-    )
-    .bind(&batch.id)
-    .fetch_one(&mut *finish_tx)
-    .await?
-    .normalized();
 
     let after_finish = sqlx::query_as::<_, ImportBatchDbRow>(
         "UPDATE import_batches
          SET status = 'rolled_back', rolled_back_at = NOW(), updated_at = NOW()
-         WHERE id = $1 AND manifest_sha256 = $2 AND status = 'rolling_back'
+         WHERE id = $1 AND manifest_sha256 = $2
          RETURNING id, owner_user_id, cold_source_sha256, manifest_sha256,
                    planned_count, actual_count, total_bytes, status,
                    created_at, updated_at, published_at, rolled_back_at",
     )
     .bind(&batch.id)
     .bind(&batch.manifest_sha256)
-    .fetch_one(&mut *finish_tx)
+    .fetch_one(&mut *tx)
     .await
-    .context("rollback completion compare-and-swap failed")?
+    .context("更新批次状态为 rolled_back 失败")?
     .normalized();
 
-    write_status_operation(&mut finish_tx, &batch.id, &before_finish, &after_finish).await?;
-    finish_tx.commit().await?;
+    write_status_operation(&mut tx, &batch.id, &batch, &after_finish).await?;
+    tx.commit().await?;
     writes += 1;
 
     tracing::info!(
         batch_id = %batch.id,
         writes,
-        deleted_blobs,
+        unreferenced_blobs,
         preserved = preserved.len(),
-        "rolled back arcade import batch"
+        "rolled back arcade import batch (DB unreferenced only; CAS blobs retained for gc)"
     );
 
     Ok(RollbackBatchReport {
@@ -3001,7 +3408,8 @@ pub async fn rollback_batch(
         dry_run: Some(false),
         writes,
         planned_operations: None,
-        deleted_blobs,
+        deleted_blobs: 0,
+        unreferenced_blobs,
         preserved,
     })
 }

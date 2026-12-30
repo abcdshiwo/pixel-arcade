@@ -6,14 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
-use pa_core::canonical::{
-    canonicalize_library_json, hash_canonical_library_json, sha256_hex,
-};
+use pa_core::canonical::{canonicalize_library_json, hash_canonical_library_json, sha256_hex};
 use pa_core::normalize_sha256;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::batch_cmd::verify_batch;
@@ -74,24 +71,12 @@ pub struct PrepareBatchReport {
 }
 
 fn ensure_regular_file(path: &Path, label: &str) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("{label} is missing: {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!("{label} must be a regular non-symlink file: {}", path.display());
-    }
+    crate::fs_safe::ensure_regular_non_symlink_file(path, label)?;
     Ok(())
 }
 
 fn ensure_regular_dir(path: &Path, label: &str) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("{label} directory is missing: {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        bail!(
-            "{label} must be a regular non-symlink directory: {}",
-            path.display()
-        );
-    }
-    Ok(())
+    crate::fs_safe::ensure_regular_non_symlink_dir(path, label)
 }
 
 fn validate_single_path_segment(segment: &str, label: &str) -> anyhow::Result<()> {
@@ -107,36 +92,8 @@ fn validate_single_path_segment(segment: &str, label: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// Streams a file in 64 KiB chunks to compute its SHA-256 hex digest and exact byte length
-/// with constant memory usage (even for multi-gigabyte cold-source archives).
 fn stream_sha256_file(path: &Path, label: &str) -> anyhow::Result<(String, u64)> {
-    ensure_regular_file(path, label)?;
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {label}: {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total: u64 = 0;
-
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("failed reading {label}: {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-
-    let final_meta = file.metadata()?;
-    if final_meta.len() != total {
-        bail!(
-            "{label} size changed while hashing: {}",
-            path.display()
-        );
-    }
-
-    Ok((hex::encode(hasher.finalize()), total))
+    crate::fs_safe::stream_sha256_file(path, label)
 }
 
 fn assert_production_contract(ledger: &VerifiedContractLedger) -> anyhow::Result<()> {
@@ -217,15 +174,15 @@ fn collect_regular_files_recursive(
     dir: &Path,
     out: &mut Vec<(String, PathBuf)>,
 ) -> anyhow::Result<()> {
-    let entries = fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory {}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?;
     for entry_res in entries {
         let entry = entry_res?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+        if crate::fs_safe::is_symlink_or_reparse(&meta) {
             bail!(
-                "symlink is forbidden inside directory {}: {}",
+                "目录 {} 内禁止包含符号链接或目录联接：{}",
                 root.display(),
                 path.display()
             );
@@ -266,9 +223,13 @@ struct ResolvedSourceMember {
     source_ref: String,
 }
 
+const SOURCE_POOL_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+type SourcePoolCache = (usize, HashMap<(u64, String), ResolvedSourceMember>);
+
 struct SourcePool {
     index: HashMap<(u64, String), Vec<SourceMemberLocation>>,
-    cache: Mutex<HashMap<(u64, String), ResolvedSourceMember>>,
+    cache: Mutex<SourcePoolCache>,
 }
 
 impl SourcePool {
@@ -293,7 +254,10 @@ impl SourcePool {
             .par_iter()
             .map(|(archive_rel, archive_full)| -> anyhow::Result<_> {
                 let file = File::open(archive_full).with_context(|| {
-                    format!("failed to open source ROM archive {}", archive_full.display())
+                    format!(
+                        "failed to open source ROM archive {}",
+                        archive_full.display()
+                    )
                 })?;
                 let mut archive = ZipArchive::new(file).with_context(|| {
                     format!("invalid source ROM ZIP archive {}", archive_full.display())
@@ -358,7 +322,7 @@ impl SourcePool {
 
         Ok(Self {
             index,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new((0, HashMap::new())),
         })
     }
 
@@ -366,7 +330,7 @@ impl SourcePool {
         let crc_norm = format!("{:0>8}", crc_raw.trim().to_ascii_lowercase());
         let key = (size, crc_norm.clone());
 
-        if let Some(cached) = self.cache.lock().unwrap().get(&key).cloned() {
+        if let Some(cached) = self.cache.lock().unwrap().1.get(&key).cloned() {
             return Ok(cached);
         }
 
@@ -380,22 +344,22 @@ impl SourcePool {
         for loc in matches {
             let file = File::open(&loc.archive_full)
                 .map_err(|e| format!("failed to open {}: {e}", loc.archive_rel))?;
-            let mut zip = ZipArchive::new(file)
-                .map_err(|e| format!("bad ZIP {}: {e}", loc.archive_rel))?;
+            let mut zip =
+                ZipArchive::new(file).map_err(|e| format!("bad ZIP {}: {e}", loc.archive_rel))?;
             let entry = zip
                 .by_name(&loc.member_name)
                 .map_err(|e| format!("missing {}!{}: {e}", loc.archive_rel, loc.member_name))?;
             let max_read = size.saturating_add(1);
             let prealloc = size.min(16 * 1024 * 1024) as usize;
             let mut data = Vec::with_capacity(prealloc);
-            entry
-                .take(max_read)
-                .read_to_end(&mut data)
-                .map_err(|e| format!("decompress {}!{} failed: {e}", loc.archive_rel, loc.member_name))?;
+            entry.take(max_read).read_to_end(&mut data).map_err(|e| {
+                format!(
+                    "decompress {}!{} failed: {e}",
+                    loc.archive_rel, loc.member_name
+                )
+            })?;
 
-            if data.len() as u64 != size
-                || format!("{:08x}", crc32fast::hash(&data)) != crc_norm
-            {
+            if data.len() as u64 != size || format!("{:08x}", crc32fast::hash(&data)) != crc_norm {
                 return Err(format!(
                     "source member verification failed for {}!{}",
                     loc.archive_rel, loc.member_name
@@ -420,7 +384,18 @@ impl SourcePool {
             sha256,
             source_ref,
         };
-        self.cache.lock().unwrap().insert(key, resolved.clone());
+        let entry_len = resolved.bytes.len();
+        if entry_len <= SOURCE_POOL_CACHE_MAX_BYTES / 4 {
+            let mut guard = self.cache.lock().unwrap();
+            if guard.0.saturating_add(entry_len) > SOURCE_POOL_CACHE_MAX_BYTES {
+                guard.1.clear();
+                guard.0 = 0;
+            }
+            if !guard.1.contains_key(&key) {
+                guard.0 = guard.0.saturating_add(entry_len);
+                guard.1.insert(key, resolved.clone());
+            }
+        }
         Ok(resolved)
     }
 }
@@ -457,7 +432,7 @@ fn transcode_screenshots_parallel(
         let entry = entry_res?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -505,13 +480,15 @@ fn transcode_screenshots_parallel(
     let transcoded: Vec<(String, TranscodedThumbnail)> = items
         .into_par_iter()
         .map(|(basename, source_path, full_path)| -> anyhow::Result<_> {
-            let raw_bytes = fs::read(&full_path).with_context(|| {
-                format!("failed to read screenshot {}", full_path.display())
-            })?;
+            let raw_bytes = fs::read(&full_path)
+                .with_context(|| format!("failed to read screenshot {}", full_path.display()))?;
             let source_file_sha256 = sha256_hex(&raw_bytes);
             let source_file_size = raw_bytes.len() as u64;
             let webp_bytes = transcode_thumbnail_to_webp(&raw_bytes).with_context(|| {
-                format!("failed to transcode screenshot {} to WebP", full_path.display())
+                format!(
+                    "failed to transcode screenshot {} to WebP",
+                    full_path.display()
+                )
             })?;
             let sha256 = sha256_hex(&webp_bytes);
             let file_size = webp_bytes.len() as u64;
@@ -615,7 +592,10 @@ fn build_save_sample_evidence(
 
     let mut fbneo_targets: HashMap<String, BTreeSet<String>> = HashMap::new();
     for row in &ledger.candidates_doc.rows {
-        if core_name_by_id.get(row.core_artifact_id.as_str()).map(String::as_str) == Some("fbneo")
+        if core_name_by_id
+            .get(row.core_artifact_id.as_str())
+            .map(String::as_str)
+            == Some("fbneo")
         {
             fbneo_targets
                 .entry(row.set_name.to_ascii_lowercase())
@@ -658,9 +638,8 @@ fn build_save_sample_evidence(
         for seg in evidence.path.split('/') {
             disk_path.push(seg);
         }
-        let source_bytes = fs::read(&disk_path).with_context(|| {
-            format!("failed to read save sample {}", disk_path.display())
-        })?;
+        let source_bytes = fs::read(&disk_path)
+            .with_context(|| format!("failed to read save sample {}", disk_path.display()))?;
         if source_bytes.len() as u64 != evidence.file_size
             || sha256_hex(&source_bytes) != evidence.sha256
         {
@@ -706,10 +685,7 @@ fn build_save_sample_evidence(
             } else {
                 let decoded = decode_kawaks_srm(&source_bytes)
                     .with_context(|| format!("failed to decode Kawaks SRAM {}", evidence.path))?;
-                let ids = fbneo_targets
-                    .get(&shortname)
-                    .cloned()
-                    .unwrap_or_default();
+                let ids = fbneo_targets.get(&shortname).cloned().unwrap_or_default();
                 (
                     decoded,
                     "kawaks-srm-rle-v1",
@@ -834,11 +810,7 @@ fn prepare_single_candidate(
         if let Some(&parent) = by_core_set.get(&(row.core_artifact_id.as_str(), parent_set)) {
             parent_row_opt = Some(parent);
             for pm in &parent.members {
-                parent_member_keys.insert((
-                    pm.name.as_str(),
-                    pm.size,
-                    pm.normalized_crc32_8hex(),
-                ));
+                parent_member_keys.insert((pm.name.as_str(), pm.size, pm.normalized_crc32_8hex()));
             }
             if parent_member_keys.is_empty() {
                 errors.insert("split parent has no members".to_string());
@@ -870,7 +842,10 @@ fn prepare_single_candidate(
         mounts.push(ManifestArchiveMount {
             role: "parent".to_string(),
             candidate_id: parent.id.clone(),
-            path: format!("archives/{}/{}.zip", parent.core_artifact_id, parent.set_name),
+            path: format!(
+                "archives/{}/{}.zip",
+                parent.core_artifact_id, parent.set_name
+            ),
         });
     }
     mounts.push(ManifestArchiveMount {
@@ -1140,8 +1115,7 @@ fn assert_existing_prepared_output_integrity(
     let mut actual_files = Vec::new();
     collect_regular_files_recursive(output_dir, output_dir, &mut actual_files)?;
 
-    let mut expected_file_set: HashSet<&str> =
-        expected_assets.keys().map(String::as_str).collect();
+    let mut expected_file_set: HashSet<&str> = expected_assets.keys().map(String::as_str).collect();
     expected_file_set.insert("manifest.json");
     expected_file_set.insert("report.md");
 
@@ -1183,8 +1157,8 @@ pub fn prepare_batch(
             .with_context(|| format!("core {} has unsafe WASM path", core.id))?;
         let computed_fp = core.compute_expected_fingerprint()?;
         if let Some(ref pinned) = core.artifact_fingerprint {
-            let norm = normalize_sha256(pinned, "core.artifactFingerprint")
-                .map_err(|e| anyhow!(e))?;
+            let norm =
+                normalize_sha256(pinned, "core.artifactFingerprint").map_err(|e| anyhow!(e))?;
             if norm != computed_fp {
                 bail!(
                     "core {} artifactFingerprint mismatch: pinned {}, computed {}",
@@ -1214,10 +1188,21 @@ pub fn prepare_batch(
 
     // 2. Build deterministic candidate ZIP archives across all cores
     let rows = &ledger.candidates_doc.rows;
-    let by_core_set: HashMap<(&str, &str), &CandidateContractRow> = rows
-        .iter()
-        .map(|r| ((r.core_artifact_id.as_str(), r.set_name.as_str()), r))
-        .collect();
+    let mut by_core_set: HashMap<(&str, &str), &CandidateContractRow> =
+        HashMap::with_capacity(rows.len());
+    for r in rows {
+        if let Some(prev) =
+            by_core_set.insert((r.core_artifact_id.as_str(), r.set_name.as_str()), r)
+        {
+            bail!(
+                "candidates.json 存在重复的 (coreArtifactId, setName)=({}, {})：{} 与 {}",
+                r.core_artifact_id,
+                r.set_name,
+                prev.id,
+                r.id
+            );
+        }
+    }
 
     let mut prepared_candidates: Vec<PreparedCandidateOutput> = rows
         .par_iter()
@@ -1264,7 +1249,9 @@ pub fn prepare_batch(
     let mut raw_payload_shas: HashSet<&str> = HashSet::new();
 
     for row in rows {
-        *relation_counts.entry(row.relation_kind.clone()).or_insert(0) += 1;
+        *relation_counts
+            .entry(row.relation_kind.clone())
+            .or_insert(0) += 1;
         *layout_counts.entry(row.archive_layout.clone()).or_insert(0) += 1;
         core_ids.insert(row.core_artifact_id.clone());
         runtime_fps.insert(row.runtime_contract_fingerprint.as_str());
@@ -1310,7 +1297,9 @@ pub fn prepare_batch(
     let mut save_mapping_counts: BTreeMap<String, u64> = BTreeMap::new();
     for s in &save_samples {
         *save_format_counts.entry(s.format.clone()).or_insert(0) += 1;
-        *save_mapping_counts.entry(s.mapping_state.clone()).or_insert(0) += 1;
+        *save_mapping_counts
+            .entry(s.mapping_state.clone())
+            .or_insert(0) += 1;
     }
 
     let mut sorted_cores_raw = ledger.cores_raw_values.clone();
@@ -1369,10 +1358,10 @@ pub fn prepare_batch(
     });
 
     let manifest_sha256 = hash_canonical_library_json(&manifest_body);
-    manifest_body
-        .as_object_mut()
-        .unwrap()
-        .insert("manifestSha256".to_string(), Value::String(manifest_sha256.clone()));
+    manifest_body.as_object_mut().unwrap().insert(
+        "manifestSha256".to_string(),
+        Value::String(manifest_sha256.clone()),
+    );
 
     let canonical_manifest_line = format!("{}\n", canonicalize_library_json(&manifest_body));
     let manifest: ImportBatchManifest = serde_json::from_value(manifest_body)

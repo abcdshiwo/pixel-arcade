@@ -1,6 +1,13 @@
 <template>
   <Transition name="hint-fade">
-    <div v-if="open" class="keymap-hint" data-testid="keymap-hint-overlay">
+    <div
+      v-if="open"
+      class="keymap-hint"
+      :class="{ 'force-visible': forceVisible }"
+      role="region"
+      aria-label="键位速查"
+      data-testid="keymap-hint-overlay"
+    >
       <div class="kh-items">
         <span class="kh-chip">
           <strong>方向</strong>
@@ -11,13 +18,13 @@
           <kbd>{{ item.bound }}</kbd>
         </span>
         <template v-if="canSave || showFastForwardHint">
-          <span class="kh-sep">·</span>
+          <span class="kh-sep" aria-hidden="true">·</span>
           <template v-if="canSave">
             <span class="kh-chip kh-hotkey"><kbd>F5</kbd>快存</span>
             <span class="kh-chip kh-hotkey"><kbd>F8</kbd>快读</span>
-            <span class="kh-chip kh-hotkey"><kbd>F2</kbd>存档槽</span>
+            <span class="kh-chip kh-hotkey"><kbd>F2</kbd>存档</span>
           </template>
-          <span v-if="showFastForwardHint" class="kh-chip kh-hotkey"><kbd>Tab</kbd>加速</span>
+          <span v-if="showFastForwardHint" class="kh-chip kh-hotkey"><kbd>Tab</kbd>快进</span>
         </template>
       </div>
       <button
@@ -40,6 +47,7 @@ import { BUTTON_DEFS, keyboardKeyLabel } from '../../composables/useInputMapping
 
 const props = defineProps({
   open: { type: Boolean, default: false },
+  forceVisible: { type: Boolean, default: false },
   platform: { type: String, default: 'arcade' },
   keyboardMapping: { type: Object, default: () => ({}) },
   canSave: { type: Boolean, default: true },
@@ -92,24 +100,33 @@ const faceAndSystemItems = computed(() => {
   max-width: calc(100% - 28px);
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
-  border-radius: 999px;
-  background: rgba(16, 16, 20, 0.86);
+  gap: 8px;
+  padding: 7px 10px 7px 14px;
+  border-radius: 16px;
+  background: rgba(16, 16, 20, 0.9);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   color: #f5f5f7;
   font-size: 12px;
   z-index: 35;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-sizing: border-box;
 }
 .kh-items {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px 8px;
+}
+@media (min-width: 960px) {
+  .keymap-hint {
+    border-radius: 999px;
+  }
+  .kh-items {
+    flex-wrap: nowrap;
+  }
 }
 .kh-chip {
   display: inline-flex;
@@ -119,13 +136,13 @@ const faceAndSystemItems = computed(() => {
 }
 .kh-chip strong {
   font-weight: 500;
-  color: rgba(255, 255, 255, 0.72);
+  color: rgba(255, 255, 255, 0.8);
 }
 .kh-hotkey {
-  color: rgba(255, 255, 255, 0.75);
+  color: rgba(255, 255, 255, 0.84);
 }
 .kh-sep {
-  color: rgba(255, 255, 255, 0.3);
+  color: rgba(255, 255, 255, 0.45);
 }
 kbd {
   font-family: ui-monospace, monospace;
@@ -133,23 +150,26 @@ kbd {
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.16);
   color: #fff;
 }
 .kh-close {
-  width: 22px;
-  height: 22px;
+  min-width: 28px;
+  min-height: 28px;
   border-radius: 50%;
   border: 0;
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.12);
+  color: #f5f5f7;
   cursor: pointer;
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .kh-close:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.24);
   color: #fff;
 }
 .hint-fade-enter-active,
@@ -162,8 +182,23 @@ kbd {
   transform: translate(-50%, 8px);
 }
 @media (max-width: 767px) {
-  .keymap-hint {
+  .keymap-hint:not(.force-visible) {
     display: none;
+  }
+  .keymap-hint.force-visible {
+    bottom: auto;
+    top: calc(12px + env(safe-area-inset-top));
+    border-radius: 14px;
+    max-width: calc(100% - 16px);
+  }
+}
+@media (pointer: coarse) and (hover: none) {
+  .keymap-hint:not(.force-visible) {
+    display: none;
+  }
+  .kh-close {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 </style>

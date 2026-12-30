@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fmt::Debug;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
-use pa_core::canonical::sha256_hex;
 use pa_core::platforms::is_valid_png_magic;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::fs_safe::{
+    ensure_regular_non_symlink_file, probe_non_symlink_regular_file, stream_sha256_file,
+    stream_sha256_file_with_head,
+};
 use crate::zip_det::validate_safe_zip_member_name;
 
 pub const REQUIRED_MIGRATION_PHASE: &str = "contracted";
@@ -347,44 +351,45 @@ fn int_to_bool(val: i64, field: &str) -> anyhow::Result<bool> {
 ///
 /// Guarantees every root precedes all children, every parent precedes its descendants across
 /// arbitrary depth chains, deterministic `id ASC` tie-breaking, and clean cycle/missing-parent errors.
-fn bfs_topological_sort<T, FId, FParent>(
+pub(crate) fn bfs_topological_sort<T, K, FId, FParent>(
     items: Vec<T>,
     label: &str,
     get_id: FId,
     get_parent_id: FParent,
 ) -> anyhow::Result<Vec<T>>
 where
-    FId: Fn(&T) -> i64,
-    FParent: Fn(&T) -> Option<i64>,
+    K: Eq + Hash + Ord + Clone + Debug,
+    FId: Fn(&T) -> K,
+    FParent: Fn(&T) -> Option<K>,
 {
     let total = items.len();
-    let mut by_id: HashMap<i64, T> = HashMap::with_capacity(total);
+    let mut by_id: HashMap<K, T> = HashMap::with_capacity(total);
     for item in items {
         let id = get_id(&item);
-        if by_id.insert(id, item).is_some() {
-            bail!("duplicate {label} id {id}");
+        if by_id.insert(id.clone(), item).is_some() {
+            bail!("{label} 存在重复 ID：{id:?}");
         }
     }
 
-    let mut children_of: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut current_wave: Vec<i64> = Vec::new();
+    let mut children_of: HashMap<K, Vec<K>> = HashMap::new();
+    let mut current_wave: Vec<K> = Vec::new();
 
-    for (&id, item) in &by_id {
+    for (id, item) in &by_id {
         match get_parent_id(item) {
-            None => current_wave.push(id),
+            None => current_wave.push(id.clone()),
             Some(parent_id) => {
-                if parent_id == id {
-                    bail!("{label} {id} has a self-referential parent cycle ({id} -> {id})");
+                if &parent_id == id {
+                    bail!("{label} {id:?} 存在自引用父级循环（{id:?} -> {id:?}）");
                 }
                 if !by_id.contains_key(&parent_id) {
-                    bail!("{label} {id} references missing parent {parent_id}");
+                    bail!("{label} {id:?} 引用了缺失的父级 {parent_id:?}");
                 }
-                children_of.entry(parent_id).or_default().push(id);
+                children_of.entry(parent_id).or_default().push(id.clone());
             }
         }
     }
 
-    current_wave.sort_unstable();
+    current_wave.sort();
     let mut ordered = Vec::with_capacity(total);
 
     while !current_wave.is_empty() {
@@ -398,17 +403,14 @@ where
                 next_wave.append(&mut kids);
             }
         }
-        next_wave.sort_unstable();
+        next_wave.sort();
         current_wave = next_wave;
     }
 
     if ordered.len() != total {
-        let mut cyclic_ids: Vec<i64> = by_id.keys().copied().collect();
-        cyclic_ids.sort_unstable();
-        bail!(
-            "cycle detected in {label} parent hierarchy involving IDs: {:?}",
-            cyclic_ids
-        );
+        let mut cyclic_ids: Vec<K> = by_id.keys().cloned().collect();
+        cyclic_ids.sort();
+        bail!("{label} 父级继承链存在循环依赖：{cyclic_ids:?}");
     }
 
     Ok(ordered)
@@ -437,11 +439,19 @@ pub fn topological_sort_rom_builds(
                 );
             }
             (other, _) => {
-                bail!("rom_build {} has unknown archive_layout {other:?}", build.id);
+                bail!(
+                    "rom_build {} has unknown archive_layout {other:?}",
+                    build.id
+                );
             }
         }
     }
-    bfs_topological_sort(builds, "rom_builds", |b| b.id, |b| b.runtime_parent_build_id)
+    bfs_topological_sort(
+        builds,
+        "rom_builds",
+        |b| b.id,
+        |b| b.runtime_parent_build_id,
+    )
 }
 
 /// Resolves a legacy `assets.file_path` (e.g. `sha256/ab/<64-hex>`) safely inside `legacy_asset_root`.
@@ -507,77 +517,30 @@ fn extract_safe_user_save_subpath(raw_file_path: &str, user_id: i64) -> Option<S
     Some(candidate_rel)
 }
 
-/// Walks `rel_posix` under `base_dir` segment-by-segment, rejecting any symlinks along the path.
-/// Returns `Ok(Some(full_path))` if a regular file exists at the leaf, `Ok(None)` if not found.
-fn probe_non_symlink_regular_file(base_dir: &Path, rel_posix: &str, label: &str) -> anyhow::Result<Option<PathBuf>> {
-    validate_safe_zip_member_name(rel_posix)
-        .with_context(|| format!("{label} has unsafe relative path {rel_posix:?}"))?;
-
-    if let Ok(root_meta) = fs::symlink_metadata(base_dir)
-        && root_meta.file_type().is_symlink()
-    {
-        bail!(
-            "{label} root directory must not be a symlink: {}",
-            base_dir.display()
-        );
-    }
-
-    let mut cursor = base_dir.to_path_buf();
-    let parts: Vec<&str> = rel_posix.split('/').collect();
-    for (idx, seg) in parts.iter().enumerate() {
-        cursor.push(seg);
-        let is_last = idx + 1 == parts.len();
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    bail!(
-                        "{label} must not traverse or target a symlink: {}",
-                        cursor.display()
-                    );
-                }
-                if is_last && !meta.is_file() {
-                    bail!(
-                        "{label} must be a regular non-symlink file: {}",
-                        cursor.display()
-                    );
-                }
-                if !is_last && !meta.is_dir() {
-                    return Ok(None);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to stat {label} component {}", cursor.display())
-                });
-            }
-        }
-    }
-    Ok(Some(cursor))
-}
-
 /// Resolves a `save_states` row against `legacy_saves_dir`:
 /// - Probes primary contracted layout `<legacy_saves_dir>/<user_id>/<build_fingerprint>/{sram.sav | slot-<n>.state}`,
 ///   historical pre-backfill baseline layout `<legacy_saves_dir>/<user_id>/<rom_id>.s<n>.state`,
 ///   and any user-scoped relative suffix preserved in `row.file_path` (e.g. `saves/<uid>/<rom_id>/<n>.state`)
 /// - Maps canonical target BlobStore key `"saves/{user_id}/{build_fingerprint}/{sram.sav | slot-<n>.state}"`
 /// - Discovers optional companion `slot-<n>.png` (valid 8-byte PNG magic, `<= 2 MiB`) for `slot >= 0`
-/// - Gracefully handles `status == 0` soft-deleted rows whose disk file was already unlinked
+/// - Skips disk probing/reading for `status == 0` soft-deleted rows (streaming SHA-256 for active rows)
 pub fn resolve_legacy_save_state(
     legacy_saves_dir: &Path,
     row: &LegacySaveState,
 ) -> anyhow::Result<ResolvedLegacySaveState> {
     if row.user_id <= 0 {
-        bail!("save_states {} has non-positive user_id {}", row.id, row.user_id);
+        bail!(
+            "save_states {} 的 user_id 非法（必须大于 0）：{}",
+            row.id,
+            row.user_id
+        );
     }
     validate_safe_path_segment(
         &row.build_fingerprint,
         &format!("save_states {} build_fingerprint", row.id),
     )?;
     if row.slot < SRAM_SLOT {
-        bail!("save_states {} has invalid slot {}", row.id, row.slot);
+        bail!("save_states {} 的 slot 非法：{}", row.id, row.slot);
     }
 
     let file_name = if row.slot == SRAM_SLOT {
@@ -591,8 +554,25 @@ pub fn resolve_legacy_save_state(
         .join(row.user_id.to_string())
         .join(&row.build_fingerprint)
         .join(&file_name);
-    let target_blob_key = format!("saves/{}/{}/{}", row.user_id, row.build_fingerprint, file_name);
+    let target_blob_key = format!(
+        "saves/{}/{}/{}",
+        row.user_id, row.build_fingerprint, file_name
+    );
     let is_active = row.is_active();
+
+    // 软删除存档无需读盘或校验伴生图片，避免大库无谓 I/O 与内存消耗。
+    if !is_active {
+        return Ok(ResolvedLegacySaveState {
+            row: row.clone(),
+            is_active: false,
+            source_path: primary_source_path,
+            source_exists: false,
+            source_file_size: None,
+            source_sha256: None,
+            target_blob_key,
+            companion_png: None,
+        });
+    }
 
     let mut candidate_rels = vec![primary_rel.clone()];
     if row.slot >= 0 && row.rom_id > 0 {
@@ -612,7 +592,7 @@ pub fn resolve_legacy_save_state(
         if let Some(found_path) = probe_non_symlink_regular_file(
             legacy_saves_dir,
             rel,
-            &format!("save_states {} source file", row.id),
+            &format!("save_states {} 源文件", row.id),
         )? {
             matched = Some((rel.clone(), found_path));
             break;
@@ -622,31 +602,17 @@ pub fn resolve_legacy_save_state(
     let (matched_rel_opt, source_path, source_exists, source_file_size, source_sha256) =
         match matched {
             Some((matched_rel, found_path)) => {
-                let bytes = fs::read(&found_path).with_context(|| {
-                    format!(
-                        "failed to read save_states {} file {}",
-                        row.id,
-                        found_path.display()
-                    )
-                })?;
-                (
-                    Some(matched_rel),
-                    found_path,
-                    true,
-                    Some(bytes.len() as u64),
-                    Some(sha256_hex(&bytes)),
-                )
+                let (sha, size) =
+                    stream_sha256_file(&found_path, &format!("save_states {} 源文件", row.id))?;
+                (Some(matched_rel), found_path, true, Some(size), Some(sha))
             }
             None => {
-                if is_active {
-                    bail!(
-                        "live save_states {} (status={}) is missing its disk file: {}",
-                        row.id,
-                        row.status,
-                        primary_source_path.display()
-                    );
-                }
-                (None, primary_source_path, false, None, None)
+                bail!(
+                    "有效存档 save_states {} (status={}) 缺少磁盘文件：{}",
+                    row.id,
+                    row.status,
+                    primary_source_path.display()
+                );
             }
         };
 
@@ -668,7 +634,7 @@ pub fn resolve_legacy_save_state(
             if let Some(p) = probe_non_symlink_regular_file(
                 legacy_saves_dir,
                 png_rel,
-                &format!("companion PNG for save_states {}", row.id),
+                &format!("save_states {} 伴生 PNG", row.id),
             )? {
                 found_png_path = Some(p);
                 break;
@@ -676,37 +642,32 @@ pub fn resolve_legacy_save_state(
         }
 
         if let Some(png_path) = found_png_path {
-            let meta = fs::symlink_metadata(&png_path).with_context(|| {
-                format!(
-                    "failed to stat companion PNG for save_states {}: {}",
-                    row.id,
-                    png_path.display()
-                )
-            })?;
+            let meta = ensure_regular_non_symlink_file(
+                &png_path,
+                &format!("save_states {} 伴生 PNG", row.id),
+            )?;
             if meta.len() > MAX_SAVE_COMPANION_PNG_BYTES {
                 bail!(
-                    "companion PNG for save_states {} exceeds 2 MiB limit ({} bytes): {}",
+                    "save_states {} 伴生 PNG 超过 2 MiB 上限（exceeds 2 MiB，实际 {} 字节）：{}",
                     row.id,
                     meta.len(),
                     png_path.display()
                 );
             }
-            let png_bytes = fs::read(&png_path).with_context(|| {
-                format!(
-                    "failed to read companion PNG for save_states {}: {}",
-                    row.id,
-                    png_path.display()
-                )
-            })?;
-            if png_bytes.len() as u64 > MAX_SAVE_COMPANION_PNG_BYTES {
+            let (head, png_sha, png_size) = stream_sha256_file_with_head(
+                &png_path,
+                &format!("save_states {} 伴生 PNG", row.id),
+                8,
+            )?;
+            if png_size > MAX_SAVE_COMPANION_PNG_BYTES {
                 bail!(
-                    "companion PNG for save_states {} exceeds 2 MiB limit",
+                    "save_states {} 伴生 PNG 超过 2 MiB 上限（exceeds 2 MiB）",
                     row.id
                 );
             }
-            if !is_valid_png_magic(&png_bytes) {
+            if !is_valid_png_magic(&head) {
                 bail!(
-                    "companion PNG for save_states {} has invalid 8-byte PNG magic: {}",
+                    "save_states {} 伴生 PNG 的 8 字节文件头魔数（PNG magic）无效：{}",
                     row.id,
                     png_path.display()
                 );
@@ -717,8 +678,8 @@ pub fn resolve_legacy_save_state(
                     "saves/{}/{}/{}",
                     row.user_id, row.build_fingerprint, png_name
                 ),
-                file_size: png_bytes.len() as u64,
-                sha256: sha256_hex(&png_bytes),
+                file_size: png_size,
+                sha256: png_sha,
             })
         } else {
             None
@@ -750,8 +711,7 @@ pub fn compute_user_used_bytes(
 ) -> BTreeMap<i64, i64> {
     let mut used_by_user: BTreeMap<i64, i64> = users.iter().map(|u| (u.id, 0_i64)).collect();
     let asset_by_id: HashMap<i64, &LegacyAsset> = assets.iter().map(|a| (a.id, a)).collect();
-    let build_by_id: HashMap<i64, &LegacyRomBuild> =
-        rom_builds.iter().map(|b| (b.id, b)).collect();
+    let build_by_id: HashMap<i64, &LegacyRomBuild> = rom_builds.iter().map(|b| (b.id, b)).collect();
     let ref_by_id: HashMap<i64, &LegacyRomAssetRef> =
         rom_asset_refs.iter().map(|r| (r.id, r)).collect();
 
@@ -828,7 +788,9 @@ fn verify_contracted_database(conn: &Connection) -> anyhow::Result<String> {
             REQUIRED_MIGRATION_PHASE,
             other
         ),
-        None => bail!("legacy SQLite database lacks singleton row in library_migration_state (id = 1)"),
+        None => {
+            bail!("legacy SQLite database lacks singleton row in library_migration_state (id = 1)")
+        }
     }
 }
 
@@ -841,7 +803,12 @@ pub fn load_legacy_snapshot(
     legacy_saves_dir: &Path,
 ) -> anyhow::Result<LegacySnapshot> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("failed to open legacy SQLite database read-only: {}", db_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to open legacy SQLite database read-only: {}",
+                db_path.display()
+            )
+        })?;
     load_legacy_snapshot_from_connection(&conn, legacy_saves_dir)
 }
 
@@ -854,9 +821,8 @@ pub fn load_legacy_snapshot_from_connection(
 
     // 1. settings
     let settings = {
-        let mut stmt = conn.prepare(
-            "SELECT key, value, updated_at FROM settings ORDER BY key ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT key, value, updated_at FROM settings ORDER BY key ASC")?;
         let iter = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -939,10 +905,7 @@ pub fn load_legacy_snapshot_from_connection(
                 ip,
                 user_agent,
                 expires_at: epoch_secs_to_utc(expires_at, "sessions.expires_at")?,
-                last_activity_at: epoch_secs_to_utc(
-                    last_activity_at,
-                    "sessions.last_activity_at",
-                )?,
+                last_activity_at: epoch_secs_to_utc(last_activity_at, "sessions.last_activity_at")?,
                 created_at: epoch_secs_to_utc(created_at, "sessions.created_at")?,
             });
         }
@@ -1687,6 +1650,8 @@ pub fn load_legacy_snapshot_from_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pa_core::canonical::sha256_hex;
+    use std::fs;
     use tempfile::TempDir;
 
     const CONTRACTED_DDL: &str = r#"
@@ -1942,14 +1907,70 @@ mod tests {
 
             // Assets: core JS/WASM, parent ROM, split clone ROM, batch thumbnail, manual ROM, manual thumbnail, deleted ROM
             let assets_rows = [
-                (1_i64, "core_js", "sha256/11/11", "text/javascript", 10_000_i64, "1".repeat(64)),
-                (2, "core_wasm", "sha256/22/22", "application/wasm", 200_000, "2".repeat(64)),
-                (3, "rom", "sha256/33/33", "application/zip", 50_000, "3".repeat(64)),
-                (4, "rom", "sha256/44/44", "application/zip", 12_000, "4".repeat(64)),
-                (5, "thumbnail", "sha256/55/55", "image/webp", 4_000, "5".repeat(64)),
-                (6, "rom", "sha256/66/66", "application/octet-stream", 40_960, "6".repeat(64)),
-                (7, "thumbnail", "sha256/77/77", "image/png", 8_192, "7".repeat(64)),
-                (8, "rom", "sha256/88/88", "application/octet-stream", 99_999, "8".repeat(64)),
+                (
+                    1_i64,
+                    "core_js",
+                    "sha256/11/11",
+                    "text/javascript",
+                    10_000_i64,
+                    "1".repeat(64),
+                ),
+                (
+                    2,
+                    "core_wasm",
+                    "sha256/22/22",
+                    "application/wasm",
+                    200_000,
+                    "2".repeat(64),
+                ),
+                (
+                    3,
+                    "rom",
+                    "sha256/33/33",
+                    "application/zip",
+                    50_000,
+                    "3".repeat(64),
+                ),
+                (
+                    4,
+                    "rom",
+                    "sha256/44/44",
+                    "application/zip",
+                    12_000,
+                    "4".repeat(64),
+                ),
+                (
+                    5,
+                    "thumbnail",
+                    "sha256/55/55",
+                    "image/webp",
+                    4_000,
+                    "5".repeat(64),
+                ),
+                (
+                    6,
+                    "rom",
+                    "sha256/66/66",
+                    "application/octet-stream",
+                    40_960,
+                    "6".repeat(64),
+                ),
+                (
+                    7,
+                    "thumbnail",
+                    "sha256/77/77",
+                    "image/png",
+                    8_192,
+                    "7".repeat(64),
+                ),
+                (
+                    8,
+                    "rom",
+                    "sha256/88/88",
+                    "application/octet-stream",
+                    99_999,
+                    "8".repeat(64),
+                ),
             ];
             for (id, kind, path, mime, size, sha) in assets_rows {
                 conn.execute(
@@ -2195,9 +2216,11 @@ mod tests {
         );
 
         // Verify safe asset path resolution
-        let resolved_asset =
-            resolve_legacy_asset_path(&asset_root, &snapshot.assets[0]).unwrap();
-        assert_eq!(resolved_asset, asset_root.join("sha256").join("11").join("11"));
+        let resolved_asset = resolve_legacy_asset_path(&asset_root, &snapshot.assets[0]).unwrap();
+        assert_eq!(
+            resolved_asset,
+            asset_root.join("sha256").join("11").join("11")
+        );
     }
 
     #[test]
@@ -2214,7 +2237,10 @@ mod tests {
         let err = load_legacy_snapshot_from_connection(&conn, tmp.path())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("contracted"), "expected phase error, got: {err}");
+        assert!(
+            err.contains("contracted"),
+            "expected phase error, got: {err}"
+        );
 
         // Cycle in ROMs (1 -> 2 -> 1)
         let now = Utc::now();
@@ -2242,7 +2268,7 @@ mod tests {
         let cycle_err = topological_sort_roms(vec![make_rom(1, Some(2)), make_rom(2, Some(1))])
             .unwrap_err()
             .to_string();
-        assert!(cycle_err.contains("cycle"), "got: {cycle_err}");
+        assert!(cycle_err.contains("循环"), "got: {cycle_err}");
 
         // Cycle in rom_builds + invalid companion PNG magic / size > 2 MiB
         let make_build = |id: i64, parent: Option<i64>| LegacyRomBuild {
@@ -2344,7 +2370,10 @@ mod tests {
         let res_base = resolve_legacy_save_state(&saves_dir, &row_baseline).unwrap();
         assert!(res_base.source_exists);
         assert_eq!(res_base.source_file_size, Some(baseline_bytes.len() as u64));
-        assert_eq!(res_base.target_blob_key, format!("saves/7/{fp}/slot-2.state"));
+        assert_eq!(
+            res_base.target_blob_key,
+            format!("saves/7/{fp}/slot-2.state")
+        );
         assert_eq!(
             res_base.companion_png.as_ref().unwrap().target_blob_key,
             format!("saves/7/{fp}/slot-2.png")
@@ -2363,7 +2392,10 @@ mod tests {
         let res_nested = resolve_legacy_save_state(&saves_dir, &row_nested).unwrap();
         assert!(res_nested.source_exists);
         assert_eq!(res_nested.source_sha256, Some(sha256_hex(nested_bytes)));
-        assert_eq!(res_nested.target_blob_key, format!("saves/7/{fp}/slot-3.state"));
+        assert_eq!(
+            res_nested.target_blob_key,
+            format!("saves/7/{fp}/slot-3.state")
+        );
 
         // 3. Cross-user `row.file_path` (`saves/99/...` for `user_id = 7`) MUST be rejected!
         fs::write(saves_dir.join("99/stolen.state"), b"other-user-save").unwrap();
@@ -2377,4 +2409,3 @@ mod tests {
         assert!(resolve_legacy_save_state(&saves_dir, &row_cross_user).is_err());
     }
 }
-

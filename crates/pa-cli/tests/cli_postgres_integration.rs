@@ -16,9 +16,7 @@ use pa_cli::migrate_cmd::{
 };
 use pa_cli::prepare_cmd::{PrepareBatchOptions, PrepareBatchReport, prepare_batch};
 use pa_cli::zip_det::{build_deterministic_zip, transcode_thumbnail_to_webp};
-use pa_core::canonical::{
-    canonicalize_library_json, hash_canonical_library_json, sha256_hex,
-};
+use pa_core::canonical::{canonicalize_library_json, hash_canonical_library_json, sha256_hex};
 use pa_core::fingerprint::{CoreArtifactIdentity, compute_core_artifact_fingerprint};
 use pa_storage::{
     BlobStore, LocalFsBlobStore, cas_key_for_sha256, connect_pool, count_asset_references,
@@ -342,7 +340,11 @@ fn make_sample_png_bytes(r: u8, g: u8, b: u8) -> Vec<u8> {
     let mut img = RgbImage::new(8, 8);
     for y in 0..8 {
         for x in 0..8 {
-            img.put_pixel(x, y, Rgb([r.wrapping_add(x as u8), g.wrapping_add(y as u8), b]));
+            img.put_pixel(
+                x,
+                y,
+                Rgb([r.wrapping_add(x as u8), g.wrapping_add(y as u8), b]),
+            );
         }
     }
     let mut buf = Vec::new();
@@ -355,10 +357,7 @@ fn make_sample_png_bytes(r: u8, g: u8, b: u8) -> Vec<u8> {
 fn write_legacy_cas_file(legacy_assets_root: &Path, payload: &[u8]) -> (String, String, i64) {
     let sha = sha256_hex(payload);
     let rel = format!("sha256/{}/{}", &sha[..2], sha);
-    let full = legacy_assets_root
-        .join("sha256")
-        .join(&sha[..2])
-        .join(&sha);
+    let full = legacy_assets_root.join("sha256").join(&sha[..2]).join(&sha);
     fs::create_dir_all(full.parent().unwrap()).unwrap();
     fs::write(&full, payload).unwrap();
     (rel, sha, payload.len() as i64)
@@ -496,9 +495,30 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
         .unwrap();
 
         let assets_to_insert = [
-            (1_i64, "core_js", &js_path, "text/javascript", js_size, &js_sha),
-            (2, "core_wasm", &wasm_path, "application/wasm", wasm_size, &wasm_sha),
-            (3, "bios", &bios_path, "application/octet-stream", bios_size, &bios_sha),
+            (
+                1_i64,
+                "core_js",
+                &js_path,
+                "text/javascript",
+                js_size,
+                &js_sha,
+            ),
+            (
+                2,
+                "core_wasm",
+                &wasm_path,
+                "application/wasm",
+                wasm_size,
+                &wasm_sha,
+            ),
+            (
+                3,
+                "bios",
+                &bios_path,
+                "application/octet-stream",
+                bios_size,
+                &bios_sha,
+            ),
             (
                 4,
                 "bios_manifest",
@@ -523,7 +543,14 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
                 clone_rom_size,
                 &clone_rom_sha,
             ),
-            (7, "thumbnail", &thumb_path, "image/webp", thumb_size, &thumb_sha),
+            (
+                7,
+                "thumbnail",
+                &thumb_path,
+                "image/webp",
+                thumb_size,
+                &thumb_sha,
+            ),
         ];
         for (id, kind, path, mime, size, sha) in assets_to_insert {
             conn.execute(
@@ -557,7 +584,14 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
               wasm_asset_id, wasm_sha256, bios_asset_id, bios_manifest_sha256,
               artifact_fingerprint, provenance_json, is_enabled, created_at)
              VALUES (12, 'fbneo', 'v1.0.0.03', '2f41022', 1, ?1, 2, ?2, 4, ?3, ?4, ?5, 1, ?6)",
-            rusqlite::params![js_sha, wasm_sha, bios_manifest_sha, fp_core, core_provenance, ts],
+            rusqlite::params![
+                js_sha,
+                wasm_sha,
+                bios_manifest_sha,
+                fp_core,
+                core_provenance,
+                ts
+            ],
         )
         .unwrap();
 
@@ -697,6 +731,7 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
             assets_root: legacy_assets_dir.clone(),
             saves_root: legacy_saves_dir.clone(),
             dry_run: true,
+            allow_non_empty: false,
         },
     )
     .await
@@ -719,6 +754,7 @@ async fn end_to_end_migrate_legacy_sqlite_to_postgres17_and_blob_store() {
             assets_root: legacy_assets_dir,
             saves_root: legacy_saves_dir,
             dry_run: false,
+            allow_non_empty: false,
         },
     )
     .await
@@ -896,16 +932,8 @@ fn build_deterministic_multi_rom_batch_fixture(batch_id: &str) -> DeterministicB
     let js_crlf = b"export function bootCps2() {\r\n  return 'ready';\r\n}\r\n";
     let wasm_raw = b"\x00asm\x01\x00\x00\x00cps2-deterministic-core-wasm";
 
-    fs::write(
-        repo_root.join("data/cores/fbalpha2012_cps2.js"),
-        js_crlf,
-    )
-    .unwrap();
-    fs::write(
-        repo_root.join("data/cores/fbalpha2012_cps2.wasm"),
-        wasm_raw,
-    )
-    .unwrap();
+    fs::write(repo_root.join("data/cores/fbalpha2012_cps2.js"), js_crlf).unwrap();
+    fs::write(repo_root.join("data/cores/fbalpha2012_cps2.wasm"), wasm_raw).unwrap();
 
     let js_sha = sha256_hex(js_lf);
     let wasm_sha = sha256_hex(wasm_raw);
@@ -1045,7 +1073,10 @@ fn build_deterministic_multi_rom_batch_fixture(batch_id: &str) -> DeterministicB
     });
 
     let contract_docs = [
-        ("alias-folds.json", json!({ "schemaVersion": 1, "rows": [] })),
+        (
+            "alias-folds.json",
+            json!({ "schemaVersion": 1, "rows": [] }),
+        ),
         ("candidates.json", candidates_json),
         (
             "cores.json",
@@ -1355,7 +1386,11 @@ async fn end_to_end_import_batch_idempotency_and_rollback_batch() {
     assert_eq!(build_details[0].0, "standalone");
     assert_eq!(build_details[0].1, None);
     assert_eq!(
-        build_details[0].2.0.get("hardwareFamily").and_then(Value::as_str),
+        build_details[0]
+            .2
+            .0
+            .get("hardwareFamily")
+            .and_then(Value::as_str),
         Some("cps2")
     );
     assert_eq!(build_details[1].0, "split");
@@ -1413,7 +1448,8 @@ async fn end_to_end_import_batch_idempotency_and_rollback_batch() {
     assert_eq!(rb_report.kind, "w165-import-rollback-evidence-v1");
     assert_eq!(rb_report.status, "rolled_back");
     assert!(!rb_report.noop);
-    assert_eq!(rb_report.deleted_blobs, 5);
+    assert_eq!(rb_report.deleted_blobs, 0);
+    assert_eq!(rb_report.unreferenced_blobs, 5);
     assert!(rb_report.preserved.is_empty());
 
     for table in [
@@ -1440,10 +1476,11 @@ async fn end_to_end_import_batch_idempotency_and_rollback_batch() {
             .unwrap();
     assert_eq!(batch_status, "rolled_back");
 
+    // 按统一约定：回滚仅解除数据库引用，不直接删除 CAS 文件（留给 pa_storage::gc 宽限期后回收）
     for key in &fixture.expected_cas_keys {
         assert!(
-            !blob_store.key_exists(key).await.unwrap(),
-            "expected unreferenced CAS blob {key} to be deleted from BlobStore"
+            blob_store.key_exists(key).await.unwrap(),
+            "expected CAS blob {key} to remain on disk until gc runs"
         );
     }
 
@@ -1626,12 +1663,11 @@ async fn rollback_batch_preserves_shared_assets_and_cores_referenced_elsewhere()
             .fetch_one(db.pool())
             .await
             .unwrap();
-    let thumb_file_path: String =
-        sqlx::query_scalar("SELECT file_path FROM assets WHERE id = $1")
-            .bind(thumb_asset_id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+    let thumb_file_path: String = sqlx::query_scalar("SELECT file_path FROM assets WHERE id = $1")
+        .bind(thumb_asset_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
 
     let manual_rom_id: i64 = sqlx::query_scalar(
         "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, is_public, set_name_normalized, status)
@@ -1672,7 +1708,14 @@ async fn rollback_batch_preserves_shared_assets_and_cores_referenced_elsewhere()
     .expect("rollback with shared core/asset references must succeed");
 
     assert_eq!(rb.status, "rolled_back");
-    assert_eq!(rb.deleted_blobs, 2, "only the 2 unreferenced ROM ZIP blobs should be deleted");
+    assert_eq!(
+        rb.deleted_blobs, 0,
+        "rollback must not delete CAS blobs directly (gc owns deletion)"
+    );
+    assert_eq!(
+        rb.unreferenced_blobs, 2,
+        "only the 2 unreferenced ROM ZIP assets should be unreferenced from DB"
+    );
     assert_eq!(
         rb.preserved.len(),
         4,
@@ -1908,7 +1951,10 @@ async fn end_to_end_prepare_batch_verify_import_and_rollback_pipeline() {
     });
 
     let contract_docs = [
-        ("alias-folds.json", json!({ "schemaVersion": 1, "rows": [] })),
+        (
+            "alias-folds.json",
+            json!({ "schemaVersion": 1, "rows": [] }),
+        ),
         ("candidates.json", candidates_json),
         ("cores.json", cores_json),
         ("sources.json", json!({ "schemaVersion": 1, "inputs": [] })),
@@ -2054,8 +2100,9 @@ async fn end_to_end_prepare_batch_verify_import_and_rollback_pipeline() {
     .await
     .expect("rollback_batch on prepare-batch output must succeed");
     assert_eq!(rb_rep.status, "rolled_back");
-    // 2 ROM ZIPs + 1 WebP thumbnail + 2 cores * (JS + WASM) = 7 CAS blobs cleaned up
-    assert_eq!(rb_rep.deleted_blobs, 7);
+    // 2 ROM ZIPs + 1 WebP thumbnail + 2 cores * (JS + WASM) = 7 CAS assets unreferenced in DB (retained for gc)
+    assert_eq!(rb_rep.deleted_blobs, 0);
+    assert_eq!(rb_rep.unreferenced_blobs, 7);
 
     db.cleanup().await;
 }
@@ -2124,15 +2171,19 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
 
     let (js_path, js_sha, js_size) =
         write_legacy_cas_file(&legacy_assets_dir, b"legacy-nes-core-js");
-    let (wasm_path, wasm_sha, wasm_size) =
-        write_legacy_cas_file(&legacy_assets_dir, b"\x00asm\x01\x00\x00\x00legacy-nes-wasm");
+    let (wasm_path, wasm_sha, wasm_size) = write_legacy_cas_file(
+        &legacy_assets_dir,
+        b"\x00asm\x01\x00\x00\x00legacy-nes-wasm",
+    );
     let (manual_rom_path, manual_rom_sha, manual_rom_size) =
         write_legacy_cas_file(&legacy_assets_dir, b"NES\x1a-contra-manual-rom-bytes");
     let manual_thumb_png = make_sample_png_bytes(90, 40, 200);
     let (manual_thumb_path, manual_thumb_sha, manual_thumb_size) =
         write_legacy_cas_file(&legacy_assets_dir, &manual_thumb_png);
-    let (deleted_rom_path, deleted_rom_sha, deleted_rom_size) =
-        write_legacy_cas_file(&legacy_assets_dir, b"NES\x1a-deleted-rom-bytes-should-not-count");
+    let (deleted_rom_path, deleted_rom_sha, deleted_rom_size) = write_legacy_cas_file(
+        &legacy_assets_dir,
+        b"NES\x1a-deleted-rom-bytes-should-not-count",
+    );
 
     let fp_core = sha256_hex(b"legacy-fceumm-core-fp");
     let fp_manual_build = sha256_hex(b"legacy-contra-manual-build-fp");
@@ -2167,11 +2218,46 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
         .unwrap();
 
         for (id, kind, path, mime, size, sha) in [
-            (1_i64, "core_js", &js_path, "text/javascript", js_size, &js_sha),
-            (2, "core_wasm", &wasm_path, "application/wasm", wasm_size, &wasm_sha),
-            (3, "rom", &manual_rom_path, "application/octet-stream", manual_rom_size, &manual_rom_sha),
-            (4, "thumbnail", &manual_thumb_path, "image/png", manual_thumb_size, &manual_thumb_sha),
-            (5, "rom", &deleted_rom_path, "application/octet-stream", deleted_rom_size, &deleted_rom_sha),
+            (
+                1_i64,
+                "core_js",
+                &js_path,
+                "text/javascript",
+                js_size,
+                &js_sha,
+            ),
+            (
+                2,
+                "core_wasm",
+                &wasm_path,
+                "application/wasm",
+                wasm_size,
+                &wasm_sha,
+            ),
+            (
+                3,
+                "rom",
+                &manual_rom_path,
+                "application/octet-stream",
+                manual_rom_size,
+                &manual_rom_sha,
+            ),
+            (
+                4,
+                "thumbnail",
+                &manual_thumb_path,
+                "image/png",
+                manual_thumb_size,
+                &manual_thumb_sha,
+            ),
+            (
+                5,
+                "rom",
+                &deleted_rom_path,
+                "application/octet-stream",
+                deleted_rom_size,
+                &deleted_rom_sha,
+            ),
         ] {
             conn.execute(
                 "INSERT INTO assets (id, kind, file_path, mime_type, file_size, sha256, created_at)
@@ -2231,7 +2317,25 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
 
     let blob_store = LocalFsBlobStore::with_saves_dir(&target_assets_dir, &target_saves_dir);
 
-    // 1. Dry-run MUST succeed over bootstrap seed rows and roll back leaving `bootstrap_admin` intact!
+    // 1a. Without `--allow-non-empty`, migrating over a DB with bootstrap rows MUST fail closed!
+    let refused = migrate_legacy(
+        db.pool(),
+        &blob_store,
+        &MigrateLegacyOptions {
+            sqlite_path: sqlite_path.clone(),
+            assets_root: legacy_assets_dir.clone(),
+            saves_root: legacy_saves_dir.clone(),
+            dry_run: true,
+            allow_non_empty: false,
+        },
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "migrate_legacy without allow_non_empty must refuse non-empty DB"
+    );
+
+    // 1b. Dry-run WITH `allow_non_empty: true` MUST succeed and roll back leaving `bootstrap_admin` intact!
     let dry_rep = migrate_legacy(
         db.pool(),
         &blob_store,
@@ -2240,19 +2344,19 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
             assets_root: legacy_assets_dir.clone(),
             saves_root: legacy_saves_dir.clone(),
             dry_run: true,
+            allow_non_empty: true,
         },
     )
     .await
-    .expect("dry-run over bootstrap seed must succeed");
+    .expect("dry-run over bootstrap seed with allow_non_empty must succeed");
     assert!(dry_rep.ok && dry_rep.dry_run);
-    let still_boot_admin: String =
-        sqlx::query_scalar("SELECT username FROM users WHERE id = 1")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+    let still_boot_admin: String = sqlx::query_scalar("SELECT username FROM users WHERE id = 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
     assert_eq!(still_boot_admin, "bootstrap_admin");
 
-    // 2. Live migration via `pixel-arcade-cli migrate-legacy` binary
+    // 2. Live migration via `pixel-arcade-cli migrate-legacy --allow-non-empty`
     let bin = env!("CARGO_BIN_EXE_pixel-arcade-cli");
     let mig_out = Command::new(bin)
         .env("STORAGE_BACKEND", "local")
@@ -2268,6 +2372,7 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
             legacy_saves_dir.to_str().unwrap(),
             "--database-url",
             &db.database_url,
+            "--allow-non-empty",
         ])
         .output()
         .expect("spawn pixel-arcade-cli migrate-legacy");
@@ -2285,7 +2390,21 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
     assert_eq!(mig_rep.tables.build_validation_runs, 0);
     assert_eq!(mig_rep.tables.import_operations, 0);
 
-    // 3. Verify migrated `users.used_bytes` for `retro_uploader` (manual ROM + manual thumbnail, excluding deleted ROM)
+    // 3. Verify `bootstrap_admin` (id=1) was preserved untouched, and `legacy_admin` was migrated without overwriting it!
+    let preserved_boot_admin: String =
+        sqlx::query_scalar("SELECT username FROM users WHERE id = 1")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(preserved_boot_admin, "bootstrap_admin");
+    let legacy_admin_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username = 'legacy_admin')")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(legacy_admin_exists);
+
+    // Verify migrated `users.used_bytes` for `retro_uploader` (manual ROM + manual thumbnail, excluding deleted ROM)
     let (admin_used, uploader_used): (i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT used_bytes FROM users WHERE id = 1),
@@ -2298,12 +2417,11 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
     assert_eq!(uploader_used, manual_rom_size + manual_thumb_size);
 
     // Verify normalized lowercase `set_name_normalized` and `family_root_set_name`
-    let (set_norm, fam_norm): (String, Option<String>) = sqlx::query_as(
-        "SELECT set_name_normalized, family_root_set_name FROM roms WHERE id = 25",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let (set_norm, fam_norm): (String, Option<String>) =
+        sqlx::query_as("SELECT set_name_normalized, family_root_set_name FROM roms WHERE id = 25")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(set_norm, "contra");
     assert_eq!(fam_norm.as_deref(), Some("contra"));
 
@@ -2370,6 +2488,7 @@ async fn migrate_legacy_over_bootstrap_seed_with_empty_sequences_and_historical_
             assets_root: legacy_assets_dir,
             saves_root: legacy_saves_dir,
             dry_run: false,
+            allow_non_empty: true,
         },
     )
     .await;

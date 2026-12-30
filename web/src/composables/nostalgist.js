@@ -6,19 +6,19 @@
 import { Nostalgist } from 'nostalgist'
 import { cachedFetch } from './useBlobCache.js'
 
-// Sensible defaults cribbed from retroassembly's emulator-portal. Rewind +
-// run-ahead are low-latency quality-of-life wins that users expect today;
-// analog→dpad lets stick-only gamepads still navigate menus.
+// Sensible defaults cribbed from retroassembly's emulator-portal. Rewind and
+// run-ahead stay off by default because no UI exposes them and they add heavy
+// CPU / WASM memory overhead (especially on mobile and netplay host sessions).
 const DEFAULT_RETROARCH_CONFIG = {
   fastforward_ratio: 10,
   input_player1_analog_dpad_mode: 1,
   input_player2_analog_dpad_mode: 1,
   input_player3_analog_dpad_mode: 1,
   input_player4_analog_dpad_mode: 1,
-  rewind_enable: true,
+  rewind_enable: false,
   rewind_granularity: 4,
   rgui_menu_color_theme: 1,
-  run_ahead_enabled: true,
+  run_ahead_enabled: false,
   run_ahead_frames: 1,
 }
 
@@ -68,6 +68,8 @@ export function buildEmulatorOptions({
   coreJsUrl,
   coreWasmUrl,
   assetFetcher = cachedFetch,
+  signal,
+  onProgress,
   bios = [],
   sram,
   state,
@@ -82,6 +84,19 @@ export function buildEmulatorOptions({
     ? rom
     : (romFileName ? { fileName: romFileName, fileContent: romUrl } : romUrl)
 
+  const makeFetcher = (stage) => (url) => {
+    if (!signal && !onProgress) return assetFetcher(url)
+    if (onProgress) {
+      onProgress({ stage, url, loaded: 0, total: 0, percent: null, cached: false })
+    }
+    return assetFetcher(url, {
+      signal,
+      onProgress: onProgress
+        ? (info) => onProgress({ ...info, stage, url })
+        : undefined,
+    })
+  }
+
   const options = {
     core,
     rom: resolvedRom,
@@ -90,13 +105,13 @@ export function buildEmulatorOptions({
     // IndexedDB so reopening a game is near-instant and works offline.
     // Backend already fetches once from jsdelivr and caches to disk
     // (server/routes/cores.js); IDB is the client-side tier on top.
-    resolveCoreJs:   () => {
-      if (!coreJsUrl) throw new Error('exact core JS artifact URL is required')
-      return assetFetcher(coreJsUrl)
+    resolveCoreJs: () => {
+      if (!coreJsUrl) throw new Error('缺少模拟器 JS 地址')
+      return makeFetcher('core-js')(coreJsUrl)
     },
     resolveCoreWasm: () => {
-      if (!coreWasmUrl) throw new Error('exact core WASM artifact URL is required')
-      return assetFetcher(coreWasmUrl)
+      if (!coreWasmUrl) throw new Error('缺少模拟器 WASM 地址')
+      return makeFetcher('core-wasm')(coreWasmUrl)
     },
   }
   if (bios?.length) options.bios = bios
@@ -112,18 +127,34 @@ export function buildEmulatorOptions({
 // server keeps split builds in audit-friendly parent-first mount order, but
 // Nostalgist starts only the first ROM in its array. Keep every archive while
 // moving primary archives ahead of their runtime dependencies.
-export async function resolveBuildArtifacts(build, assetFetcher = cachedFetch) {
+export async function resolveBuildArtifacts(build, assetFetcher = cachedFetch, options = {}) {
   if (!build?.core || !Array.isArray(build.archives) || build.archives.length === 0) {
-    throw new Error('immutable build has no runtime artifacts')
+    throw new Error('游戏构建信息不完整，无法启动')
+  }
+  const signal = options?.signal
+  const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null
+  const fetchAsset = (url, stage, fileName, knownSize) => {
+    if (!signal && !onProgress) return assetFetcher(url)
+    return assetFetcher(url, {
+      signal,
+      onProgress: onProgress
+        ? (info) => onProgress({
+            ...info,
+            stage,
+            fileName,
+            total: info.total || knownSize || 0,
+          })
+        : undefined,
+    })
   }
   const [archiveContents, bios] = await Promise.all([
     Promise.all(build.archives.map(async (archive) => ({
       fileName: archive.fileName,
-      fileContent: await assetFetcher(archive.url),
+      fileContent: await fetchAsset(archive.url, 'rom', archive.fileName, archive.fileSize),
     }))),
     Promise.all((build.core.bios || []).map(async (item) => ({
       fileName: item.fileName,
-      fileContent: await assetFetcher(item.url),
+      fileContent: await fetchAsset(item.url, 'bios', item.fileName, item.fileSize),
     }))),
   ])
   const rom = [

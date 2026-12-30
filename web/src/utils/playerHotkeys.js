@@ -5,6 +5,7 @@ export function resolvePlayerHotkey(
   event,
   {
     inputModalOpen = false,
+    canvasFocused = true,
     isRoomMode = false,
     isGuestMode = false,
     canSave = true,
@@ -12,8 +13,10 @@ export function resolvePlayerHotkey(
     extraKeyboards = [],
   } = {},
 ) {
-  if (!event || isEditableEventTarget(event.target)) return null
-  if (inputModalOpen) return null
+  if (!event) return null
+  const key = event.key || ''
+  const code = event.code || ''
+  const isTab = key === 'Tab' || code === 'Tab'
 
   const normalized = normalizeKeyboardKey(event.key, event.code, event.location)
   const reserved = new Set()
@@ -24,25 +27,26 @@ export function resolvePlayerHotkey(
       if (k) reserved.add(k)
     }
   }
-  if (reserved.has(normalized)) return null
 
-  const key = event.key || ''
-  const code = event.code || ''
-  const isTab = key === 'Tab' || code === 'Tab'
-
-  // Check Tab keyup BEFORE modifier guard so Alt+Tab release always clears fast-forward
+  // Always allow Tab keyup to release fast-forward even if focus moved into an
+  // input or overlay (prevents fast-forward getting stuck after Alt+Tab/modal).
   if (event.type === 'keyup') {
+    if (reserved.has(normalized)) return null
     if (isTab && !isRoomMode && !isGuestMode) {
-      return { action: 'fast-forward-off', preventDefault: true }
+      return { action: 'fast-forward-off', preventDefault: canvasFocused !== false && !inputModalOpen }
     }
     return null
   }
+
+  if (isEditableEventTarget(event.target)) return null
+  if (inputModalOpen) return null
+  if (reserved.has(normalized)) return null
 
   if (event.ctrlKey || event.altKey || event.metaKey) return null
   if (event.type !== 'keydown') return null
 
   if (event.repeat) {
-    if (isTab && !isRoomMode && !isGuestMode) {
+    if (isTab && canvasFocused !== false && !isRoomMode && !isGuestMode) {
       return { action: 'noop', preventDefault: true }
     }
     return null
@@ -63,7 +67,9 @@ export function resolvePlayerHotkey(
   if ((key === 'F10' || code === 'F10' || key === 'Pause' || code === 'Pause') && !isGuestMode) {
     return { action: 'toggle-pause', preventDefault: true }
   }
-  if (isTab && !isRoomMode && !isGuestMode) {
+  // Tab only triggers fast-forward when the emulator canvas itself is focused,
+  // so keyboard users can Tab cleanly across toolbar buttons and menus.
+  if (isTab && canvasFocused !== false && !isRoomMode && !isGuestMode) {
     return { action: 'fast-forward-on', preventDefault: true }
   }
 

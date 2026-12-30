@@ -8,35 +8,42 @@ import {
   getArcadeTitle,
 } from '../../src/utils/arcadeTitles.js'
 
-test('resolves a catalog title by the API core and normalized set', () => {
+test('resolves display titles from backend localizedTitle field', () => {
   const rom = {
     coreName: 'fbneo',
     setNameNormalized: 'KOF97',
     title: "The King of Fighters '97 (NGM-2320)",
+    localizedTitle: {
+      zh: '拳皇 97',
+      en: "The King of Fighters '97 (NGM-2320)",
+    },
   }
 
   assert.equal(arcadeTitleKey(rom), 'fbneo:kof97')
   const title = getArcadeTitle(rom)
-  assert.match(title.titleZh, /拳皇/u)
+  assert.equal(title.titleZh, '拳皇 97')
   assert.equal(title.titleEn, "The King of Fighters '97 (NGM-2320)")
   assert.equal(title.showEnglish, true)
 })
 
-test('keeps the exact DAT title when the server has a legacy Chinese title', () => {
+test('preserves server title as alias when localizedTitle differs', () => {
   const title = getArcadeTitle({
     coreName: 'fbneo',
     setName: 'kof97oro',
     title: '拳皇97风云再起',
+    localizedTitle: {
+      zh: '拳皇 97 冲出江湖 Plus 2003',
+      en: "The King of Fighters '97 Chongchu Jianghu Plus 2003 (bootleg, set 1)",
+    },
   })
 
-  assert.match(title.titleZh, /拳皇/u)
-  assert.match(title.titleZh, /冲出江湖|Plus/u)
+  assert.equal(title.titleZh, '拳皇 97 冲出江湖 Plus 2003')
   assert.equal(title.titleEn, "The King of Fighters '97 Chongchu Jianghu Plus 2003 (bootleg, set 1)")
   assert.ok(title.aliases.includes('拳皇97风云再起'))
 })
 
-test('falls back safely for a ROM that is not in the static catalog', () => {
-  const rom = { coreName: 'fbneo', setName: 'future-set', title: 'Future Test ROM' }
+test('falls back safely when localizedTitle is null or omitted', () => {
+  const rom = { coreName: 'fbneo', setName: 'future-set', title: 'Future Test ROM', localizedTitle: null }
   const title = getArcadeTitle(rom)
 
   assert.equal(title.titleZh, 'Future Test ROM')
@@ -50,6 +57,10 @@ test('search text contains bilingual names, aliases and runtime metadata', () =>
     coreName: 'fbneo',
     setNameNormalized: 'mslug4',
     title: 'Metal Slug 4 (NGM-2630)',
+    localizedTitle: {
+      zh: '合金弹头 4',
+      en: 'Metal Slug 4 (NGM-2630)',
+    },
     versionLabel: 'Plus Edition',
     platform: 'arcade',
     variantKind: 'hack',
@@ -73,6 +84,10 @@ test('reuses a resolved title when a gallery row is searched repeatedly', () => 
     coreName: 'fbneo',
     setNameNormalized: 'kof97',
     title: "The King of Fighters '97 (NGM-2320)",
+    localizedTitle: {
+      zh: '拳皇 97',
+      en: "The King of Fighters '97 (NGM-2320)",
+    },
   })
 
   assert.match(arcadeSearchText(rom, [], resolved), /拳皇 97/u)

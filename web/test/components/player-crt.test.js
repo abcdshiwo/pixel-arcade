@@ -23,6 +23,7 @@ const harness = vi.hoisted(() => {
 
   return {
     api: {
+      romDetail: vi.fn(),
       romsMine: vi.fn(),
       romsPublic: vi.fn(),
       romVersions: vi.fn(),
@@ -151,6 +152,7 @@ function makeRom(platform = 'arcade') {
 
 function configureLocalRom(platform = 'arcade') {
   const rom = makeRom(platform)
+  harness.api.romDetail.mockResolvedValue(rom)
   harness.api.romsMine.mockResolvedValue({ roms: [rom] })
   harness.api.romsPublic.mockResolvedValue({ roms: [] })
   harness.api.romVersions.mockResolvedValue({ versions: [rom] })
@@ -564,9 +566,11 @@ describe('Player arcade CRT behavior', () => {
   test('shows the catalog Chinese title and exact English title in the player toolbar', async () => {
     const rom = makeRom()
     rom.title = "The King of Fighters '97 (NGM-2320)"
+    rom.localizedTitle = { zh: '拳皇 97（NGM-2320）', en: "The King of Fighters '97 (NGM-2320)" }
     rom.coreName = 'fbneo'
     rom.setName = 'kof97'
     rom.setNameNormalized = 'kof97'
+    harness.api.romDetail.mockResolvedValue(rom)
     harness.api.romsMine.mockResolvedValue({ roms: [rom] })
     harness.api.romsPublic.mockResolvedValue({ roms: [] })
     harness.api.romVersions.mockResolvedValue({ versions: [rom] })
@@ -583,15 +587,14 @@ describe('Player arcade CRT behavior', () => {
   })
 
   test('keeps the toolbar mounted while metadata is loading and after a load error', async () => {
-    const mine = deferred()
-    harness.api.romsMine.mockReturnValue(mine.promise)
-    harness.api.romsPublic.mockResolvedValue({ roms: [] })
+    const detail = deferred()
+    harness.api.romDetail.mockReturnValue(detail.promise)
     const wrapper = mountPlayer()
 
     expect(wrapper.get('.player-bar').exists()).toBe(true)
     expect(wrapper.get('.emu-loading').exists()).toBe(true)
 
-    mine.resolve({ roms: [] })
+    detail.resolve(null)
     await settlePlayer()
 
     expect(wrapper.get('.player-bar').exists()).toBe(true)

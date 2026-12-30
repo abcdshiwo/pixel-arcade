@@ -10,6 +10,11 @@ use crate::CoreError;
 
 type HmacSha1 = Hmac<Sha1>;
 
+pub const DEFAULT_TURN_TTL_SECONDS: i64 = 3600;
+pub const MIN_TURN_TTL_SECONDS: i64 = 300;
+/// Maximum allowed Coturn credential lifetime (2 hours).
+pub const MAX_TURN_TTL_SECONDS: i64 = 7200;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicIceServer {
     pub urls: Vec<String>,
@@ -48,10 +53,14 @@ impl TurnConfig {
         .expect("static TURN regex valid");
 
         let mut urls = Vec::new();
-        for item in urls_trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let caps = re.captures(item).ok_or_else(|| {
-                CoreError::Validation(format!("invalid TURN URL: {item}"))
-            })?;
+        for item in urls_trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let caps = re
+                .captures(item)
+                .ok_or_else(|| CoreError::Validation(format!("invalid TURN URL: {item}")))?;
             let host = caps.get(2).unwrap().as_str();
             if host.starts_with('[') {
                 let inner = &host[1..host.len() - 1];
@@ -60,9 +69,10 @@ impl TurnConfig {
                 })?;
             }
             if let Some(port_match) = caps.get(3) {
-                let port: u32 = port_match.as_str().parse().map_err(|_| {
-                    CoreError::Validation(format!("invalid TURN port: {item}"))
-                })?;
+                let port: u32 = port_match
+                    .as_str()
+                    .parse()
+                    .map_err(|_| CoreError::Validation(format!("invalid TURN port: {item}")))?;
                 if !(1..=65535).contains(&port) {
                     return Err(CoreError::Validation(format!(
                         "TURN port out of range: {item}"
@@ -77,12 +87,12 @@ impl TurnConfig {
 
         let ttl_trimmed = ttl_raw.unwrap_or("").trim();
         let ttl_seconds = if ttl_trimmed.is_empty() {
-            3600
+            DEFAULT_TURN_TTL_SECONDS
         } else {
             let parsed: i64 = ttl_trimmed.parse().map_err(|_| {
                 CoreError::Validation("TURN_CREDENTIAL_TTL_SECONDS must be an integer".into())
             })?;
-            parsed.clamp(300, 86400)
+            parsed.clamp(MIN_TURN_TTL_SECONDS, MAX_TURN_TTL_SECONDS)
         };
 
         Ok(Some(Self {
@@ -178,14 +188,19 @@ mod tests {
         let max_clamped = TurnConfig::from_env_values(
             Some("turn:arcade.example.com:3478"),
             Some("super-secret-key"),
-            Some("999999"), // clamps to 86400
+            Some("999999"), // clamps to 7200 (2 hours)
         )
         .unwrap()
         .unwrap();
-        assert_eq!(max_clamped.ttl_seconds, 86400);
+        assert_eq!(max_clamped.ttl_seconds, MAX_TURN_TTL_SECONDS);
+        assert_eq!(max_clamped.ttl_seconds, 7200);
 
         // Disabled when both absent/blank
-        assert!(TurnConfig::from_env_values(None, None, None).unwrap().is_none());
+        assert!(
+            TurnConfig::from_env_values(None, None, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             TurnConfig::from_env_values(Some("  "), Some(""), None)
                 .unwrap()
