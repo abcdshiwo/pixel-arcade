@@ -374,7 +374,7 @@ CREATE INDEX IF NOT EXISTS idx_roms_admin_platform_feed
 
 CREATE INDEX IF NOT EXISTS idx_roms_sitemap
     ON roms (updated_at DESC, id DESC)
-    WHERE status = 1 AND is_public = TRUE;
+    WHERE status = 1 AND is_public = TRUE AND public_mode IN ('verified', 'manual');
 
 CREATE INDEX IF NOT EXISTS idx_roms_user_size
     ON roms (user_id) INCLUDE (file_size);
@@ -414,10 +414,6 @@ CREATE INDEX IF NOT EXISTS idx_rooms_rom_build
 CREATE INDEX IF NOT EXISTS idx_rooms_host_live
     ON rooms (host_user_id, created_at DESC, id DESC)
     WHERE status = 1 AND closed_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_save_states_active_slots
-    ON save_states (id)
-    WHERE status = 1 AND slot >= 0;
 
 CREATE INDEX IF NOT EXISTS idx_save_states_user_recent
     ON save_states (user_id, updated_at DESC, id DESC)

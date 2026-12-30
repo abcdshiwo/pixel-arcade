@@ -1414,3 +1414,87 @@ async fn cli_binary_help_hides_password_dry_run_skips_storage_and_gc_placeholder
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn migrate_legacy_merges_registration_setting_keys_and_no_duplicate_save_indexes() {
+    let db = EphemeralPgDb::create().await;
+
+    // 1. Verify no duplicate index definitions exist across public schema (e.g. save_states)
+    let dups: Vec<String> = sqlx::query_scalar(
+        "SELECT string_agg(indexname, ', ' ORDER BY indexname)
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+         GROUP BY regexp_replace(indexdef, '^CREATE (UNIQUE )?INDEX \\S+ ON ', '')
+         HAVING COUNT(*) > 1",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(dups.is_empty(), "duplicate indexes found after migration: {dups:?}");
+
+    // 2. Target DB already has canonical camelCase `registrationEnabled = '0'`,
+    //    legacy SQLite has snake_case `registration_enabled = 'true'`.
+    //    Migration MUST NOT insert a second `registration_enabled` row or overwrite `'0'`.
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('registrationEnabled', '0')")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let fx = build_legacy_fixture(None, "old/reg_merge.nes").await;
+    let store = LocalFsBlobStore::with_saves_dir(&fx.target_assets, &fx.target_saves);
+    let report = migrate_legacy(
+        db.pool(),
+        &store,
+        &MigrateLegacyOptions {
+            sqlite_path: fx.sqlite_path.clone(),
+            assets_root: fx.legacy_assets.clone(),
+            saves_root: fx.legacy_saves.clone(),
+            dry_run: false,
+            allow_non_empty: true,
+        },
+    )
+    .await
+    .expect("allow_non_empty migration must succeed");
+    assert!(report.ok);
+
+    let keys: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings ORDER BY key ASC")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        keys,
+        vec![("registrationEnabled".to_string(), "0".to_string())],
+        "legacy registration_enabled must merge cleanly with existing registrationEnabled"
+    );
+
+    // 3. On a clean empty target DB, legacy `registration_enabled = 'true'` is written as
+    //    canonical `registrationEnabled = '1'`.
+    let db_empty = EphemeralPgDb::create().await;
+    let fx2 = build_legacy_fixture(None, "old/reg_empty.nes").await;
+    let store2 = LocalFsBlobStore::with_saves_dir(&fx2.target_assets, &fx2.target_saves);
+    migrate_legacy(
+        db_empty.pool(),
+        &store2,
+        &MigrateLegacyOptions {
+            sqlite_path: fx2.sqlite_path.clone(),
+            assets_root: fx2.legacy_assets.clone(),
+            saves_root: fx2.legacy_saves.clone(),
+            dry_run: false,
+            allow_non_empty: false,
+        },
+    )
+    .await
+    .expect("empty migration must succeed");
+    let empty_keys: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings ORDER BY key ASC")
+            .fetch_all(db_empty.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        empty_keys,
+        vec![("registrationEnabled".to_string(), "1".to_string())]
+    );
+
+    db.cleanup().await;
+    db_empty.cleanup().await;
+}

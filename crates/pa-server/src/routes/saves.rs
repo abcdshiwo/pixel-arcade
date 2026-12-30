@@ -1917,6 +1917,12 @@ async fn delete_save_slot_inner(
     let slot = parse_save_slot(query_param(&uri, "slot").as_deref(), true)?;
     let base_revision = parse_base_revision(query_param(&uri, "baseRevision").as_deref())?;
     let force = parse_force_flag(query_param(&uri, "force").as_deref());
+    if !force && base_revision.is_none() {
+        return Err(AppError::bad_request_coded(
+            "base_revision_required",
+            "缺少存档版本号（baseRevision），请刷新后重试",
+        ));
+    }
     let rom_id = parse_rom_id(&raw_rom_id)?;
     let identity = resolve_build_identity_for_own_save(state.pool(), rom_id, build_id, &me).await?;
 

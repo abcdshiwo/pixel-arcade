@@ -165,13 +165,49 @@ pub async fn run_gc(
             continue;
         }
 
-        // Respect dedup-hit mtime refresh on disk
-        if let Ok(Some(mtime)) = blob_store.key_mtime(&file_path).await
-            && !is_older_than_cutoff(mtime, cutoff_sys)
-        {
-            report.skipped_recent += 1;
-            let _ = tx.commit().await;
-            continue;
+        // Respect dedup-hit mtime refresh; fail closed (skip delete) when mtime is unavailable
+        // unless the object is confirmed absent from storage.
+        match blob_store.key_mtime(&file_path).await {
+            Ok(Some(mtime)) => {
+                if !is_older_than_cutoff(mtime, cutoff_sys) {
+                    report.skipped_recent += 1;
+                    let _ = tx.commit().await;
+                    continue;
+                }
+            }
+            Ok(None) => match blob_store.key_exists(&file_path).await {
+                Ok(false) => {
+                    // Object already absent in storage; allow cleaning stale DB row.
+                }
+                Ok(true) => {
+                    report.skipped_recent += 1;
+                    let msg = format!(
+                        "skipping GC delete for unreferenced asset {asset_id} ({file_path}): mtime unavailable"
+                    );
+                    tracing::warn!("{msg}");
+                    report.errors.push(msg);
+                    let _ = tx.commit().await;
+                    continue;
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    let msg = format!(
+                        "failed to verify existence/mtime for unreferenced asset {asset_id} ({file_path}): {e}"
+                    );
+                    tracing::warn!("{msg}");
+                    report.errors.push(msg);
+                    continue;
+                }
+            },
+            Err(e) => {
+                let _ = tx.rollback().await;
+                let msg = format!(
+                    "failed to read mtime for unreferenced asset {asset_id} ({file_path}): {e}"
+                );
+                tracing::warn!("{msg}");
+                report.errors.push(msg);
+                continue;
+            }
         }
 
         if options.dry_run {
@@ -255,13 +291,34 @@ pub async fn run_gc(
                     continue;
                 }
 
-                // Re-check mtime under lock in case a concurrent dedup hit refreshed it
-                if let Ok(Some(fresh_mtime)) = blob_store.key_mtime(&key).await
-                    && !is_older_than_cutoff(fresh_mtime, cutoff_sys)
-                {
-                    report.skipped_recent += 1;
-                    let _ = tx.commit().await;
-                    continue;
+                // Re-check mtime under lock in case a concurrent dedup hit refreshed it;
+                // fail closed (do not delete) if mtime is missing or cannot be read.
+                match blob_store.key_mtime(&key).await {
+                    Ok(Some(fresh_mtime)) => {
+                        if !is_older_than_cutoff(fresh_mtime, cutoff_sys) {
+                            report.skipped_recent += 1;
+                            let _ = tx.commit().await;
+                            continue;
+                        }
+                    }
+                    Ok(None) => {
+                        report.skipped_recent += 1;
+                        let msg = format!(
+                            "skipping GC delete for orphan CAS {key}: mtime unavailable under lock"
+                        );
+                        tracing::warn!("{msg}");
+                        report.errors.push(msg);
+                        let _ = tx.commit().await;
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        let msg =
+                            format!("failed to verify mtime for orphan CAS {key} under lock: {e}");
+                        tracing::warn!("{msg}");
+                        report.errors.push(msg);
+                        continue;
+                    }
                 }
 
                 if options.dry_run {

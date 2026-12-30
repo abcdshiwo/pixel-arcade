@@ -47,7 +47,6 @@ const MAX_THUMBNAIL_OUTPUT_WIDTH: u32 = 640;
 const MAX_THUMBNAIL_OUTPUT_HEIGHT: u32 = 640;
 const MAX_ZIP_ENTRIES: usize = 2000;
 const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_ZIP_BOMB_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_BOMB_RATIO: u64 = 100;
 const MAX_TEXT_FIELD_BYTES: usize = 16 * 1024;
 
@@ -1136,6 +1135,11 @@ fn validate_zip_archive_path(path: std::path::PathBuf) -> AppResult<()> {
         }
         let uncomp = entry.size();
         let comp = entry.compressed_size();
+        if uncomp > 0 && (comp == 0 || uncomp / comp > MAX_ZIP_BOMB_RATIO) {
+            return Err(AppError::BadRequest(
+                "ZIP 压缩包解压比例异常，已拒绝上传".into(),
+            ));
+        }
         total_uncompressed = total_uncompressed
             .checked_add(uncomp)
             .ok_or_else(|| AppError::BadRequest("ZIP 压缩包解压体积超限".into()))?;
@@ -1145,9 +1149,8 @@ fn validate_zip_archive_path(path: std::path::PathBuf) -> AppResult<()> {
         }
     }
 
-    if total_uncompressed > MAX_ZIP_BOMB_THRESHOLD_BYTES
-        && total_compressed > 0
-        && total_uncompressed / total_compressed > MAX_ZIP_BOMB_RATIO
+    if total_uncompressed > 0
+        && (total_compressed == 0 || total_uncompressed / total_compressed > MAX_ZIP_BOMB_RATIO)
     {
         return Err(AppError::BadRequest(
             "ZIP 压缩包解压比例异常，已拒绝上传".into(),
@@ -1210,6 +1213,42 @@ async fn read_bounded_text_field(
     String::from_utf8(buf).map_err(|_| AppError::BadRequest("表单字段不是有效的 UTF-8 文本".into()))
 }
 
+/// Reverses only the three WHATWG HTML multipart/form-data filename escapes (`%22`, `%0D`, `%0A`)
+/// without altering literal `%XX` sequences in the original filename.
+fn unescape_multipart_filename(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = bytes[i + 1].to_ascii_uppercase();
+            let h2 = bytes[i + 2].to_ascii_uppercase();
+            match (h1, h2) {
+                (b'2', b'2') => {
+                    out.push('"');
+                    i += 3;
+                    continue;
+                }
+                (b'0', b'D') => {
+                    out.push('\r');
+                    i += 3;
+                    continue;
+                }
+                (b'0', b'A') => {
+                    out.push('\n');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 async fn stream_multipart_file_to_cas(
     state: &AppState,
     mut field: axum::extract::multipart::Field<'_>,
@@ -1219,7 +1258,7 @@ async fn stream_multipart_file_to_cas(
 ) -> AppResult<UploadedCasFile> {
     let Some(raw_file_name) = field
         .file_name()
-        .map(str::to_string)
+        .map(unescape_multipart_filename)
         .filter(|s| !s.trim().is_empty())
     else {
         return Err(AppError::BadRequest("未收到文件".into()));

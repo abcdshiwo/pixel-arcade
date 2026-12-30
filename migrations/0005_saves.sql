@@ -17,15 +17,8 @@ UPDATE save_states
 -- Drop redundant left-prefix index (covered by save_states_user_build_slot_unique)
 DROP INDEX IF EXISTS idx_save_states_user_build;
 
--- Pagination index for GET /api/saves/mine
-CREATE INDEX IF NOT EXISTS idx_saves_user_recent
-    ON save_states (user_id, updated_at DESC, id DESC)
-    WHERE status = 1 AND slot >= 0;
-
--- Partial index for active slot counts (admin stats)
-CREATE INDEX IF NOT EXISTS idx_save_states_active_slots
-    ON save_states (id)
-    WHERE status = 1 AND slot >= 0;
+-- Note: idx_save_states_user_recent (0004_listing.sql) and idx_save_states_active_slots
+-- (0002_auth.sql) already cover save_states pagination and active slot counts.
 
 -- Covering index for per-user active save quota checks
 CREATE INDEX IF NOT EXISTS idx_saves_user_active_quota

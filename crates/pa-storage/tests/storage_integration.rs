@@ -710,6 +710,19 @@ async fn mock_s3_handler(
             }
         }
         Method::PUT => {
+            if headers.get("x-amz-copy-source").is_some() {
+                // In-place CopyObject metadata refresh (dedup hit touch) preserves stored payload
+                let exists = state.objects.lock().unwrap().contains_key(&store_key);
+                let status = if exists {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                return Response::builder()
+                    .status(status)
+                    .body(Body::empty())
+                    .unwrap();
+            }
             state.put_calls.fetch_add(1, Ordering::SeqCst);
             state.objects.lock().unwrap().insert(store_key, body);
             Response::builder()
@@ -2081,5 +2094,404 @@ async fn count_asset_references_covers_every_fk_to_assets() {
         assert_eq!(got, expected_count, "reference count mismatch for {label}");
     }
 
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn s3_gc_lists_paginated_orphans_respects_dedup_touch_and_fails_closed_without_mtime() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use axum::{
+        Router,
+        body::Body,
+        extract::{Path as AxumPath, Query as AxumQuery, State as AxumState},
+        http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+        response::Response,
+        routing::any,
+    };
+    use tokio::sync::Mutex;
+
+    #[derive(Clone)]
+    struct MockObj {
+        body: Bytes,
+        content_type: String,
+        last_modified: Option<chrono::DateTime<chrono::Utc>>,
+        omit_last_modified_in_list: bool,
+        touched_count: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockS3State {
+        objects: Arc<Mutex<BTreeMap<String, MockObj>>>,
+        list_pages_served: Arc<Mutex<u64>>,
+        fail_copy_object: Arc<Mutex<bool>>,
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    async fn mock_s3_bucket(
+        AxumState(st): AxumState<MockS3State>,
+        AxumQuery(params): AxumQuery<BTreeMap<String, String>>,
+    ) -> Response {
+        let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+        let token = params
+            .get("continuation-token")
+            .and_then(|t| t.parse::<usize>().ok())
+            .unwrap_or(0);
+        let page_size = 2usize;
+
+        let map = st.objects.lock().await;
+        let matching: Vec<(String, MockObj)> = map
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        drop(map);
+
+        *st.list_pages_served.lock().await += 1;
+        let start = token.min(matching.len());
+        let end = (start + page_size).min(matching.len());
+        let is_truncated = end < matching.len();
+
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        );
+        xml.push_str(&format!("<IsTruncated>{is_truncated}</IsTruncated>"));
+        if is_truncated {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{end}</NextContinuationToken>"
+            ));
+        }
+        for (k, o) in &matching[start..end] {
+            xml.push_str("<Contents>");
+            xml.push_str(&format!("<Key>{}</Key>", xml_escape(k)));
+            if !o.omit_last_modified_in_list
+                && let Some(lm) = o.last_modified
+            {
+                xml.push_str(&format!(
+                    "<LastModified>{}</LastModified>",
+                    lm.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                ));
+            }
+            xml.push_str(&format!("<Size>{}</Size>", o.body.len()));
+            xml.push_str("</Contents>");
+        }
+        xml.push_str("</ListBucketResult>");
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(Body::from(xml))
+            .unwrap()
+    }
+
+    async fn mock_s3_object(
+        AxumState(st): AxumState<MockS3State>,
+        AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        method: Method,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> Response {
+        match method {
+            Method::HEAD => {
+                let map = st.objects.lock().await;
+                let Some(obj) = map.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, obj.body.len().to_string())
+                    .header(header::CONTENT_TYPE, obj.content_type.clone());
+                if let Some(lm) = obj.last_modified {
+                    builder = builder.header(header::LAST_MODIFIED, lm.to_rfc2822());
+                }
+                builder.body(Body::empty()).unwrap()
+            }
+            Method::PUT => {
+                if headers.get("x-amz-copy-source").is_some() {
+                    if *st.fail_copy_object.lock().await {
+                        return Response::builder()
+                            .status(StatusCode::NOT_IMPLEMENTED)
+                            .body(Body::from("CopyObject unsupported"))
+                            .unwrap();
+                    }
+                    let mut map = st.objects.lock().await;
+                    let Some(obj) = map.get_mut(&key) else {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    };
+                    if let Some(ct) = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        obj.content_type = ct.to_string();
+                    }
+                    obj.last_modified = Some(chrono::Utc::now());
+                    obj.touched_count += 1;
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/xml")
+                        .body(Body::from("<CopyObjectResult/>"))
+                        .unwrap();
+                }
+                let ct = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let mut map = st.objects.lock().await;
+                map.insert(
+                    key,
+                    MockObj {
+                        body,
+                        content_type: ct,
+                        last_modified: Some(chrono::Utc::now()),
+                        omit_last_modified_in_list: false,
+                        touched_count: 0,
+                    },
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            Method::GET => {
+                let map = st.objects.lock().await;
+                let Some(obj) = map.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, obj.body.len().to_string())
+                    .header(header::CONTENT_TYPE, obj.content_type.clone())
+                    .body(Body::from(obj.body.clone()))
+                    .unwrap()
+            }
+            Method::DELETE => {
+                st.objects.lock().await.remove(&key);
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header("x-mock", HeaderValue::from_static("1"))
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    let s3_state = MockS3State::default();
+    let app = Router::new()
+        .route("/test-bucket", any(mock_s3_bucket))
+        .route("/{bucket}/{*key}", any(mock_s3_object))
+        .with_state(s3_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let staging = TempDir::new().unwrap();
+    let store = S3BlobStore::with_temp_dir(
+        S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "us-east-1".to_string(),
+            bucket: "test-bucket".to_string(),
+            access_key: "ak".to_string(),
+            secret_key: "sk".to_string(),
+            public_base_url: None,
+            presign_ttl_secs: 600,
+            force_path_style: true,
+        },
+        staging.path(),
+    )
+    .unwrap();
+
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    let make_blob = |tag: &[u8]| {
+        let b = Bytes::copy_from_slice(tag);
+        let sha = pa_core::canonical::sha256_hex(&b);
+        let key = pa_storage::cas_key_for_sha256(&sha).unwrap();
+        (b, sha, key)
+    };
+    let (b1, _sha1, k1) = make_blob(b"s3-old-orphan-1");
+    let (b2, _sha2, k2) = make_blob(b"s3-old-orphan-2");
+    let (b3, _sha3, k3) = make_blob(b"s3-touched-orphan");
+    let (b4, _sha4, k4) = make_blob(b"s3-missing-head-mtime");
+    let (b5, _sha5, k5) = make_blob(b"s3-missing-list-mtime");
+    let (b6, sha6, k6) = make_blob(b"s3-concurrent-active");
+
+    for b in [&b1, &b2, &b3, &b4, &b5] {
+        store
+            .put_cas_bytes(b.clone(), None, Some("application/octet-stream"))
+            .await
+            .unwrap();
+    }
+
+    let three_hours_ago = chrono::Utc::now() - chrono::Duration::hours(3);
+    {
+        let mut map = s3_state.objects.lock().await;
+        for k in [&k1, &k2, &k3, &k5] {
+            map.get_mut(k).unwrap().last_modified = Some(three_hours_ago);
+        }
+        map.get_mut(&k4).unwrap().last_modified = None;
+        map.get_mut(&k5).unwrap().omit_last_modified_in_list = true;
+    }
+
+    // Dedup hit on k3 must call CopyObject and refresh Last-Modified (and preserve content-type)
+    store
+        .put_cas_bytes(b3.clone(), None, Some("application/octet-stream"))
+        .await
+        .unwrap();
+    {
+        let map = s3_state.objects.lock().await;
+        let obj3 = map.get(&k3).unwrap();
+        assert_eq!(
+            obj3.touched_count, 1,
+            "dedup hit must refresh S3 object mtime via CopyObject"
+        );
+        assert_eq!(obj3.content_type, "application/octet-stream");
+    }
+
+    // Verify paginated listing spans multiple pages (page_size = 2)
+    let listed = store.list_cas_files().await.unwrap();
+    assert!(
+        *s3_state.list_pages_served.lock().await >= 2,
+        "ListObjectsV2 must paginate across multiple pages"
+    );
+    assert_eq!(
+        listed.len(),
+        3,
+        "entries without LastModified must be skipped, got {listed:?}"
+    );
+
+    // Run GC concurrently with uploading + registering b6 under asset advisory lock
+    let store_upload = store.clone();
+    let pool_upload = db.pool.clone();
+    let k6_upload = k6.clone();
+    let sha6_upload = sha6.clone();
+    let b6_upload = b6.clone();
+    let upload_task = tokio::spawn(async move {
+        let mut tx = pool_upload.begin().await.unwrap();
+        pa_storage::gc::lock_asset_xact(&mut *tx, &sha6_upload)
+            .await
+            .unwrap();
+        store_upload
+            .put_cas_bytes(b6_upload.clone(), None, Some("application/octet-stream"))
+            .await
+            .unwrap();
+        ensure_asset_record(
+            &mut *tx,
+            "rom_archive",
+            "s3",
+            &k6_upload,
+            Some("application/octet-stream"),
+            b6_upload.len() as i64,
+            &sha6_upload,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    });
+
+    let gc_task = tokio::spawn({
+        let pool_gc = db.pool.clone();
+        let store_gc = store.clone();
+        async move {
+            pa_storage::gc::run_gc(
+                &pool_gc,
+                &store_gc,
+                &pa_storage::gc::GcOptions {
+                    grace_period: std::time::Duration::from_secs(3600),
+                    dry_run: false,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    upload_task.await.unwrap();
+    let report = gc_task.await.unwrap();
+    assert_eq!(
+        report.deleted_orphan_cas_files, 2,
+        "expected exactly 2 expired orphans deleted, report={report:?}"
+    );
+
+    let map = s3_state.objects.lock().await;
+    assert!(!map.contains_key(&k1), "expired orphan 1 must be deleted");
+    assert!(!map.contains_key(&k2), "expired orphan 2 must be deleted");
+    assert!(map.contains_key(&k3), "dedup-touched orphan must be preserved");
+    assert!(
+        map.contains_key(&k4),
+        "orphan without HEAD Last-Modified must NOT be deleted"
+    );
+    assert!(
+        map.contains_key(&k5),
+        "orphan without LIST LastModified must NOT be deleted"
+    );
+    assert!(
+        map.contains_key(&k6),
+        "concurrently uploaded active asset must be preserved"
+    );
+    drop(map);
+
+    // Phase 2 fail-closed check: unreferenced DB asset without S3 Last-Modified must NOT be deleted
+    let (b7, sha7, k7) = make_blob(b"s3-db-asset-no-mtime");
+    store
+        .put_cas_bytes(b7.clone(), None, Some("application/octet-stream"))
+        .await
+        .unwrap();
+    s3_state.objects.lock().await.get_mut(&k7).unwrap().last_modified = None;
+    let a7 = ensure_asset_record(
+        &db.pool,
+        "rom_archive",
+        "s3",
+        &k7,
+        Some("application/octet-stream"),
+        b7.len() as i64,
+        &sha7,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE assets SET created_at = NOW() - INTERVAL '3 hours' WHERE id = $1")
+        .bind(a7.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let report2 = pa_storage::gc::run_gc(
+        &db.pool,
+        &store,
+        &pa_storage::gc::GcOptions {
+            grace_period: std::time::Duration::from_secs(3600),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report2.deleted_db_assets, 0,
+        "must NOT delete DB asset when S3 mtime is unavailable"
+    );
+    assert!(s3_state.objects.lock().await.contains_key(&k7));
+
+    srv.abort();
     db.cleanup().await;
 }
