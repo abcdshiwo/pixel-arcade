@@ -46,6 +46,8 @@ struct SeededUser {
     cookie_header: String,
 }
 
+type BlobWrapper = Arc<dyn Fn(Arc<dyn BlobStore>) -> Arc<dyn BlobStore> + Send + Sync>;
+
 struct TestHarness {
     admin_url: String,
     db_name: String,
@@ -64,15 +66,14 @@ impl TestHarness {
     }
 
     async fn start_with_max_state_bytes(max_state_bytes: u64) -> Self {
-        let mut cfg = ServerConfig::default();
-        cfg.max_state_bytes = max_state_bytes;
+        let cfg = ServerConfig {
+            max_state_bytes,
+            ..Default::default()
+        };
         Self::start_with_config(cfg, None).await
     }
 
-    async fn start_with_config(
-        mut cfg: ServerConfig,
-        blob_wrapper: Option<Arc<dyn Fn(Arc<dyn BlobStore>) -> Arc<dyn BlobStore> + Send + Sync>>,
-    ) -> Self {
+    async fn start_with_config(mut cfg: ServerConfig, blob_wrapper: Option<BlobWrapper>) -> Self {
         let admin_url = std::env::var("TEST_DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:25432/postgres".to_string());
 
@@ -2590,10 +2591,12 @@ async fn saves_mine_pagination_metadata_version_switch_and_zero_blob_probes() {
 
 #[tokio::test]
 async fn rate_limit_save_quota_and_settings_max_state_bytes() {
-    let mut cfg = ServerConfig::default();
-    cfg.max_state_bytes = 4096;
-    cfg.max_user_save_quota_bytes = 2048;
-    cfg.rate_limit_save_per_min = 4;
+    let cfg = ServerConfig {
+        max_state_bytes: 4096,
+        max_user_save_quota_bytes: 2048,
+        rate_limit_save_per_min: 4,
+        ..Default::default()
+    };
 
     let h = TestHarness::start_with_config(cfg, None).await;
     let user = h.create_user("quota_user", "user").await;

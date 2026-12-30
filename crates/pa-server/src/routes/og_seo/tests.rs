@@ -8,9 +8,10 @@ use super::render::{
 };
 use super::text::{normalize_text_for_render, system_fonts, wrap_lines};
 use super::{
-    escape_html, format_sitemap_index, is_valid_host_authority, parse_canonical_positive_id,
-    parse_og_target, parse_public_origin_env, sitemap_shard_count,
+    escape_html, format_sitemap_index, parse_canonical_positive_id, parse_og_target,
+    sitemap_shard_count,
 };
+use crate::config::{is_valid_host_authority, parse_origin};
 
 #[test]
 fn escapes_all_html_special_characters() {
@@ -46,22 +47,16 @@ fn validates_canonical_ids_and_host_authorities() {
     assert!(!is_valid_host_authority("bad host"));
 
     assert_eq!(
-        parse_public_origin_env("https://arcade.example.com/"),
+        parse_origin("PUBLIC_ORIGIN", "https://arcade.example.com/").ok(),
         Some("https://arcade.example.com".to_string())
     );
     assert_eq!(
-        parse_public_origin_env("http://localhost:8080"),
+        parse_origin("PUBLIC_ORIGIN", "http://localhost:8080").ok(),
         Some("http://localhost:8080".to_string())
     );
-    assert_eq!(
-        parse_public_origin_env("https://arcade.example.com/sub"),
-        None
-    );
-    assert_eq!(
-        parse_public_origin_env("https://user:pass@arcade.example.com"),
-        None
-    );
-    assert_eq!(parse_public_origin_env("ftp://arcade.example.com"), None);
+    assert!(parse_origin("PUBLIC_ORIGIN", "https://arcade.example.com/sub").is_err());
+    assert!(parse_origin("PUBLIC_ORIGIN", "https://user:pass@arcade.example.com").is_err());
+    assert!(parse_origin("PUBLIC_ORIGIN", "ftp://arcade.example.com").is_err());
 }
 
 #[test]

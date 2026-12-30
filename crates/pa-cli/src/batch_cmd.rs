@@ -10,7 +10,11 @@ use pa_core::canonical::{canonicalize_lf_bytes, hash_canonical_library_json, sha
 use pa_core::fingerprint::{BuildIdentity, compute_build_fingerprint};
 use pa_core::normalize_sha256;
 use pa_core::platforms::detect_thumbnail_mime;
-use pa_storage::{AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, run_migrations};
+use pa_core::titles::build_search_text;
+use pa_storage::{
+    AssetRow, BlobStore, cas_key_for_sha256, count_asset_references, recompute_user_used_bytes,
+    run_migrations,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1241,27 +1245,9 @@ async fn recompute_user_used_bytes_pg(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: i64,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "UPDATE users
-         SET used_bytes = COALESCE((
-             SELECT SUM(
-                 COALESCE(a_arch.file_size, r.file_size, 0) +
-                 COALESCE(a_thumb.file_size, 0)
-             )::BIGINT
-             FROM roms r
-             LEFT JOIN rom_builds rb ON rb.id = r.active_build_id
-             LEFT JOIN assets a_arch ON a_arch.id = rb.archive_asset_id
-             LEFT JOIN rom_asset_refs rar ON rar.id = r.active_thumbnail_ref_id AND rar.import_batch_id IS NULL
-             LEFT JOIN assets a_thumb ON a_thumb.id = rar.asset_id
-             WHERE r.user_id = $1 AND r.status = 1
-         ), 0),
-         updated_at = NOW()
-         WHERE id = $1",
-    )
-    .bind(user_id)
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("failed to recompute used_bytes for user {user_id}"))?;
+    recompute_user_used_bytes(tx, user_id)
+        .await
+        .with_context(|| format!("failed to recompute used_bytes for user {user_id}"))?;
     Ok(())
 }
 
@@ -2137,13 +2123,18 @@ pub async fn import_batch_with_optional_store(
                     archive.family_root_set_name.to_ascii_lowercase()
                 };
 
+                let initial_core_name = cores_by_contract_id
+                    .get(&archive.core_artifact_id)
+                    .map(|c| c.core_name.as_str());
+                let search_text = build_search_text(title, &set_name, initial_core_name);
                 let inserted: RomDbRow = sqlx::query_as(
                     "INSERT INTO roms (
                         user_id, title, platform, file_name, file_path, file_size,
                         is_public, parent_rom_id, set_name_normalized, variant_kind,
-                        dat_parent_set_name, family_root_set_name, version_label, status
+                        dat_parent_set_name, family_root_set_name, version_label, status,
+                        search_text
                      )
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14)
                      RETURNING id, user_id, title, platform, file_name, file_path, file_size,
                                is_public, parent_rom_id, set_name_normalized, variant_kind,
                                dat_parent_set_name, family_root_set_name, version_label,
@@ -2162,6 +2153,7 @@ pub async fn import_batch_with_optional_store(
                 .bind(&archive.dat_parent_set_name)
                 .bind(&family_root)
                 .bind(title)
+                .bind(&search_text)
                 .fetch_one(&mut *tx)
                 .await?;
 
@@ -2475,16 +2467,22 @@ pub async fn import_batch_with_optional_store(
             // Set `roms.active_build_id` if unset
             if rom.active_build_id.is_none() {
                 let before_rom = rom.clone();
+                let search_text = build_search_text(
+                    &rom.title,
+                    &rom.set_name_normalized,
+                    Some(&core.core_name),
+                );
                 rom = sqlx::query_as(
                     "UPDATE roms
-                     SET active_build_id = $1, updated_at = NOW()
-                     WHERE id = $2
+                     SET active_build_id = $1, search_text = $2, updated_at = NOW()
+                     WHERE id = $3
                      RETURNING id, user_id, title, platform, file_name, file_path, file_size,
                                is_public, parent_rom_id, set_name_normalized, variant_kind,
                                dat_parent_set_name, family_root_set_name, version_label,
                                active_build_id, active_thumbnail_ref_id, status, created_at, updated_at",
                 )
                 .bind(build.id)
+                .bind(&search_text)
                 .bind(rom.id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -2921,6 +2919,26 @@ async fn reverse_single_operation(
                         || c15;
 
                     if any_changed {
+                        let restored_core_name: Option<String> = match restored_active_build {
+                            Some(bid) => {
+                                sqlx::query_scalar(
+                                    "SELECT ca.core_name
+                                     FROM rom_builds rb
+                                     INNER JOIN core_artifacts ca ON ca.id = rb.core_artifact_id
+                                     WHERE rb.id = $1
+                                     LIMIT 1",
+                                )
+                                .bind(bid)
+                                .fetch_optional(&mut **tx)
+                                .await?
+                            }
+                            None => None,
+                        };
+                        let restored_search_text = build_search_text(
+                            &restored_title,
+                            &restored_set_name,
+                            restored_core_name.as_deref(),
+                        );
                         sqlx::query(
                             "UPDATE roms
                              SET title = $1,
@@ -2938,8 +2956,9 @@ async fn reverse_single_operation(
                                  active_build_id = $13,
                                  active_thumbnail_ref_id = $14,
                                  status = $15,
+                                 search_text = $16,
                                  updated_at = NOW()
-                             WHERE id = $16",
+                             WHERE id = $17",
                         )
                         .bind(&restored_title)
                         .bind(&restored_platform)
@@ -2956,6 +2975,7 @@ async fn reverse_single_operation(
                         .bind(restored_active_build)
                         .bind(restored_active_thumb)
                         .bind(restored_status)
+                        .bind(&restored_search_text)
                         .bind(before_rom.id)
                         .execute(&mut **tx)
                         .await?;

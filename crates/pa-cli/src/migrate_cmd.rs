@@ -568,53 +568,12 @@ async fn execute_migration_inserts(
         plan.user_id_map.insert(user.id, target_id);
     }
 
-    // 3. sessions：绝不删除目标库已有会话
-    let existing_session_ids: HashSet<i64> = sqlx::query_scalar("SELECT id FROM sessions")
-        .fetch_all(&mut **tx)
-        .await?
-        .into_iter()
-        .collect();
-    let mut used_session_ids = existing_session_ids;
-    let mut next_session_id = used_session_ids
-        .iter()
-        .copied()
-        .chain(snapshot.sessions.iter().map(|s| s.id))
-        .max()
-        .unwrap_or(0)
-        + 1;
-
-    for sess in &snapshot.sessions {
-        let mapped_user_id = *plan.user_id_map.get(&sess.user_id).ok_or_else(|| {
-            anyhow!(
-                "session id={} 引用了不存在的 user_id={}",
-                sess.id,
-                sess.user_id
-            )
-        })?;
-        let target_id = if used_session_ids.insert(sess.id) {
-            sess.id
-        } else {
-            let allocated = next_session_id;
-            next_session_id += 1;
-            used_session_ids.insert(allocated);
-            allocated
-        };
-        sqlx::query(
-            "INSERT INTO sessions (id, user_id, token, ip, user_agent, expires_at, last_activity_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (token) DO NOTHING",
-        )
-        .bind(target_id)
-        .bind(mapped_user_id)
-        .bind(&sess.token)
-        .bind(&sess.ip)
-        .bind(&sess.user_agent)
-        .bind(sess.expires_at)
-        .bind(sess.last_activity_at)
-        .bind(sess.created_at)
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("写入会话 id={} 失败", sess.id))?;
+    // 3. sessions：跳过迁移旧版明文会话令牌（CONTRACT §5/§10 规定库内仅存 SHA-256，旧会话由用户重新登录）
+    if !snapshot.sessions.is_empty() {
+        tracing::warn!(
+            skipped_legacy_sessions = snapshot.sessions.len(),
+            "skipping migration of legacy plaintext session tokens; users must re-login"
+        );
     }
 
     // 4. assets：按 sha256 排序加咨询锁防 GC 竞态，且提交前复核文件存在
@@ -1053,21 +1012,41 @@ async fn execute_migration_inserts(
         .with_context(|| format!("写入 rom_asset_refs id={} 失败", rref.id))?;
     }
 
-    // 10. roms Pass 2（回填循环引用的 active_build_id 与 active_thumbnail_ref_id）
+    // 10. roms Pass 2（回填循环引用的 active_build_id / active_thumbnail_ref_id 与 search_text）
+    let core_name_by_legacy_id: HashMap<i64, &str> = snapshot
+        .core_artifacts
+        .iter()
+        .map(|c| (c.id, c.core_name.as_str()))
+        .collect();
+    let core_name_by_build_id: HashMap<i64, &str> = snapshot
+        .rom_builds
+        .iter()
+        .filter_map(|b| {
+            core_name_by_legacy_id
+                .get(&b.core_artifact_id)
+                .map(|name| (b.id, *name))
+        })
+        .collect();
+
     for rom in &snapshot.roms {
-        if rom.active_build_id.is_some() || rom.active_thumbnail_ref_id.is_some() {
-            sqlx::query(
-                "UPDATE roms
-                 SET active_build_id = $1, active_thumbnail_ref_id = $2
-                 WHERE id = $3",
-            )
-            .bind(rom.active_build_id)
-            .bind(rom.active_thumbnail_ref_id)
-            .bind(rom.id)
-            .execute(&mut **tx)
-            .await
-            .with_context(|| format!("更新 roms id={} 指针（第二阶段）失败", rom.id))?;
-        }
+        let set_name_norm = rom.set_name_normalized.trim().to_ascii_lowercase();
+        let core_name = rom
+            .active_build_id
+            .and_then(|bid| core_name_by_build_id.get(&bid).copied());
+        let search_text = pa_core::titles::build_search_text(&rom.title, &set_name_norm, core_name);
+
+        sqlx::query(
+            "UPDATE roms
+             SET active_build_id = $1, active_thumbnail_ref_id = $2, search_text = $3
+             WHERE id = $4",
+        )
+        .bind(rom.active_build_id)
+        .bind(rom.active_thumbnail_ref_id)
+        .bind(&search_text)
+        .bind(rom.id)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("更新 roms id={} 指针与 search_text 失败", rom.id))?;
     }
 
     // 11. favorites
@@ -1739,7 +1718,7 @@ async fn migrate_legacy_locked(
         tables: MigratedTableCounts {
             settings: snapshot.settings.len(),
             users: snapshot.users.len(),
-            sessions: snapshot.sessions.len(),
+            sessions: 0,
             assets: verified_assets.len(),
             core_artifacts: snapshot.core_artifacts.len(),
             import_batches: snapshot.import_batches.len(),

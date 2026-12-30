@@ -152,6 +152,7 @@ impl ListTestHarness {
         self.state.invalidate_settings_cache().await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload(
         &self,
         cookie: &str,
@@ -162,10 +163,24 @@ impl ListTestHarness {
         is_public: bool,
         parent_rom_id: Option<i64>,
     ) -> Value {
+        let upload_bytes = if file_name.to_ascii_lowercase().ends_with(".zip") {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                writer.start_file("rom.bin", opts).unwrap();
+                std::io::Write::write_all(&mut writer, payload).unwrap();
+                writer.finish().unwrap();
+            }
+            cursor.into_inner()
+        } else {
+            payload.to_vec()
+        };
         let mut form = Form::new()
             .part(
                 "file",
-                Part::bytes(payload.to_vec())
+                Part::bytes(upload_bytes)
                     .file_name(file_name.to_string())
                     .mime_str("application/octet-stream")
                     .unwrap(),

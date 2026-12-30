@@ -103,15 +103,17 @@ impl TestHarness {
         let blob_store: Arc<dyn BlobStore> =
             Arc::new(LocalFsBlobStore::with_saves_dir(&asset_root, &saves_dir));
 
-        let mut config = ServerConfig::default();
-        config.database_url = db_url.to_string();
-        config.asset_root = asset_root;
-        config.saves_dir = saves_dir;
-        config.cores_dir = temp_dir.path().join("cores");
-        config.bios_dir = temp_dir.path().join("bios");
-        config.web_dist_dir = web_dist_dir;
-        config.trust_proxy_headers = true;
-        config.rate_limit_upload_per_min = 0;
+        let config = ServerConfig {
+            database_url: db_url.to_string(),
+            asset_root,
+            saves_dir,
+            cores_dir: temp_dir.path().join("cores"),
+            bios_dir: temp_dir.path().join("bios"),
+            web_dist_dir,
+            trust_proxy_headers: true,
+            rate_limit_upload_per_min: 0,
+            ..Default::default()
+        };
 
         let state = AppState::new(config, pool.clone(), blob_store);
         let app = build_app(state.clone());
@@ -236,6 +238,7 @@ impl TestHarness {
         core_id
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn seed_rom_with_build(
         &self,
         owner_id: i64,
@@ -378,6 +381,7 @@ impl TestHarness {
         (rom_id, build_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_room(
         &self,
         code: &str,

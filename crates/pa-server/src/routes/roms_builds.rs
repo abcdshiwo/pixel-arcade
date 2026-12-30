@@ -861,7 +861,23 @@ async fn serialize_rom_by_id(state: &AppState, id: i64) -> AppResult<Option<RomV
     let Some(rom) = row else {
         return Ok(None);
     };
-    let mut views = serialize_rom_rows(state, &[rom], SerializeRomContext::default()).await?;
+    let owner_username: Option<String> =
+        sqlx::query_scalar("SELECT username FROM users WHERE id = $1 LIMIT 1")
+            .bind(rom.user_id)
+            .fetch_optional(state.pool())
+            .await
+            .map_err(map_sqlx_error)?;
+    let mut ctx = SerializeRomContext::default();
+    if let Some(username) = owner_username {
+        ctx.owner_by_id.insert(
+            rom.user_id,
+            OwnerView {
+                id: rom.user_id,
+                username,
+            },
+        );
+    }
+    let mut views = serialize_rom_rows(state, &[rom], ctx).await?;
     Ok(views.pop())
 }
 
@@ -1866,7 +1882,7 @@ async fn finalize_rom_upload(
         rom.version_label.clone()
     };
 
-    let search_text = build_search_text(&title, &set_name, Some(&core.core_name));
+    let search_text = build_search_text(next_title, &set_name, Some(&core.core_name));
 
     sqlx::query(
         "UPDATE roms
@@ -2505,7 +2521,7 @@ async fn hard_delete_blocker(
             true,
         ),
         (
-            "SELECT EXISTS(SELECT 1 FROM save_states WHERE rom_build_id = ANY($1))",
+            "SELECT EXISTS(SELECT 1 FROM save_states WHERE rom_build_id = ANY($1) AND status = 1)",
             "存在引用该构建的存档",
             true,
         ),
@@ -2661,6 +2677,7 @@ async fn delete_rom(
 
     let mut closed_room_codes: Vec<String> = Vec::new();
     let mut save_blob_keys: Vec<String> = Vec::new();
+    let build_ids: Vec<i64> = builds.iter().map(|b| b.id).collect();
 
     if is_admin {
         let deleted_rooms: Vec<(String,)> =
@@ -2672,13 +2689,33 @@ async fn delete_rom(
         closed_room_codes = deleted_rooms.into_iter().map(|(c,)| c).collect();
 
         let deleted_saves: Vec<(String, Option<String>)> = sqlx::query_as(
-            "DELETE FROM save_states WHERE rom_id = $1 RETURNING file_path, thumbnail_path",
+            "DELETE FROM save_states WHERE rom_id = $1 OR rom_build_id = ANY($2) RETURNING file_path, thumbnail_path",
         )
         .bind(id)
+        .bind(&build_ids)
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
         for (fp, tp) in deleted_saves {
+            save_blob_keys.push(fp);
+            if let Some(t) = tp {
+                save_blob_keys.push(t);
+            }
+        }
+    } else {
+        // Soft-deleted save tombstones do not block permanent deletion; remove them in the same
+        // transaction so foreign keys on `rom_build_id` never reject the delete.
+        let deleted_tombstones: Vec<(String, Option<String>)> = sqlx::query_as(
+            "DELETE FROM save_states
+             WHERE (rom_id = $1 OR rom_build_id = ANY($2)) AND status = 0
+             RETURNING file_path, thumbnail_path",
+        )
+        .bind(id)
+        .bind(&build_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        for (fp, tp) in deleted_tombstones {
             save_blob_keys.push(fp);
             if let Some(t) = tp {
                 save_blob_keys.push(t);

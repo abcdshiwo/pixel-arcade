@@ -3,6 +3,7 @@ pub mod blob_http;
 pub mod config;
 pub mod cookie;
 pub mod error;
+pub mod query;
 pub mod rate_limit;
 pub mod routes;
 pub mod state;
@@ -250,7 +251,9 @@ async fn spa_fallback(State(state): State<AppState>, req: Request) -> impl IntoR
                         not_mod.headers_mut().insert(header::ETAG, hv);
                     }
                     if let Some(cc) = parts.headers.get(header::CACHE_CONTROL) {
-                        not_mod.headers_mut().insert(header::CACHE_CONTROL, cc.clone());
+                        not_mod
+                            .headers_mut()
+                            .insert(header::CACHE_CONTROL, cc.clone());
                     }
                     return not_mod;
                 }
@@ -1029,6 +1032,42 @@ pub fn spawn_background_tasks(state: AppState) -> MaintenanceScheduler {
             s.inner.auth_limiter.prune_idle(idle);
             s.inner.upload_limiter.prune_idle(idle);
             s.inner.download_limiter.prune_idle(idle);
+            s.inner.save_limiter.prune_idle(idle);
+            Ok(())
+        },
+    );
+
+    scheduler.spawn_periodic(
+        "room_maintenance",
+        routes::rooms::ROOM_SWEEP_INTERVAL,
+        routes::rooms::ROOM_SWEEP_INTERVAL,
+        |s| async move {
+            routes::rooms::close_host_offline_rooms(&s)
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+        },
+    );
+
+    scheduler.spawn_periodic(
+        "asset_gc",
+        pa_storage::DEFAULT_GC_GRACE_PERIOD,
+        pa_storage::DEFAULT_GC_GRACE_PERIOD,
+        |s| async move {
+            let report = pa_storage::gc::run_gc(
+                s.pool(),
+                s.blob_store().as_ref(),
+                &pa_storage::GcOptions::default(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            if report.deleted_db_assets > 0
+                || report.deleted_orphan_cas_files > 0
+                || report.deleted_temp_files > 0
+                || !report.errors.is_empty()
+            {
+                tracing::info!(?report, "scheduled asset GC completed");
+            }
             Ok(())
         },
     );

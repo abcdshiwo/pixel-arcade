@@ -1412,7 +1412,7 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
 
     let trgm_indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexname FROM pg_indexes
-         WHERE schemaname = 'public' AND indexname IN ('idx_roms_title_trgm', 'idx_roms_set_trgm')
+         WHERE schemaname = 'public' AND indexname IN ('idx_roms_pub_root_search_trgm', 'idx_roms_search_text_trgm', 'idx_roms_title_trgm', 'idx_roms_set_trgm')
          ORDER BY indexname",
     )
     .fetch_all(&db.pool)
@@ -1421,8 +1421,8 @@ async fn postgres_17_schema_trgm_quotas_saves_unique_and_composite_fks() {
     assert_eq!(
         trgm_indexes,
         vec![
-            "idx_roms_set_trgm".to_string(),
-            "idx_roms_title_trgm".to_string()
+            "idx_roms_pub_root_search_trgm".to_string(),
+            "idx_roms_search_text_trgm".to_string()
         ]
     );
 
@@ -1892,4 +1892,194 @@ async fn s3_head_size_mismatch_and_missing_content_length_are_rejected() {
     assert!(matches!(get_res, Err(StorageError::Http(_))));
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn count_asset_references_covers_every_fk_to_assets() {
+    let db = IsolatedTestDb::create().await;
+    run_migrations(&db.pool).await.unwrap();
+
+    // Enumerate every single-column FK in public schema referencing public.assets(id).
+    // If a future migration adds a new FK column referencing `assets` without updating
+    // `pa_storage::db::count_asset_references` (and this test), this assertion MUST fail.
+    let fk_cols: Vec<(String, String)> = sqlx::query_as(
+        "SELECT
+             src.relname AS table_name,
+             att.attname AS column_name
+         FROM pg_constraint con
+         INNER JOIN pg_class src ON src.oid = con.conrelid
+         INNER JOIN pg_namespace src_ns ON src_ns.oid = src.relnamespace
+         INNER JOIN pg_class dst ON dst.oid = con.confrelid
+         INNER JOIN pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
+         CROSS JOIN LATERAL unnest(con.conkey) AS ck(attnum)
+         INNER JOIN pg_attribute att ON att.attrelid = src.oid AND att.attnum = ck.attnum
+         WHERE con.contype = 'f'
+           AND src_ns.nspname = 'public'
+           AND dst_ns.nspname = 'public'
+           AND dst.relname = 'assets'
+         ORDER BY src.relname ASC, att.attname ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("query pg_constraint for FKs referencing assets");
+
+    let expected_covered: Vec<(String, String)> = vec![
+        ("build_validation_runs", "frame_asset_id"),
+        ("build_validation_runs", "log_asset_id"),
+        ("core_artifacts", "bios_asset_id"),
+        ("core_artifacts", "dat_asset_id"),
+        ("core_artifacts", "js_asset_id"),
+        ("core_artifacts", "wasm_asset_id"),
+        ("rom_asset_refs", "asset_id"),
+        ("rom_builds", "archive_asset_id"),
+    ]
+    .into_iter()
+    .map(|(t, c)| (t.to_string(), c.to_string()))
+    .collect();
+
+    assert_eq!(
+        fk_cols, expected_covered,
+        "FKs referencing public.assets drifted! Update pa_storage::db::count_asset_references and this test"
+    );
+
+    // Also verify count_asset_references actually counts each column (including JSONB bios.members)
+    let make_asset = |tag: u8, kind: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            let sha = format!("{:064x}", tag);
+            ensure_asset_record(
+                &pool,
+                kind,
+                "local",
+                &format!("sha256/{}/{sha}", &sha[..2]),
+                None,
+                16,
+                &sha,
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let a_js = make_asset(1, "core_js").await;
+    let a_wasm = make_asset(2, "core_wasm").await;
+    let a_dat = make_asset(3, "core_dat").await;
+    let a_bios = make_asset(4, "bios").await;
+    let a_bios_member = make_asset(5, "bios").await;
+    let a_arch = make_asset(6, "rom_archive").await;
+    let a_thumb = make_asset(7, "thumbnail").await;
+    let a_log = make_asset(8, "validation_log").await;
+    let a_frame = make_asset(9, "validation_frame").await;
+    let a_unused = make_asset(10, "rom_archive").await;
+
+    let prov = serde_json::json!({
+        "bios": {
+            "members": [{ "name": "neogeo.zip", "assetId": a_bios_member.id }]
+        }
+    });
+    let core_id: i64 = sqlx::query_scalar(
+        "INSERT INTO core_artifacts (
+            core_name, display_version, artifact_fingerprint,
+            js_asset_id, js_sha256, wasm_asset_id, wasm_sha256,
+            dat_asset_id, dat_sha256, bios_asset_id, bios_manifest_sha256, provenance_json
+         ) VALUES (
+            'testcore', '1.0', $1,
+            $2, $3, $4, $5,
+            $6, $7, $8, $9, $10
+         ) RETURNING id",
+    )
+    .bind(format!("{:064x}", 101))
+    .bind(a_js.id)
+    .bind(a_js.sha256.trim())
+    .bind(a_wasm.id)
+    .bind(a_wasm.sha256.trim())
+    .bind(a_dat.id)
+    .bind(a_dat.sha256.trim())
+    .bind(a_bios.id)
+    .bind(a_bios.sha256.trim())
+    .bind(sqlx::types::Json(prov))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let uid: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, password_hash, role, status) VALUES ('fk_u', 'hash', 'user', 1) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let rom_id: i64 = sqlx::query_scalar(
+        "INSERT INTO roms (user_id, title, platform, file_name, file_path, file_size, is_public, set_name_normalized)
+         VALUES ($1, 'FK Test', 'arcade', 'fk.zip', $2, 16, FALSE, 'fktest')
+         RETURNING id",
+    )
+    .bind(uid)
+    .bind(&a_arch.file_path)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    let build_id: i64 = sqlx::query_scalar(
+        "INSERT INTO rom_builds (
+            rom_id, core_artifact_id, archive_asset_id, archive_sha256,
+            content_manifest_sha256, build_fingerprint, static_status, archive_layout
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'complete', 'standalone')
+         RETURNING id",
+    )
+    .bind(rom_id)
+    .bind(core_id)
+    .bind(a_arch.id)
+    .bind(a_arch.sha256.trim())
+    .bind(format!("{:064x}", 102))
+    .bind(format!("{:064x}", 103))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rom_asset_refs (rom_id, asset_id, match_kind) VALUES ($1, $2, 'exact')",
+    )
+    .bind(rom_id)
+    .bind(a_thumb.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO build_validation_runs (
+            rom_build_id, browser_sha256, harness_version, core_artifact_fingerprint,
+            policy_version, result, acceptance, accepted_at, log_asset_id, frame_asset_id
+         ) VALUES ($1, $2, 'h1', $3, 'p1', 'passed', 'accepted', NOW(), $4, $5)",
+    )
+    .bind(build_id)
+    .bind(format!("{:064x}", 104))
+    .bind(format!("{:064x}", 101))
+    .bind(a_log.id)
+    .bind(a_frame.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for (label, asset_id, expected_count) in [
+        ("core_artifacts.js_asset_id", a_js.id, 1),
+        ("core_artifacts.wasm_asset_id", a_wasm.id, 1),
+        ("core_artifacts.dat_asset_id", a_dat.id, 1),
+        ("core_artifacts.bios_asset_id", a_bios.id, 1),
+        (
+            "core_artifacts.provenance_json.bios.members",
+            a_bios_member.id,
+            1,
+        ),
+        ("rom_builds.archive_asset_id", a_arch.id, 1),
+        ("rom_asset_refs.asset_id", a_thumb.id, 1),
+        ("build_validation_runs.log_asset_id", a_log.id, 1),
+        ("build_validation_runs.frame_asset_id", a_frame.id, 1),
+        ("unused", a_unused.id, 0),
+    ] {
+        let got = count_asset_references(&db.pool, asset_id).await.unwrap();
+        assert_eq!(got, expected_count, "reference count mismatch for {label}");
+    }
+
+    db.cleanup().await;
 }

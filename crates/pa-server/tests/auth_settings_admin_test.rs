@@ -1259,10 +1259,8 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
         "console.log('pixel-arcade-spa');\n"
     );
 
-    // 3. Vue Router SPA paths fall back to 200 index.html
-    for spa_path in [
-        "/", "/rooms", "/play/1", "/my", "/my-roms", "/admin", "/auth",
-    ] {
+    // 3. Vue Router SPA paths fall back to 200 index.html (nonexistent /play/1 and unknown /my-roms return 404 + SPA HTML + noindex per fx-og)
+    for spa_path in ["/", "/rooms", "/my", "/admin", "/auth"] {
         let res = raw
             .get(format!("{}{spa_path}", h.base_url))
             .send()
@@ -1286,6 +1284,19 @@ async fn spa_static_fallback_json_api_404_admin_stats_patch_status_password_quot
         );
         let html = res.text().await.unwrap();
         assert!(html.contains("Pixel Arcade SPA"));
+    }
+    for missing_path in ["/play/1", "/my-roms"] {
+        let missing_res = raw
+            .get(format!("{}{missing_path}", h.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_res.status(),
+            StatusCode::NOT_FOUND,
+            "SPA path {missing_path} must return 404"
+        );
+        assert!(missing_res.text().await.unwrap().contains("noindex"));
     }
 
     // 4. Unknown /api/* paths MUST return JSON 404 {"error":"not found"}, NOT index.html or text/plain

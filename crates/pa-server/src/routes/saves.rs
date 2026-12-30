@@ -18,6 +18,7 @@ use sqlx::PgPool;
 
 use crate::auth;
 use crate::error::{AppError, AppResult};
+use crate::query::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, escape_ilike_pattern};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
 pub const SRAM_SLOT: i16 = -1;
@@ -28,8 +29,6 @@ const MULTIPART_OVERHEAD_BYTES: u64 = 1024 * 1024;
 const THUMBNAIL_MULTIPART_OVERHEAD_BYTES: u64 = 256 * 1024;
 const MAX_MULTIPART_FIELDS: usize = 16;
 const MAX_TEXT_FIELD_BYTES: usize = 64;
-const DEFAULT_MINE_LIMIT: i64 = 60;
-const MAX_MINE_LIMIT: i64 = 100;
 const MAX_PNG_DIMENSION: u32 = 8192;
 
 #[derive(Debug, Clone, Serialize)]
@@ -333,8 +332,8 @@ fn parse_pagination(uri: &Uri) -> AppResult<(i64, i64)> {
         }
     };
     let limit = match query_param(uri, "limit") {
-        None => DEFAULT_MINE_LIMIT,
-        Some(raw) if raw.trim().is_empty() => DEFAULT_MINE_LIMIT,
+        None => DEFAULT_PAGE_LIMIT,
+        Some(raw) if raw.trim().is_empty() => DEFAULT_PAGE_LIMIT,
         Some(raw) => {
             let t = raw.trim();
             if !t.bytes().all(|b| b.is_ascii_digit()) {
@@ -342,7 +341,7 @@ fn parse_pagination(uri: &Uri) -> AppResult<(i64, i64)> {
             }
             t.parse::<i64>()
                 .map_err(|_| AppError::BadRequest("无效的分页大小".into()))?
-                .clamp(1, MAX_MINE_LIMIT)
+                .clamp(1, MAX_PAGE_LIMIT)
         }
     };
     Ok((page, limit))
@@ -365,20 +364,6 @@ fn parse_optional_positive_id(raw: Option<&str>, err_msg: &str) -> AppResult<Opt
         .filter(|&v| v > 0)
         .ok_or_else(|| AppError::BadRequest(err_msg.into()))?;
     Ok(Some(parsed))
-}
-
-fn escape_ilike_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn is_valid_png_payload(bytes: &[u8]) -> bool {

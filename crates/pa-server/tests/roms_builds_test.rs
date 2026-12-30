@@ -133,14 +133,16 @@ impl TestHarness {
             .await
             .expect("seed builtin cores");
 
-        let mut cfg = ServerConfig::default();
-        cfg.database_url = db_url.clone();
-        cfg.asset_root = asset_root;
-        cfg.saves_dir = saves_dir;
-        cfg.cores_dir = cores_dir;
-        cfg.bios_dir = bios_dir;
-        cfg.max_upload_bytes = max_upload_bytes;
-        cfg.rate_limit_upload_per_min = 0; // disable rate limit unless explicitly tested
+        let cfg = ServerConfig {
+            database_url: db_url.clone(),
+            asset_root,
+            saves_dir,
+            cores_dir,
+            bios_dir,
+            max_upload_bytes,
+            rate_limit_upload_per_min: 0, // disable rate limit unless explicitly tested
+            ..Default::default()
+        };
 
         let blob_store: Arc<dyn BlobStore> = Arc::new(local_store);
         let state = AppState::new(cfg, pool, blob_store);
@@ -228,6 +230,7 @@ impl TestHarness {
         self.state.invalidate_settings_cache().await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_rom_form_with_conflict(
         &self,
         cookie: &str,
@@ -269,6 +272,7 @@ impl TestHarness {
             .expect("send upload request")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_rom_form(
         &self,
         cookie: &str,
@@ -2937,6 +2941,106 @@ async fn admin_takedown_force_delete_and_variant_split_room_host_authz() {
     assert!(
         !h.state.blob_store().key_exists(&save_key).await.unwrap(),
         "admin permanent delete should remove save state file"
+    );
+
+    // 6. Trash list exposes removedByAdminAt for admin-takedown games
+    let td2_res = h
+        .upload_rom_form(
+            &alice_cookie,
+            "takedown2.nes",
+            b"TD2_CONTENT".to_vec(),
+            "nes",
+            "Takedown Trash View",
+            true,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(td2_res.status(), StatusCode::OK);
+    let td2_id = td2_res.json::<Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let admin_td2 = h
+        .client
+        .delete(format!("{}/api/roms/{td2_id}", h.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_td2.status(), StatusCode::OK);
+    let trash_body: Value = h
+        .client
+        .get(format!("{}/api/roms/trash", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trash_item = trash_body["roms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(td2_id))
+        .expect("taken-down ROM visible in owner's trash");
+    assert!(
+        trash_item["removedByAdminAt"].is_string(),
+        "trash view must include removedByAdminAt: {trash_item}"
+    );
+
+    // 7. Soft-deleted save (status = 0) must NOT block owner permanent ROM delete
+    let soft_res = h
+        .upload_rom_form(
+            &alice_cookie,
+            "softsave.nes",
+            b"SOFT_SAVE_CONTENT".to_vec(),
+            "nes",
+            "Soft Save Delete Test",
+            false,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(soft_res.status(), StatusCode::OK);
+    let soft_json: Value = soft_res.json().await.unwrap();
+    let soft_rom_id = soft_json["id"].as_i64().unwrap();
+    let soft_build_id = soft_json["activeBuildId"].as_i64().unwrap();
+    let soft_save_key = format!("saves/{alice_id}/fp_soft/slot_0.state");
+    h.state
+        .blob_store()
+        .put_keyed_bytes(&soft_save_key, Bytes::from_static(b"TOMBSTONE"), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO save_states (user_id, rom_id, rom_build_id, build_fingerprint, core_artifact_fingerprint, content_manifest_sha256, slot, file_path, file_size, status)
+         VALUES ($1, $2, $3, $4, $5, $6, 0, $7, 9, 0)",
+    )
+    .bind(alice_id)
+    .bind(soft_rom_id)
+    .bind(soft_build_id)
+    .bind("4".repeat(64))
+    .bind("5".repeat(64))
+    .bind("6".repeat(64))
+    .bind(&soft_save_key)
+    .execute(h.pool())
+    .await
+    .unwrap();
+    let owner_perm_ok = h
+        .client
+        .delete(format!("{}/api/roms/{soft_rom_id}?permanent=1", h.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_perm_ok.status(), StatusCode::OK);
+    assert!(
+        !h.state
+            .blob_store()
+            .key_exists(&soft_save_key)
+            .await
+            .unwrap(),
+        "soft-deleted save tombstone file should be cleaned after permanent delete"
     );
 
     h.cleanup().await;

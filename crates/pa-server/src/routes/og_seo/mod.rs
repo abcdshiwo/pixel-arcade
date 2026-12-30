@@ -4,8 +4,6 @@ mod text;
 #[cfg(test)]
 mod tests;
 
-use std::net::Ipv6Addr;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -17,7 +15,6 @@ use axum::routing::get;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::StreamExt;
-use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use moka::future::Cache;
 use pa_core::canonical::sha256_hex;
@@ -26,7 +23,6 @@ use pa_core::policy::{PublicationInputs, is_manual_build_details, publication_mo
 use serde_json::Value;
 use sqlx::types::Json as SqlxJson;
 use tokio::sync::Semaphore;
-use url::Url;
 
 use crate::error::{AppError, AppResult};
 use crate::state::{AppState, AppStateInner, map_sqlx_error};
@@ -151,111 +147,6 @@ fn escape_xml(s: &str) -> String {
         }
     }
     out
-}
-
-fn is_valid_host_authority(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > 255 {
-        return false;
-    }
-    if raw.bytes().any(|b| {
-        b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'@' | b'/' | b'?' | b'#')
-    }) {
-        return false;
-    }
-    let Ok(authority) = Authority::from_str(raw) else {
-        return false;
-    };
-    let host = authority.host();
-    if host.is_empty() {
-        return false;
-    }
-    if let Some(ipv6_inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return ipv6_inner.parse::<Ipv6Addr>().is_ok();
-    }
-    if host.contains(':') || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
-}
-
-fn parse_public_origin_env(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let url = Url::parse(trimmed).ok()?;
-    let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (url.path() != "/" && !url.path().is_empty())
-    {
-        return None;
-    }
-    let host = url.host_str()?;
-    let mut origin = format!("{scheme}://{host}");
-    if let Some(port) = url.port() {
-        origin.push(':');
-        origin.push_str(&port.to_string());
-    }
-    Some(origin)
-}
-
-fn configured_public_origin() -> Option<String> {
-    std::env::var("PUBLIC_ORIGIN")
-        .ok()
-        .and_then(|v| parse_public_origin_env(&v))
-}
-
-/// Resolve canonical public origin from `PUBLIC_ORIGIN`, falling back only to a
-/// strictly validated `Host` header (never `X-Forwarded-Host`).
-///
-/// TODO(merge): replace this private helper with `fx-platform`'s shared
-/// `public_origin(&headers)` function when merging branches.
-fn public_origin(state: &AppState, headers: &HeaderMap) -> String {
-    if let Some(origin) = configured_public_origin() {
-        return origin;
-    }
-
-    let host_header = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| is_valid_host_authority(h));
-
-    if let Some(host) = host_header {
-        let proto = if state.config().trust_proxy_headers {
-            headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|raw| raw.split(',').next())
-                .map(str::trim)
-                .map(|p| {
-                    if p.eq_ignore_ascii_case("https") {
-                        "https"
-                    } else {
-                        "http"
-                    }
-                })
-                .unwrap_or("http")
-        } else {
-            "http"
-        };
-        return format!("{proto}://{host}");
-    }
-
-    format!("http://127.0.0.1:{}", state.config().port)
 }
 
 fn parse_canonical_positive_id(raw: &str) -> Option<i64> {
@@ -899,7 +790,7 @@ pub async fn render_spa_index_response(
     uri: &Uri,
     template_html: &str,
 ) -> Response {
-    let origin = public_origin(state, headers);
+    let origin = state.public_origin(headers);
     let (site_title, site_subtitle) = site_title_and_subtitle(state).await;
 
     let raw_path = uri.path();
@@ -1157,7 +1048,7 @@ fn inject_meta_into_html(template_html: &str, meta: &SpaPageMeta) -> String {
 // ============================================================================
 
 async fn robots_txt_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let origin = public_origin(&state, &headers);
+    let origin = state.public_origin(&headers);
     let body = format!(
         "User-agent: *\n\
          Allow: /\n\
@@ -1342,7 +1233,7 @@ async fn sitemap_xml_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let origin = public_origin(&state, &headers);
+    let origin = state.public_origin(&headers);
     let caches = caches_for(&state);
     // Do not include untrusted Host header in cache key when PUBLIC_ORIGIN is unset.
     let cache_key = "sitemap:root".to_string();
@@ -1371,7 +1262,7 @@ async fn sitemap_shard_xml_handler(
     let raw_page = file.strip_suffix(".xml").ok_or(AppError::NotFoundText)?;
     let page = parse_canonical_positive_id(raw_page).ok_or(AppError::NotFoundText)? as usize;
 
-    let origin = public_origin(&state, &headers);
+    let origin = state.public_origin(&headers);
     let caches = caches_for(&state);
     let cache_key = format!("sitemap:shard:{page}");
     let state_cl = state.clone();
@@ -1435,8 +1326,11 @@ async fn og_site_png_handler(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let (site_title, site_subtitle) = site_title_and_subtitle(&state).await;
-    let footer_text =
-        configured_public_origin().unwrap_or_else(|| "在线怀旧游戏厅 · PIXEL ARCADE".to_string());
+    let footer_text = state
+        .config()
+        .public_origin
+        .clone()
+        .unwrap_or_else(|| "在线怀旧游戏厅 · PIXEL ARCADE".to_string());
     // Cache key intentionally excludes origin and database_url.
     let cache_key = format!("site:{site_title}:{site_subtitle}");
     let caches = caches_for(&state);
@@ -1582,7 +1476,7 @@ async fn og_room_png_handler(
         .await?
         .ok_or(AppError::NotFoundText)?;
 
-    let origin = public_origin(&state, &headers);
+    let origin = state.public_origin(&headers);
     let (site_title, _) = site_title_and_subtitle(&state).await;
     let host_online = state.room_hub().is_host_online(&room.code);
     let online_count = state.room_hub().get_online_peer_count(&room.code);

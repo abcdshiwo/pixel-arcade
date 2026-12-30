@@ -521,6 +521,29 @@ pub fn is_valid_host_authority(host: &str) -> bool {
     if host_part.is_empty() {
         return false;
     }
+    if let Some(ipv6_inner) = host_part
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        if ipv6_inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+    } else {
+        if host_part.contains(':') || host_part.starts_with('.') || host_part.ends_with('.') {
+            return false;
+        }
+        let labels_ok = host_part.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !labels_ok {
+            return false;
+        }
+    }
     if let Some(port) = port_part
         && port.parse::<u16>().ok().is_none_or(|p| p == 0)
     {
@@ -817,8 +840,10 @@ mod tests {
         headers.insert("x-forwarded-host", HeaderValue::from_static("evil.example"));
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
 
-        let mut cfg = ServerConfig::default();
-        cfg.trust_proxy_headers = true;
+        let mut cfg = ServerConfig {
+            trust_proxy_headers: true,
+            ..Default::default()
+        };
         assert_eq!(cfg.public_origin(&headers), "https://play.example.com");
 
         cfg.trust_proxy_headers = false;

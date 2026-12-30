@@ -456,12 +456,12 @@ async fn static_caching_404_missing_assets_index_etag_and_favicon() {
             .contains("svg")
     );
 
-    // index.html -> 200, Cache-Control: no-cache, ETag, and 304 on If-None-Match
+    // index.html -> 200, Cache-Control: no-cache, must-revalidate, ETag, and 304 on If-None-Match
     let index = client.get(format!("{}/", h.base_url)).send().await.unwrap();
     assert_eq!(index.status(), StatusCode::OK);
     assert_eq!(
         index.headers().get(header::CACHE_CONTROL).unwrap(),
-        "no-cache"
+        "no-cache, must-revalidate"
     );
     let etag = index
         .headers()
@@ -482,10 +482,10 @@ async fn static_caching_404_missing_assets_index_etag_and_favicon() {
     assert_eq!(reval.headers().get(header::ETAG).unwrap(), etag.as_str());
     assert_eq!(
         reval.headers().get(header::CACHE_CONTROL).unwrap(),
-        "no-cache"
+        "no-cache, must-revalidate"
     );
 
-    // SPA route falls back to index.html with no-cache and ETag
+    // SPA route falls back to index.html with no-cache, must-revalidate and ETag
     let spa = client
         .get(format!("{}/rooms", h.base_url))
         .send()
@@ -494,7 +494,7 @@ async fn static_caching_404_missing_assets_index_etag_and_favicon() {
     assert_eq!(spa.status(), StatusCode::OK);
     assert_eq!(
         spa.headers().get(header::CACHE_CONTROL).unwrap(),
-        "no-cache"
+        "no-cache, must-revalidate"
     );
     assert!(spa.headers().contains_key(header::ETAG));
     assert!(h.web_dist_dir.join("index.html").exists());

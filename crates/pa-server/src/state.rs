@@ -171,6 +171,7 @@ impl AppState {
 
     pub fn notify_room_closed(&self, code: &str) {
         let key = code.to_ascii_uppercase();
+        self.room_hub().close_room(&key, "room-closed");
         if let Some((_, tx)) = self.inner.room_close_channels.remove(&key) {
             let _ = tx.send(());
         }
@@ -205,22 +206,24 @@ impl AppState {
         Ok(rows.into_iter().map(|(code,)| code).collect())
     }
 
-    /// Thin integration wrapper for disconnecting a user's live WebSocket connections and
-    /// optionally closing rooms they host.
-    ///
-    /// Once `fx-rooms` exposes `RoomHub::disconnect_user(user_id, code)` and
-    /// `RoomHub::close_room(code)`, delegate to them here. Until then, hosted room closures
-    /// are broadcast via `room_close_channels` (`notify_room_closed`).
+    /// Disconnects all live WebSocket connections belonging to `user_id` (both host and guest)
+    /// and, when `close_hosted_rooms` is true, closes every room listed in `closed_room_codes`
+    /// in `RoomHub` and notifies `room_close_channels`.
     pub fn kick_user_everywhere(
         &self,
         user_id: i64,
         close_hosted_rooms: bool,
         closed_room_codes: &[String],
     ) {
-        let _ = user_id;
+        let (code, reason) = if close_hosted_rooms {
+            (pa_netplay::close_code::ACCOUNT_DISABLED, "account-disabled")
+        } else {
+            (pa_netplay::close_code::FORBIDDEN, "session-invalidated")
+        };
+        self.room_hub().disconnect_user(user_id, code, reason);
         if close_hosted_rooms {
-            for code in closed_room_codes {
-                self.notify_room_closed(code);
+            for room_code in closed_room_codes {
+                self.notify_room_closed(room_code);
             }
         }
     }

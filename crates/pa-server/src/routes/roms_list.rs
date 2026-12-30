@@ -16,11 +16,10 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use crate::auth;
 use crate::error::AppResult;
+use crate::query::{escape_ilike_pattern, parse_pagination_lenient};
 use crate::routes::roms_builds::{OwnerView, STATUS_DELETED, STATUS_NORMAL, parse_positive_id};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
-const DEFAULT_PAGE_LIMIT: i64 = 60;
-const MAX_PAGE_LIMIT: i64 = 100;
 const MAX_IDS_PARAM: usize = 50;
 const MAX_SEARCH_TOKENS: usize = 8;
 const BACKFILL_BATCH_SIZE: i64 = 500;
@@ -96,6 +95,8 @@ pub struct RomCardView {
     pub created_at: DateTime<Utc>,
     #[serde(rename = "updatedAt")]
     pub updated_at: DateTime<Utc>,
+    #[serde(rename = "removedByAdminAt", skip_serializing_if = "Option::is_none")]
+    pub removed_by_admin_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +135,7 @@ struct RomCardRow {
     version_label: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    removed_by_admin_at: Option<DateTime<Utc>>,
     build_id: Option<i64>,
     build_static_status: Option<String>,
     build_details_json: Option<SqlxJson<Value>>,
@@ -248,6 +250,7 @@ impl RomCardRow {
             file_size: Some(self.file_size),
             created_at: self.created_at,
             updated_at: self.updated_at,
+            removed_by_admin_at: self.removed_by_admin_at,
         }
     }
 }
@@ -283,10 +286,7 @@ enum PublicSort {
 }
 
 fn parse_pagination(page: Option<i64>, limit: Option<i64>) -> (i64, i64, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
-    let offset = (page - 1).saturating_mul(limit);
-    (page, limit, offset)
+    parse_pagination_lenient(page, limit)
 }
 
 fn normalize_filter(raw: Option<&str>, ignore_all: bool) -> Option<String> {
@@ -333,20 +333,6 @@ fn parse_ids_param(raw: Option<&str>) -> Option<Vec<i64>> {
     Some(out)
 }
 
-pub(crate) fn escape_ilike_pattern(raw: &str) -> String {
-    let mut escaped = String::with_capacity(raw.len() + 4);
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
 fn split_search_tokens(raw: Option<&str>) -> Vec<String> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
@@ -383,6 +369,7 @@ fn push_card_select(qb: &mut QueryBuilder<'_, Postgres>, viewer_user_id: Option<
             r.version_label,
             r.created_at,
             r.updated_at,
+            r.removed_by_admin_at,
             rb.id AS build_id,
             rb.static_status AS build_static_status,
             rb.static_failure_details_json AS build_details_json,

@@ -27,21 +27,17 @@ use pa_netplay::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use url::Url;
 
 use crate::auth;
-use crate::cookie::extract_client_ip_with_hops;
 use crate::error::{AppError, AppResult};
+use crate::query::parse_pagination_lenient;
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
-const DEFAULT_PAGE: i64 = 1;
-const DEFAULT_LIMIT: i64 = 60;
-const MAX_LIMIT: i64 = 100;
 const MAX_OPEN_ROOMS_PER_USER: i64 = 10;
 const MAX_OPEN_ROOMS_PER_ADMIN: i64 = 50;
 const WS_MSG_RATE_PER_SEC: f64 = 20.0;
 const WS_MSG_BURST: u32 = 40;
-const ROOM_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const ROOM_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -202,102 +198,23 @@ where
     }
 }
 
-/// Validates the `Origin` header (when present) against `Host`, `PUBLIC_ORIGIN`,
-/// and `ALLOWED_ORIGINS` (comma-separated).
-fn check_origin(headers: &HeaderMap) -> RoomResult<()> {
+/// Validates the `Origin` header (when present) using the shared `ServerConfig::is_allowed_origin`.
+fn check_origin(state: &AppState, headers: &HeaderMap) -> RoomResult<()> {
     let Some(origin_hdr) = headers.get(header::ORIGIN) else {
         return Ok(());
     };
-    let origin_str = origin_hdr
-        .to_str()
-        .map_err(|_| RoomApiError::coded(StatusCode::FORBIDDEN, "bad_origin", "请求来源不受信任"))?
-        .trim();
-    if origin_str.is_empty() || origin_str == "null" {
-        return Err(RoomApiError::coded(
-            StatusCode::FORBIDDEN,
-            "bad_origin",
-            "请求来源不受信任",
-        ));
-    }
-    let origin_url = Url::parse(origin_str).map_err(|_| {
+    let origin_str = origin_hdr.to_str().map_err(|_| {
         RoomApiError::coded(StatusCode::FORBIDDEN, "bad_origin", "请求来源不受信任")
     })?;
-    let scheme = origin_url.scheme();
-    if !matches!(scheme, "http" | "https") {
-        return Err(RoomApiError::coded(
-            StatusCode::FORBIDDEN,
-            "bad_origin",
-            "请求来源不受信任",
-        ));
-    }
-    let Some(origin_host) = origin_url.host_str() else {
-        return Err(RoomApiError::coded(
-            StatusCode::FORBIDDEN,
-            "bad_origin",
-            "请求来源不受信任",
-        ));
-    };
-    let origin_port = origin_url.port_or_known_default();
-    let origin_normalized = format_normalized_origin(scheme, origin_host, origin_url.port());
-
-    // 1. Compare with Host header
-    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let host_trimmed = host_val.trim();
-        let probe = format!("{scheme}://{host_trimmed}");
-        if let Ok(host_url) = Url::parse(&probe)
-            && host_url
-                .host_str()
-                .is_some_and(|h| h.eq_ignore_ascii_case(origin_host))
-            && host_url.port_or_known_default() == origin_port
-        {
-            return Ok(());
-        }
-    }
-
-    // 2. Compare with PUBLIC_ORIGIN
-    if let Ok(public_origin) = std::env::var("PUBLIC_ORIGIN")
-        && origin_matches_env_entry(&origin_normalized, &public_origin)
-    {
+    let host_str = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if state.config().is_allowed_origin(origin_str, host_str) {
         return Ok(());
     }
-
-    // 3. Compare with ALLOWED_ORIGINS (comma-separated)
-    if let Ok(allowed) = std::env::var("ALLOWED_ORIGINS") {
-        for candidate in allowed.split(',') {
-            if origin_matches_env_entry(&origin_normalized, candidate) {
-                return Ok(());
-            }
-        }
-    }
-
     Err(RoomApiError::coded(
         StatusCode::FORBIDDEN,
         "bad_origin",
         "请求来源不受信任",
     ))
-}
-
-fn format_normalized_origin(scheme: &str, host: &str, explicit_port: Option<u16>) -> String {
-    let host_lc = host.to_ascii_lowercase();
-    match (scheme, explicit_port) {
-        ("http", Some(80)) | ("https", Some(443)) | (_, None) => format!("{scheme}://{host_lc}"),
-        (_, Some(p)) => format!("{scheme}://{host_lc}:{p}"),
-    }
-}
-
-fn origin_matches_env_entry(origin_normalized: &str, raw_entry: &str) -> bool {
-    let trimmed = raw_entry.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Ok(parsed) = Url::parse(trimmed) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let normalized = format_normalized_origin(parsed.scheme(), host, parsed.port());
-    normalized == origin_normalized
 }
 
 async fn is_netplay_enabled(state: &AppState) -> RoomResult<bool> {
@@ -410,21 +327,7 @@ pub async fn admin_force_close_room(
     Ok(res.rows_affected() > 0)
 }
 
-/// Background sweeper task that periodically closes host-offline rooms and prunes expired state.
-pub fn spawn_room_maintenance_task(state: AppState) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(ROOM_SWEEP_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip immediate tick right after startup.
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if let Err(err) = close_host_offline_rooms(&state).await {
-                tracing::warn!(error = %err, "room maintenance sweep failed");
-            }
-        }
-    })
-}
+/// Background sweeper task is now registered on `MaintenanceScheduler` in `lib.rs`.
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct RomForRoomRow {
@@ -749,10 +652,7 @@ struct RoomListQuery {
 }
 
 fn normalize_pagination(q: &RoomListQuery) -> (i64, i64, i64) {
-    let page = q.page.unwrap_or(DEFAULT_PAGE).max(1);
-    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let offset = (page - 1).saturating_mul(limit);
-    (page, limit, offset)
+    parse_pagination_lenient(q.page, q.limit)
 }
 
 #[derive(Debug, Serialize)]
@@ -977,7 +877,7 @@ async fn quick_match_room(
     headers: HeaderMap,
     body: Bytes,
 ) -> RoomResult<Json<QuickMatchResponse>> {
-    check_origin(&headers)?;
+    check_origin(&state, &headers)?;
     let me = auth::optional_user(&state, &headers).await?;
 
     let is_admin = me.as_ref().is_some_and(|u| u.role == "admin");
@@ -1145,7 +1045,7 @@ async fn create_room(
     headers: HeaderMap,
     body: Bytes,
 ) -> RoomResult<Json<RoomResponse>> {
-    check_origin(&headers)?;
+    check_origin(&state, &headers)?;
     let me = auth::require_user(&state, &headers).await?;
 
     if me.role != "admin" && !is_netplay_enabled(&state).await? {
@@ -1335,7 +1235,7 @@ async fn join_room(
     headers: HeaderMap,
     body: Bytes,
 ) -> RoomResult<Json<JoinRoomResponse>> {
-    check_origin(&headers)?;
+    check_origin(&state, &headers)?;
     let code = raw_code.to_ascii_uppercase();
 
     let me = auth::optional_user(&state, &headers).await?;
@@ -1397,12 +1297,7 @@ async fn join_room(
     if let Some(hash) = &row.password_hash
         && !is_host_or_admin
     {
-        let client_ip = extract_client_ip_with_hops(
-            &headers,
-            peer_ip,
-            state.config().trust_proxy_headers,
-            state.config().trusted_proxy_hops,
-        );
+        let client_ip = state.client_ip(&headers, peer_ip);
         if let Err(retry_after_secs) = state.inner.auth_limiter.check(&client_ip) {
             return Err(RoomApiError::rate_limited(
                 retry_after_secs,
@@ -1526,7 +1421,7 @@ async fn update_room(
     headers: HeaderMap,
     body: Bytes,
 ) -> RoomResult<Json<RoomResponse>> {
-    check_origin(&headers)?;
+    check_origin(&state, &headers)?;
     let me = auth::require_user(&state, &headers).await?;
     let code = raw_code.to_ascii_uppercase();
 
@@ -1668,7 +1563,7 @@ async fn close_room(
     Path(raw_code): Path<String>,
     headers: HeaderMap,
 ) -> RoomResult<Json<Value>> {
-    check_origin(&headers)?;
+    check_origin(&state, &headers)?;
     let me = auth::require_user(&state, &headers).await?;
     let code = raw_code.to_ascii_uppercase();
 
@@ -1724,7 +1619,7 @@ async fn room_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> RoomResult<Response> {
-    check_origin(&headers)?;
+    check_origin(&state, &headers)?;
     let code = raw_code.to_ascii_uppercase();
     let me = auth::optional_user(&state, &headers).await?;
 

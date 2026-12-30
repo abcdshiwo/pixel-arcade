@@ -1140,7 +1140,26 @@ async fn settings_and_session_cache_singleflight_and_admin_stats_cache() {
     assert_eq!(stats1["disabledUserCount"], 0);
     assert_eq!(stats1["onlineRoomCount"], 0);
 
-    h.state.room_hub().ensure_room("LIVE99", 1, true);
+    h.state
+        .room_hub()
+        .add_peer(
+            "LIVE99",
+            pa_netplay::AddPeerOptions {
+                host_user_id: 1,
+                allow_play: true,
+                config_updated_at: None,
+                user: Some(pa_netplay::PeerUser {
+                    id: 1,
+                    username: "admin".to_string(),
+                }),
+                is_admin: true,
+                guest_id: None,
+                client_id: Some("tab-live".into()),
+                reserve_token: None,
+                ice_servers: Vec::new(),
+            },
+        )
+        .expect("add live host peer");
     let stats2: Value = admin
         .get(format!("{}/api/admin/stats", h.base_url))
         .send()
@@ -1150,6 +1169,64 @@ async fn settings_and_session_cache_singleflight_and_admin_stats_cache() {
         .await
         .unwrap();
     assert_eq!(stats2["onlineRoomCount"], 1);
+
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn kick_user_everywhere_disconnects_guest_peer_with_4010() {
+    let h = TestHarness::spawn_with_config(|_| {}).await;
+    let (_host_id, mut _host_ch) = h
+        .state
+        .room_hub()
+        .add_peer(
+            "ROOM42",
+            pa_netplay::AddPeerOptions {
+                host_user_id: 100,
+                allow_play: true,
+                config_updated_at: None,
+                user: Some(pa_netplay::PeerUser {
+                    id: 100,
+                    username: "host_u".to_string(),
+                }),
+                is_admin: false,
+                guest_id: None,
+                client_id: Some("h1".into()),
+                reserve_token: None,
+                ice_servers: Vec::new(),
+            },
+        )
+        .expect("add host peer");
+    let (_guest_id, mut guest_ch) = h
+        .state
+        .room_hub()
+        .add_peer(
+            "ROOM42",
+            pa_netplay::AddPeerOptions {
+                host_user_id: 100,
+                allow_play: true,
+                config_updated_at: None,
+                user: Some(pa_netplay::PeerUser {
+                    id: 200,
+                    username: "banned_guest".to_string(),
+                }),
+                is_admin: false,
+                guest_id: None,
+                client_id: Some("g1".into()),
+                reserve_token: None,
+                ice_servers: Vec::new(),
+            },
+        )
+        .expect("add guest peer");
+
+    h.state.kick_user_everywhere(200, true, &[]);
+
+    let close = guest_ch
+        .close_rx
+        .try_recv()
+        .expect("guest peer must receive CloseNotice");
+    assert_eq!(close.code, pa_netplay::close_code::ACCOUNT_DISABLED);
+    assert_eq!(h.state.room_hub().get_online_peer_count("ROOM42"), 1);
 
     h.cleanup().await;
 }

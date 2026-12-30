@@ -23,6 +23,7 @@ use crate::cookie::{
     format_set_session_cookie, should_use_secure_cookie_with_hops,
 };
 use crate::error::{AppError, AppResult};
+use crate::query::{escape_ilike_pattern, parse_pagination_lenient};
 use crate::state::{AppState, AuthenticatedUser, map_sqlx_error};
 
 const WRITABLE_SETTINGS_KEYS: &[&str] = &[
@@ -54,9 +55,6 @@ const RESERVED_USERNAMES: &[&str] = &[
 
 const ONE_TIME_PW_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 const ONE_TIME_PW_LEN: usize = 16;
-
-const DEFAULT_PAGE_LIMIT: i64 = 60;
-const MAX_PAGE_LIMIT: i64 = 100;
 
 #[derive(Debug, Clone, Copy)]
 struct RequestMeta {
@@ -252,25 +250,8 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "23505")
 }
 
-fn escape_ilike_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn normalize_pagination(page: Option<i64>, limit: Option<i64>) -> (i64, i64, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
-    let offset = (page - 1).saturating_mul(limit);
-    (page, limit, offset)
+    parse_pagination_lenient(page, limit)
 }
 
 fn json_response_with_cookie(payload: Value, cookie_header: &str) -> AppResult<Response> {
