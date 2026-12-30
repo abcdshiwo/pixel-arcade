@@ -377,19 +377,21 @@ test('room Player boots only the room locked build and disables version switchin
 })
 
 test('save state client and Player scope cloud and local saves to the immutable build', async () => {
-  const [player, client] = await Promise.all([
+  const [player, playerSaves, saveSlots, client] = await Promise.all([
     readFile(new URL('../../src/views/Player.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../../src/composables/usePlayerSaves.js', import.meta.url), 'utf8'),
+    readFile(new URL('../../src/composables/useSaveSlots.js', import.meta.url), 'utf8'),
     readFile(new URL('../../src/api/client.js', import.meta.url), 'utf8'),
   ])
 
   assert.match(client, /saveLoad:\s*\(romId, buildId, slot = 0/)
   assert.match(client, /buildQuery\(\{\s*buildId,\s*slot/)
   assert.match(client, /saveUpload:\s*\(romId, buildId, blob, slot = 0/)
-  assert.match(player, /state:\$\{build\.id\}:\$\{build\.core\.artifactFingerprint\}:\$\{build\.contentManifestSha256\}/)
-  assert.match(player, /function legacySaveKey\(\)[\s\S]*state:\$\{platformInfo\.value\.core\}:\$\{romMeta\.value\.id\}/)
-  assert.match(player, /legacySaveDecisionKey/)
-  assert.match(player, /dialog\.confirm/)
-  assert.doesNotMatch(player, /window\.confirm/)
+  assert.match(player, /usePlayerSaves/)
+  assert.match(saveSlots, /normalizeUserId\(identity\.userId\)/)
+  assert.match(saveSlots, /findLegacyUnscopedSaves/)
+  assert.match(playerSaves, /dialog\.confirm/)
+  assert.doesNotMatch(playerSaves, /window\.confirm/)
 })
 
 test('arcade CRT preference controls both local canvas and guest video without rebooting', async () => {
