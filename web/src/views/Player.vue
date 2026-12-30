@@ -187,6 +187,36 @@
           :show-fast-forward-hint="!isRoomMode"
           @close="dismissKeymapHint"
         />
+
+        <Transition name="hint">
+          <div
+            v-if="resumePrompt && booted && !fatalError"
+            class="resume-banner"
+            role="status"
+            data-testid="resume-progress-banner"
+            @click.stop
+          >
+            <span class="resume-banner-text">
+              发现上次进度（{{ resumePrompt.label }} · {{ fmtTime(resumePrompt.updatedAt) }}）
+            </span>
+            <button
+              type="button"
+              class="resume-banner-btn resume-banner-primary"
+              data-testid="resume-progress-btn"
+              @click="onResumeLastProgress"
+            >
+              继续上次进度
+            </button>
+            <button
+              type="button"
+              class="resume-banner-btn"
+              data-testid="resume-dismiss-btn"
+              @click="dismissResumePrompt"
+            >
+              忽略
+            </button>
+          </div>
+        </Transition>
       </div>
     </div>
 
@@ -236,6 +266,16 @@
       :active-manual-slot="saveManager.activeManualSlot.value"
       :auto-save-on-exit="saveManager.autoSaveOnExit.value"
       :busy-slot="busySaveSlot"
+      :loading="saveManager.loading.value"
+      :load-error="saveManager.loadError.value"
+      :conflicts="saveManager.conflicts.value"
+      :pending-count="saveManager.pendingCount.value"
+      :syncing-pending="saveManager.syncingPending.value"
+      :sram-guard="saveManager.sramGuard.value"
+      :other-version-saves="saveManager.otherVersionSaves.value"
+      :other-saves-loading="saveManager.otherSavesLoading.value"
+      :other-saves-error="saveManager.otherSavesError.value"
+      :is-authenticated="Boolean(isAuthed)"
       @close="showSaves = false; refocusEmulatorCanvas()"
       @select-slot="(s) => saveManager.setActiveManualSlot(s)"
       @save-slot="onSaveToSlot"
@@ -244,6 +284,14 @@
       @export-slot="onExportSlot"
       @import-file="onImportSlotFile"
       @update:auto-save-on-exit="(v) => saveManager.setAutoSaveOnExit(v)"
+      @retry="saveManager.refreshSlots()"
+      @sync-pending="onSyncPendingSlots"
+      @resolve-conflict="onResolveConflict"
+      @accept-sram-overwrite="onAcceptSramOverwrite"
+      @reject-sram-overwrite="onRejectSramOverwrite"
+      @refresh-other-saves="saveManager.loadOtherVersionSaves()"
+      @export-other-save="onExportOtherSave"
+      @delete-other-save="onDeleteOtherSave"
     />
 
     <ControlPopover
@@ -310,7 +358,8 @@ import { getPlatformInfo } from '../data/config.js'
 import { getArcadeTitle } from '../utils/arcadeTitles.js'
 import { isEditableEventTarget } from '../utils/editableTarget.js'
 import { resolvePlayerHotkey } from '../utils/playerHotkeys.js'
-import { useSaveSlots, slotLabel } from '../composables/useSaveSlots.js'
+import { usePlayerSaves } from '../composables/usePlayerSaves.js'
+import { fmtTime } from '../utils/format.js'
 import {
   createArtifactGenerationGuard,
   resolveBuildArtifacts,
@@ -371,7 +420,6 @@ const showRoom = ref(false)
 const showSaves = ref(false)
 const showControls = ref(false)
 const showKeymapHint = ref(false)
-const busySaveSlot = ref(null)
 const applyingInput = ref(false)
 const settingCover = ref(false)
 const toastText = ref('')
@@ -707,26 +755,48 @@ const emulatorPaused = computed(() => Boolean(portalRef.value?.isPaused))
 const emulatorFastForward = computed(() => Boolean(portalRef.value?.isFastForward))
 const effectiveMuted = computed(() => (isGuestMode.value ? isMuted.value : audioMuted.value))
 
-const saveManager = useSaveSlots({
-  getIdentity: () => {
-    const build = romMeta.value?.activeBuild
-    if (
-      !romMeta.value?.id ||
-      !build?.id ||
-      !build?.core?.artifactFingerprint ||
-      !build?.contentManifestSha256
-    ) {
-      return null
-    }
-    return {
-      romId: romMeta.value.id,
-      buildId: build.id,
-      coreArtifactFingerprint: build.core.artifactFingerprint,
-      contentManifestSha256: build.contentManifestSha256,
-    }
-  },
-  isAuthenticated: () => Boolean(isAuthed?.value),
+const playerSaves = usePlayerSaves({
+  romMeta,
+  authUser,
+  isAuthed,
+  isRoomMode,
+  isGuestMode,
+  canUseSaves,
+  booted,
+  applyingInput,
+  portalRef,
+  showSaves,
+  settings,
+  refocusEmulatorCanvas,
+  showInlineToast: showToast,
 })
+const {
+  saveManager,
+  busySaveSlot,
+  resumePrompt,
+  syncDirtySram,
+  captureCurrentStateBundle,
+  dismissResumePrompt,
+  checkResumePromptOnBoot,
+  onResumeLastProgress,
+  offerLegacySaveImport,
+  onSaveToSlot,
+  onLoadFromSlot,
+  onQuickLoad,
+  onDeleteSlot,
+  onExportSlot,
+  onImportSlotFile,
+  onResolveConflict,
+  onSyncPendingSlots,
+  onAcceptSramOverwrite,
+  onRejectSramOverwrite,
+  onExportOtherSave,
+  onDeleteOtherSave,
+  flushProgressBeforeExit,
+  onVisibilityHidden: onSavesVisibilityHidden,
+  onPageHide: onSavesPageHide,
+  resetForRomChange: resetSavesForRomChange,
+} = playerSaves
 const emulatorReady = computed(() => (
   !!rom.value
   && biosReady.value
@@ -863,6 +933,7 @@ function onBooted() {
   if (slowTimer) { clearTimeout(slowTimer); slowTimer = null }
   if (romMeta.value?.id) recordRecentPlay(romMeta.value.id)
   maybeShowFirstTimeKeymapHint()
+  checkResumePromptOnBoot()
   drainPendingGuestInvites()
 }
 
@@ -1155,46 +1226,12 @@ async function switchVersion(v) {
   versionMenuOpen.value = false
   if (isRoomMode.value) return
   if (!v || v.id === romMeta.value?.id) return
+  exiting = true
   await flushProgressBeforeExit()
   router.push(`/play/${v.id}`)
 }
 
-// -- Save states (cloud if authed + rom in DB, else localStorage) --
-const localKey = computed(() => {
-  const build = romMeta.value?.activeBuild
-  if (!build?.id || !build?.core?.artifactFingerprint || !build?.contentManifestSha256) return null
-  return `state:${build.id}:${build.core.artifactFingerprint}:${build.contentManifestSha256}`
-})
-
-function legacySaveKey() {
-  return romMeta.value ? `state:${platformInfo.value.core}:${romMeta.value.id}` : null
-}
-
-function legacySaveDecisionKey(key) {
-  return key ? `state:legacy-reviewed:${key}` : null
-}
-
-function offerLegacySaveImport() {
-  if (isRoomMode.value || typeof window === 'undefined') return
-  const oldKey = legacySaveKey()
-  const decisionKey = legacySaveDecisionKey(oldKey)
-  const destinationKey = localKey.value
-  if (!oldKey || !decisionKey || !destinationKey) return
-  try {
-    if (typeof localStorage === 'undefined' || typeof localStorage?.getItem !== 'function') return
-    const legacyState = localStorage.getItem(oldKey)
-    if (!legacyState || localStorage.getItem(decisionKey)) return
-    const shouldImport = window.confirm('发现旧版未归属存档。是否手动导入到当前精确游戏版本？请确认它确实属于这个版本。')
-    if (typeof localStorage?.setItem === 'function') {
-      localStorage.setItem(decisionKey, shouldImport ? 'imported' : 'dismissed')
-      if (!shouldImport) return
-      localStorage.setItem(destinationKey, legacyState)
-    } else if (!shouldImport) {
-      return
-    }
-    showToast('旧存档已导入，未自动读档')
-  } catch {}
-}
+// -- Save states (delegated to usePlayerSaves composable) --
 
 function refocusEmulatorCanvas() {
   const overlayStillOpen = Boolean(
@@ -1221,19 +1258,9 @@ function onBackgroundClick() {
   refocusEmulatorCanvas()
 }
 
-async function syncDirtySram() {
-  if (!booted.value || isGuestMode.value || applyingInput.value) return false
-  const bytes = portalRef.value?.extractSram?.()
-  if (!bytes) return false
-  return saveManager.syncSramIfChanged(bytes)
-}
-
 function toggleSaveDrawer() {
-  if (!canUseSaves.value) return showToast('客人模式不支持存档')
   showControls.value = false
-  showSaves.value = !showSaves.value
-  if (showSaves.value) saveManager.refreshSlots()
-  else refocusEmulatorCanvas()
+  playerSaves.toggleSaveDrawer()
 }
 
 function toggleControlsMenu() {
@@ -1288,127 +1315,6 @@ async function onSetCurrentFrameAsCover() {
     showToast(err?.message || '设置封面失败')
   } finally {
     settingCover.value = false
-    refocusEmulatorCanvas()
-  }
-}
-
-async function captureCurrentStateBundle() {
-  if (typeof portalRef.value?.saveStateBundle === 'function') {
-    return portalRef.value.saveStateBundle()
-  }
-  const state = await portalRef.value?.saveState?.()
-  return state ? { state, thumbnail: null } : null
-}
-
-async function onSaveToSlot(slot = saveManager.activeManualSlot.value) {
-  if (!canUseSaves.value) return showToast('客人模式不支持存档')
-  if (!booted.value || applyingInput.value) return showToast('游戏尚未就绪')
-  if (busySaveSlot.value !== null) return
-  busySaveSlot.value = slot
-  try {
-    await syncDirtySram().catch(() => {})
-    const bundle = await captureCurrentStateBundle()
-    if (!bundle?.state) return showToast('存档失败')
-    const { source } = await saveManager.saveToSlot(slot, bundle)
-    showToast(`已存入${slotLabel(slot)}（${source === 'cloud' ? '云端' : '本地'}）`)
-  } catch (err) {
-    console.warn('[saves] save failed', err)
-    showToast(err?.message || '存档失败')
-  } finally {
-    busySaveSlot.value = null
-    refocusEmulatorCanvas()
-  }
-}
-
-async function onLoadFromSlot(slot) {
-  if (!canUseSaves.value) return showToast('客人模式不支持读档')
-  if (!booted.value || applyingInput.value) return showToast('游戏尚未就绪')
-  if (busySaveSlot.value !== null) return
-  busySaveSlot.value = slot
-  try {
-    const loaded = await saveManager.loadFromSlot(slot)
-    if (!loaded?.blob) return showToast('该槽位无存档')
-    await portalRef.value?.loadState?.(loaded.blob)
-    showToast(`已读取${slotLabel(slot)}（${loaded.source === 'cloud' ? '云端' : '本地'}）`)
-  } catch (err) {
-    console.warn('[saves] load failed', err)
-    showToast(err?.message || '读档失败')
-  } finally {
-    busySaveSlot.value = null
-    refocusEmulatorCanvas()
-  }
-}
-
-async function onQuickLoad() {
-  if (!canUseSaves.value) return showToast('客人模式不支持读档')
-  if (!romMeta.value || !booted.value || applyingInput.value || busySaveSlot.value !== null) return
-  busySaveSlot.value = -99
-  try {
-    const loaded = await saveManager.quickLoadLatest()
-    if (!loaded?.blob) return showToast('无存档')
-    await portalRef.value?.loadState?.(loaded.blob)
-    showToast(`已读取${slotLabel(loaded.slot)}（${loaded.source === 'cloud' ? '云端' : '本地'}）`)
-  } catch (err) {
-    console.warn('[saves] quick load failed', err)
-    showToast('读档失败')
-  } finally {
-    busySaveSlot.value = null
-    refocusEmulatorCanvas()
-  }
-}
-
-async function onDeleteSlot(slot) {
-  if (!canUseSaves.value || busySaveSlot.value !== null) return
-  busySaveSlot.value = slot
-  try {
-    await saveManager.deleteSlot(slot)
-    showToast(`已删除${slotLabel(slot)}`)
-  } catch (err) {
-    showToast(err?.message || '删除存档失败')
-  } finally {
-    busySaveSlot.value = null
-    refocusEmulatorCanvas()
-  }
-}
-
-async function onExportSlot(slot) {
-  if (!canUseSaves.value || busySaveSlot.value !== null) return
-  busySaveSlot.value = slot
-  try {
-    const loaded = await saveManager.loadFromSlot(slot)
-    if (!loaded?.blob) return showToast('该槽位无存档')
-    const url = URL.createObjectURL(loaded.blob)
-    const link = document.createElement('a')
-    const setName = romMeta.value?.setNameNormalized || romMeta.value?.id || 'rom'
-    const buildId = romMeta.value?.activeBuild?.id || 'build'
-    link.href = url
-    link.download = `${setName}-b${buildId}-slot${slot}.state`
-    document.body.append(link)
-    link.click()
-    link.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
-    showToast(`已导出${slotLabel(slot)}`)
-  } catch (err) {
-    showToast(err?.message || '导出失败')
-  } finally {
-    busySaveSlot.value = null
-    refocusEmulatorCanvas()
-  }
-}
-
-async function onImportSlotFile({ slot, file }) {
-  if (!canUseSaves.value || !file || busySaveSlot.value !== null || applyingInput.value) return
-  busySaveSlot.value = slot
-  try {
-    const imported = await saveManager.importSlotFile(slot, file)
-    if (booted.value && imported?.blob) {
-      await portalRef.value?.loadState?.(imported.blob)
-    }
-    showToast(`已导入并加载至${slotLabel(imported.slot)}`)
-  } catch (err) {
-    showToast(err?.message || '导入存档失败')
-  } finally {
-    busySaveSlot.value = null
     refocusEmulatorCanvas()
   }
 }
@@ -1507,23 +1413,6 @@ async function onHotApplyInput() {
   }
 }
 
-async function flushProgressBeforeExit() {
-  if (!booted.value || isGuestMode.value || applyingInput.value) return
-  const task = (async () => {
-    await syncDirtySram().catch(() => {})
-    if (canUseSaves.value && saveManager.autoSaveOnExit.value) {
-      const bundle = await captureCurrentStateBundle().catch(() => null)
-      if (bundle?.state) {
-        await saveManager.saveToSlot(0, bundle).catch(() => {})
-      }
-    }
-  })()
-  await Promise.race([
-    task,
-    new Promise((resolve) => setTimeout(resolve, 1500)),
-  ])
-}
-
 // -- Navigation / misc --
 async function goBack() {
   if (exiting) return
@@ -1551,9 +1440,14 @@ async function onFullscreen() {
   if (player?.requestFullscreen) await player.requestFullscreen()
   else if (player?.webkitRequestFullscreen) player.webkitRequestFullscreen()
 }
+let toastTimer = null
 function showToast(text) {
   toastText.value = text
-  setTimeout(() => { toastText.value = '' }, 1600)
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toastText.value = ''
+    toastTimer = null
+  }, 2200)
 }
 
 function onKeyDown(e) {
@@ -1607,7 +1501,7 @@ function onKeyDown(e) {
       ]
 
   const hk = resolvePlayerHotkey(e, {
-    inputModalOpen: showInput.value || showShareCard.value,
+    inputModalOpen: showInput.value || showShareCard.value || showSaves.value,
     isRoomMode: isRoomMode.value,
     isGuestMode: Boolean(isGuestMode.value),
     canSave: canUseSaves.value,
@@ -1617,7 +1511,7 @@ function onKeyDown(e) {
   if (!hk) return
   if (hk.preventDefault) e.preventDefault()
 
-  if (hk.action === 'quick-save') onSaveToSlot(saveManager.activeManualSlot.value)
+  if (hk.action === 'quick-save') onSaveToSlot(saveManager.activeManualSlot.value, { confirmOverwrite: false })
   else if (hk.action === 'quick-load') onQuickLoad()
   else if (hk.action === 'toggle-save-drawer') toggleSaveDrawer()
   else if (hk.action === 'toggle-mute') onToggleMute()
@@ -1649,7 +1543,7 @@ function onKeyUp(e) {
 function onVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
     portalRef.value?.setFastForward?.(false)
-    syncDirtySram().catch(() => {})
+    onSavesVisibilityHidden()
   }
 }
 
@@ -1658,8 +1552,7 @@ function onWindowBlur() {
 }
 
 function onPageHide() {
-  const bytes = portalRef.value?.extractSram?.()
-  if (bytes) saveManager.syncSramIfChanged(bytes).catch(() => {})
+  onSavesPageHide()
 }
 
 // Fires when the remote video element actually has decoded frames on screen
@@ -2145,8 +2038,8 @@ useGamepads({
 // from the top-bar switcher — same component, same view, new rom id).
 watch(() => props.id, (now, prev) => {
   if (!prev || now === prev) return
-  const sramBytes = portalRef.value?.extractSram?.()
-  if (sramBytes) saveManager.syncSramIfChanged(sramBytes).catch(() => {})
+  onSavesPageHide()
+  resetSavesForRomChange()
   lastRecordedGuestRecentRomId = null
   releaseHeldNetplayP2Buttons()
   releaseMappedPulses()
@@ -2236,6 +2129,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('keyup', guestKeyHandler, true)
   if (sramSyncTimer) { clearInterval(sramSyncTimer); sramSyncTimer = null }
   if (slowTimer) { clearTimeout(slowTimer); slowTimer = null }
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
   clearAllGuestReconnects()
   disposeHostCaptureStream()
   try { rtc?.close() } catch {}
@@ -2703,6 +2597,59 @@ onBeforeUnmount(() => {
     border: 1px solid rgba(255,255,255,0.08);
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
     overflow: hidden;
+  }
+}
+
+.resume-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(129, 140, 248, 0.55);
+  color: #f8fafc;
+  font-size: 13px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.resume-banner-text {
+  line-height: 1.4;
+}
+.resume-banner-btn {
+  min-height: 36px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.resume-banner-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+.resume-banner-primary {
+  background: #4f46e5;
+  border-color: #6366f1;
+  color: #ffffff;
+}
+.resume-banner-primary:hover {
+  background: #4338ca;
+}
+@media (max-width: 768px), (pointer: coarse) {
+  .resume-banner-btn {
+    min-height: 44px;
+    min-width: 44px;
   }
 }
 </style>

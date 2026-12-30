@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createSaveSlotsManager } from '../../src/composables/useSaveSlots.js'
+import {
+  createSaveSlotsManager,
+  isValidPngBytes,
+  validateStateBytes,
+  SRAM_SLOT,
+} from '../../src/composables/useSaveSlots.js'
 
-const SAMPLE_PNG = new Blob(
-  [
-    Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-      'base64',
-    ),
-  ],
-  { type: 'image/png' },
+const SAMPLE_PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
 )
+const SAMPLE_PNG = new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' })
+
+function makeValidRzipState(tag = 'STATE') {
+  const header = Buffer.from('#RZIPv1#\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00')
+  const payload = Buffer.from(`:${tag}:` + '\x00'.repeat(32))
+  return new Blob([Buffer.concat([header, payload])])
+}
 
 function createMockStorage() {
   const map = new Map()
@@ -22,8 +29,67 @@ function createMockStorage() {
   }
 }
 
-function makeBuildIdentity() {
+function createMockIdb({ failPutError = null } = {}) {
+  const store = new Map()
   return {
+    _store: store,
+    open() {
+      const req = {
+        result: {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          transaction(_name, mode) {
+            const tx = {
+              error: null,
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get(key) {
+                    const r = { result: undefined, onsuccess: null, onerror: null }
+                    queueMicrotask(() => {
+                      r.result = store.get(key) ?? undefined
+                      r.onsuccess?.()
+                    })
+                    return r
+                  },
+                  put(record) {
+                    queueMicrotask(() => {
+                      if (failPutError && mode === 'readwrite') {
+                        tx.error = failPutError
+                        tx.onerror?.({ target: tx })
+                        return
+                      }
+                      store.set(record.key, record)
+                      tx.oncomplete?.()
+                    })
+                  },
+                  delete(key) {
+                    queueMicrotask(() => {
+                      store.delete(key)
+                      tx.oncomplete?.()
+                    })
+                  },
+                }
+              },
+            }
+            return tx
+          },
+        },
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+      }
+      queueMicrotask(() => req.onsuccess?.())
+      return req
+    },
+  }
+}
+
+function makeBuildIdentity(userId = 10) {
+  return {
+    userId,
     romId: 7,
     buildId: 41,
     coreArtifactFingerprint: 'core-fp-41',
@@ -31,65 +97,149 @@ function makeBuildIdentity() {
   }
 }
 
-test('authenticated mode manages cloud slots 0..5, thumbnails, activeManualSlot, and quickLoadLatest', async () => {
-  const cloudRows = new Map()
-  const cloudBlobs = new Map()
-  const cloudThumbs = new Map()
-  let clock = 1_700_000_000_000
+function makeConflictError(current) {
+  const err = new Error('云端已有更新版本，请选择要保留哪一份')
+  err.status = 409
+  err.code = 'save_conflict'
+  err.data = { code: 'save_conflict', current }
+  return err
+}
 
-  const mockApi = {
-    async saveSlots(romId, buildId) {
-      const slots = [...cloudRows.values()]
-        .filter((r) => r.slot >= 0)
-        .sort((a, b) => a.slot - b.slot)
-        .map((r) => ({
-          ...r,
-          hasThumbnail: cloudThumbs.has(r.slot),
-          thumbnailUrl: cloudThumbs.has(r.slot)
-            ? `/api/saves/${romId}/thumbnail?buildId=${buildId}&slot=${r.slot}&v=${r.updatedAt}`
-            : null,
-        }))
-      const sram = cloudRows.get(-1)
-      return {
-        slots,
-        sram: sram
-          ? { exists: true, size: sram.size, updatedAt: sram.updatedAt }
-          : { exists: false, size: null, updatedAt: null },
-      }
-    },
-    async saveUpload(romId, buildId, blob, slot = 0) {
-      clock += 1000
-      const bytes = Buffer.from(await blob.arrayBuffer())
-      cloudBlobs.set(slot, new Blob([bytes]))
-      cloudThumbs.delete(slot)
-      const row = { id: slot + 10, romId, romBuildId: buildId, slot, size: bytes.length, updatedAt: clock }
-      cloudRows.set(slot, row)
-      return row
-    },
-    async saveThumbnailUpload(romId, buildId, slot, blob) {
-      cloudThumbs.set(slot, blob)
-      return {
-        ok: true,
-        slot,
-        thumbnailUrl: `/api/saves/${romId}/thumbnail?buildId=${buildId}&slot=${slot}&v=${clock}`,
-      }
-    },
-    async saveLoad(_romId, _buildId, slot = 0) {
-      return cloudBlobs.get(slot) || null
-    },
-    async saveDelete(_romId, _buildId, slot = 0) {
-      cloudRows.delete(slot)
-      cloudBlobs.delete(slot)
-      cloudThumbs.delete(slot)
-      return { ok: true }
-    },
+function createFakeCloudServer() {
+  const rows = new Map() // `${uid}:${slot}` -> { row, blob, thumb }
+  let clock = 1_700_000_000_000
+  let currentUserId = 10
+
+  function k(slot) {
+    return `${currentUserId}:${slot}`
   }
 
+  return {
+    setUser(uid) { currentUserId = uid },
+    getRow(uid, slot) { return rows.get(`${uid}:${slot}`) || null },
+    rawSet(uid, slot, { blob, thumb = null, revision = 1, updatedAt = ++clock, deletedAt = null }) {
+      rows.set(`${uid}:${slot}`, {
+        blob,
+        thumb,
+        row: {
+          id: slot + 100,
+          romId: 7,
+          romBuildId: 41,
+          slot,
+          size: deletedAt ? 0 : (blob?.size || 0),
+          revision,
+          updatedAt,
+          deletedAt,
+        },
+      })
+    },
+    thumbUploadCalls: 0,
+    multipartCalls: 0,
+    api: {
+      async saveSlots(romId, buildId) {
+        const slots = []
+        let sram = { exists: false, size: null, revision: null, updatedAt: null, deletedAt: null }
+        for (const [key, entry] of rows.entries()) {
+          if (!key.startsWith(`${currentUserId}:`)) continue
+          const { row, thumb } = entry
+          if (row.slot === SRAM_SLOT) {
+            sram = row.deletedAt
+              ? { exists: false, size: null, revision: row.revision, updatedAt: row.updatedAt, deletedAt: row.deletedAt }
+              : { exists: true, size: row.size, revision: row.revision, updatedAt: row.updatedAt, deletedAt: null }
+          } else {
+            slots.push({
+              ...row,
+              hasThumbnail: Boolean(!row.deletedAt && thumb),
+              thumbnailUrl: (!row.deletedAt && thumb)
+                ? `/api/saves/${romId}/thumbnail?buildId=${buildId}&slot=${row.slot}&v=${row.updatedAt}`
+                : null,
+            })
+          }
+        }
+        slots.sort((a, b) => a.slot - b.slot)
+        return { slots, sram }
+      },
+      async saveUploadMultipart(romId, buildId, { state, thumbnail, slot = 0, baseRevision = 0, force = false }) {
+        this._multipartCount = (this._multipartCount || 0) + 1
+        return this.saveUpload(romId, buildId, state, slot, { baseRevision, force, thumbnail })
+      },
+      async saveUpload(romId, buildId, blob, slot = 0, { baseRevision = 0, force = false, thumbnail = null } = {}) {
+        const key = k(slot)
+        const existing = rows.get(key)
+        const currentRev = existing?.row?.revision ?? 0
+        if (!force && Number(baseRevision) !== currentRev) {
+          throw makeConflictError(existing
+            ? {
+                revision: existing.row.revision,
+                updatedAt: existing.row.updatedAt,
+                size: existing.row.deletedAt ? 0 : existing.row.size,
+                deletedAt: existing.row.deletedAt,
+              }
+            : { revision: 0, updatedAt: clock, size: 0, deletedAt: null })
+        }
+        clock += 1000
+        const nextRev = currentRev + 1
+        const bytes = Buffer.from(await blob.arrayBuffer())
+        const nextRow = {
+          id: slot + 100,
+          romId,
+          romBuildId: buildId,
+          slot,
+          size: bytes.length,
+          revision: nextRev,
+          updatedAt: clock,
+          deletedAt: null,
+        }
+        rows.set(key, { blob: new Blob([bytes]), thumb: thumbnail || null, row: nextRow })
+        return {
+          ...nextRow,
+          hasThumbnail: Boolean(thumbnail),
+          thumbnailUrl: thumbnail
+            ? `/api/saves/${romId}/thumbnail?buildId=${buildId}&slot=${slot}&v=${clock}`
+            : null,
+        }
+      },
+      async saveThumbnailUpload() {
+        throw new Error('saveThumbnailUpload must not be called when using atomic multipart save')
+      },
+      async saveLoad(_romId, _buildId, slot = 0) {
+        const entry = rows.get(k(slot))
+        if (!entry || entry.row.deletedAt) return null
+        return entry.blob
+      },
+      async saveDelete(_romId, _buildId, slot = 0, { baseRevision } = {}) {
+        const key = k(slot)
+        const existing = rows.get(key)
+        if (!existing) return { ok: true, revision: 0, deletedAt: null }
+        if (baseRevision !== undefined && Number(baseRevision) !== existing.row.revision) {
+          throw makeConflictError({
+            revision: existing.row.revision,
+            updatedAt: existing.row.updatedAt,
+            size: existing.row.deletedAt ? 0 : existing.row.size,
+            deletedAt: existing.row.deletedAt,
+          })
+        }
+        clock += 1000
+        const nextRev = existing.row.revision + 1
+        rows.set(key, {
+          blob: null,
+          thumb: null,
+          row: { ...existing.row, size: 0, revision: nextRev, updatedAt: clock, deletedAt: clock },
+        })
+        return { ok: true, revision: nextRev, deletedAt: clock }
+      },
+    },
+  }
+}
+
+test('authenticated mode uses atomic multipart upload with revision, thumbnails, activeManualSlot, and quickLoadLatest', async () => {
+  const cloud = createFakeCloudServer()
   const manager = createSaveSlotsManager({
-    getIdentity: makeBuildIdentity,
+    getIdentity: () => makeBuildIdentity(10),
     isAuthenticated: () => true,
-    apiClient: mockApi,
+    apiClient: cloud.api,
     storage: createMockStorage(),
+    idbFactory: createMockIdb(),
   })
 
   await manager.refreshSlots()
@@ -98,19 +248,21 @@ test('authenticated mode manages cloud slots 0..5, thumbnails, activeManualSlot,
   assert.equal(manager.activeManualSlot.value, 1)
   assert.equal(manager.autoSaveOnExit.value, true)
 
-  await manager.saveToSlot(2, {
+  const res2 = await manager.saveToSlot(2, {
     state: new Blob(['SLOT-2-DATA']),
     thumbnail: SAMPLE_PNG,
   })
+  assert.equal(res2.source, 'cloud')
+  assert.equal(res2.revision, 1)
   assert.equal(manager.activeManualSlot.value, 2)
   const slot2 = manager.slots.value.find((s) => s.slot === 2)
   assert.equal(slot2.exists, true)
   assert.equal(slot2.source, 'cloud')
   assert.equal(slot2.hasThumbnail, true)
+  assert.equal(slot2.revision, 1)
   assert.match(slot2.thumbnailUrl, /slot=2/)
 
   await manager.saveToSlot(0, { state: new Blob(['AUTO-SLOT-NEWER']) })
-  // Auto-slot save must not overwrite activeManualSlot
   assert.equal(manager.activeManualSlot.value, 2)
 
   const latest = await manager.quickLoadLatest()
@@ -124,123 +276,414 @@ test('authenticated mode manages cloud slots 0..5, thumbnails, activeManualSlot,
   assert.equal(await nextLatest.blob.text(), 'SLOT-2-DATA')
 })
 
-test('guest/local fallback stores multi-slot blobs, migrates legacy localStorage slot 0, and imports files', async () => {
-  const storage = createMockStorage()
-  const id = makeBuildIdentity()
-  const legacyKey = `state:${id.buildId}:${id.coreArtifactFingerprint}:${id.contentManifestSha256}`
-  storage.setItem(legacyKey, Buffer.from('LEGACY-LOCAL-SLOT-0').toString('base64'))
+test('user isolation prevents cross-account leakage and SRAM overwrite on shared browser', async () => {
+  const sharedStorage = createMockStorage()
+  const sharedIdb = createMockIdb()
+  const cloud = createFakeCloudServer()
+  let uid = 1
+  let authed = false
 
   const manager = createSaveSlotsManager({
-    getIdentity: () => id,
+    getIdentity: () => makeBuildIdentity(uid),
+    isAuthenticated: () => authed,
+    apiClient: cloud.api,
+    storage: sharedStorage,
+    idbFactory: sharedIdb,
+  })
+
+  // Alice saves offline slot 1 and SRAM
+  uid = 1
+  authed = false
+  await manager.saveToSlot(1, { state: new Blob(['ALICE-SECRET-SLOT1']) })
+  await manager.syncSramIfChanged(Buffer.from('ALICE-SECRET-SRAM'))
+
+  // Switch to Bob online on same browser
+  manager.resetSyncState()
+  uid = 2
+  authed = true
+  cloud.setUser(2)
+  await manager.refreshSlots()
+
+  const bobSlot1 = manager.slots.value.find((s) => s.slot === 1)
+  assert.equal(bobSlot1.exists, false)
+  assert.equal(await manager.loadFromSlot(1), null)
+  assert.equal(await manager.loadSram(), null)
+  assert.equal(cloud.getRow(2, SRAM_SLOT), null)
+})
+
+test('guest auto-migrates legacy localStorage slot 0 while authed accounts require explicit confirmation', async () => {
+  const storage = createMockStorage()
+  const idb = createMockIdb()
+  const baseId = {
+    romId: 7,
+    buildId: 41,
+    coreArtifactFingerprint: 'core-fp-41',
+    contentManifestSha256: 'manifest-sha-41',
+  }
+  const legacyKey = `state:${baseId.buildId}:${baseId.coreArtifactFingerprint}:${baseId.contentManifestSha256}`
+  storage.setItem(legacyKey, Buffer.from('LEGACY-LOCAL-SLOT-0').toString('base64'))
+
+  // Guest mode auto-migrates safely
+  const guestMgr = createSaveSlotsManager({
+    getIdentity: () => ({ ...baseId, userId: 'guest' }),
     isAuthenticated: () => false,
     apiClient: {},
     storage,
+    idbFactory: idb,
+  })
+  await guestMgr.refreshSlots()
+  const slot0 = guestMgr.slots.value.find((s) => s.slot === 0)
+  assert.equal(slot0.exists, true)
+  assert.equal(slot0.source, 'local')
+  assert.equal(await (await guestMgr.loadFromSlot(0)).blob.text(), 'LEGACY-LOCAL-SLOT-0')
+
+  const imported = await guestMgr.importSlotFile(3, makeValidRzipState('IMPORTED-3'))
+  assert.equal(imported.slot, 3)
+  assert.equal(managerHasText(await guestMgr.quickLoadLatest(), 3), true)
+
+  // Authed account does NOT auto-import legacy unscoped key
+  const authedMgr = createSaveSlotsManager({
+    getIdentity: () => ({ ...baseId, userId: 99 }),
+    isAuthenticated: () => true,
+    apiClient: createFakeCloudServer().api,
+    storage,
+    idbFactory: createMockIdb(),
+  })
+  await authedMgr.refreshSlots()
+  assert.equal(authedMgr.slots.value.find((s) => s.slot === 0).exists, false)
+  const foundLegacy = await authedMgr.findLegacyUnscopedSaves()
+  assert.equal(foundLegacy.length, 1)
+  assert.equal(foundLegacy[0].kind, 'localStorage')
+})
+
+function managerHasText(loaded, expectedSlot) {
+  return loaded?.slot === expectedSlot
+}
+
+test('409 save_conflict keeps both local and cloud copies until user resolves choice', async () => {
+  const cloud = createFakeCloudServer()
+  cloud.rawSet(10, 1, { blob: new Blob(['CLOUD-V1']), revision: 1 })
+
+  const manager = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: cloud.api,
+    storage: createMockStorage(),
+    idbFactory: createMockIdb(),
   })
 
   await manager.refreshSlots()
-  const slot0 = manager.slots.value.find((s) => s.slot === 0)
-  assert.equal(slot0.exists, true)
-  assert.equal(slot0.source, 'local')
+  // Another device updates cloud to rev 2 behind our back
+  cloud.rawSet(10, 1, { blob: new Blob(['CLOUD-V2-REMOTE']), revision: 2 })
 
-  const loadedLegacy = await manager.loadFromSlot(0)
-  assert.equal(await loadedLegacy.blob.text(), 'LEGACY-LOCAL-SLOT-0')
+  const res = await manager.saveToSlot(1, { state: new Blob(['LOCAL-V2-MINE']) })
+  assert.equal(res.conflict, true)
+  assert.equal(res.source, 'conflict')
+  assert.equal(manager.conflictList.value.length, 1)
+  assert.equal(await cloud.getRow(10, 1).blob.text(), 'CLOUD-V2-REMOTE')
+  assert.equal(await (await manager.loadFromSlot(1)).blob.text(), 'LOCAL-V2-MINE')
 
-  const imported = await manager.importSlotFile(3, new Blob(['IMPORTED-STATE-3']))
-  assert.equal(imported.slot, 3)
-  assert.equal(await imported.blob.text(), 'IMPORTED-STATE-3')
-  assert.equal(manager.activeManualSlot.value, 3)
+  // Choose keep local -> force overwrite cloud to rev 3
+  const resolved = await manager.resolveConflict(1, 'local')
+  assert.equal(resolved.ok, true)
+  assert.equal(manager.conflictList.value.length, 0)
+  assert.equal(await cloud.getRow(10, 1).blob.text(), 'LOCAL-V2-MINE')
+  assert.equal(cloud.getRow(10, 1).row.revision, 3)
 
-  // Quick-load must pick newly saved slot 3, NOT re-stamp legacy localStorage slot 0 as newer!
-  const quick = await manager.quickLoadLatest()
-  assert.equal(quick.slot, 3)
-  assert.equal(await quick.blob.text(), 'IMPORTED-STATE-3')
+  // Create another conflict and choose keep cloud
+  cloud.rawSet(10, 1, { blob: new Blob(['CLOUD-V4-WINNER']), revision: 4 })
+  await manager.saveToSlot(1, { state: new Blob(['LOCAL-DISCARD']) })
+  assert.equal(manager.conflictList.value.length, 1)
+  await manager.resolveConflict(1, 'cloud')
+  assert.equal(manager.conflictList.value.length, 0)
+  assert.equal(await (await manager.loadFromSlot(1)).blob.text(), 'CLOUD-V4-WINNER')
 })
 
-test('offline or rejected cloud upload preserves newer local pendingSync record over stale cloud save', async () => {
-  let rejectUpload = false
-  const cloudStore = new Map()
-  const mockApi = {
+test('offline save auto-syncs cleanly after reconnect, offline delete uses tombstone and never resurrects cloud', async () => {
+  const cloud = createFakeCloudServer()
+  let offline = false
+  const wrappedApi = {
+    ...cloud.api,
     async saveSlots(romId, buildId) {
-      const row = cloudStore.get(1)
-      return {
-        slots: row ? [{ id: 1, romId, romBuildId: buildId, slot: 1, size: row.size, updatedAt: row.updatedAt }] : [],
-        sram: { exists: false, size: null, updatedAt: null },
-      }
+      if (offline) throw Object.assign(new Error('网络断开'), { status: 0, code: 'network_error' })
+      return cloud.api.saveSlots(romId, buildId)
     },
-    async saveUpload(_romId, _buildId, blob, slot) {
-      if (rejectUpload) throw new Error('network offline or 413')
-      cloudStore.set(slot, { blob: new Blob([await blob.arrayBuffer()]), size: blob.size, updatedAt: 1000 })
-      return { slot, size: blob.size, updatedAt: 1000 }
+    async saveUpload(...args) {
+      if (offline) throw Object.assign(new Error('网络断开'), { status: 0, code: 'network_error' })
+      return cloud.api.saveUpload(...args)
     },
-    async saveLoad(_romId, _buildId, slot) {
-      return cloudStore.get(slot)?.blob || null
+    async saveUploadMultipart(...args) {
+      if (offline) throw Object.assign(new Error('网络断开'), { status: 0, code: 'network_error' })
+      return cloud.api.saveUploadMultipart(...args)
+    },
+    async saveDelete(...args) {
+      if (offline) throw Object.assign(new Error('网络断开'), { status: 0, code: 'network_error' })
+      return cloud.api.saveDelete(...args)
     },
   }
 
   const manager = createSaveSlotsManager({
-    getIdentity: makeBuildIdentity,
+    getIdentity: () => makeBuildIdentity(10),
     isAuthenticated: () => true,
-    apiClient: mockApi,
+    apiClient: wrappedApi,
     storage: createMockStorage(),
+    idbFactory: createMockIdb(),
   })
 
-  // First save succeeds to cloud
-  await manager.saveToSlot(1, { state: new Blob(['OLD-CLOUD-STATE']) })
-  assert.equal((await manager.loadFromSlot(1)).source, 'cloud')
+  // Seed slot 2 in cloud first
+  await manager.saveToSlot(2, { state: new Blob(['CLOUD-SLOT2']) })
 
-  // Second save fails cloud upload -> falls back to local with pendingSync=true
-  rejectUpload = true
-  const fallbackRes = await manager.saveToSlot(1, { state: new Blob(['NEWER-LOCAL-FALLBACK']) })
-  assert.equal(fallbackRes.source, 'local')
+  // Go offline: save slot 1 and delete slot 2
+  offline = true
+  const offSave = await manager.saveToSlot(1, { state: new Blob(['OFFLINE-SLOT1']) })
+  assert.equal(offSave.source, 'local')
+  assert.equal(offSave.pendingSync, true)
+  const offDel = await manager.deleteSlot(2)
+  assert.equal(offDel.pendingDelete, true)
+  assert.equal(manager.slots.value.find((s) => s.slot === 2).pendingDelete, true)
+  assert.equal(manager.slots.value.find((s) => s.slot === 2).exists, false)
 
-  // Loading slot 1 must return the newer local fallback, NOT the stale cloud state!
-  const loaded = await manager.loadFromSlot(1)
-  assert.equal(loaded.source, 'local')
-  assert.equal(await loaded.blob.text(), 'NEWER-LOCAL-FALLBACK')
+  // Reconnect and sync
+  offline = false
+  const syncRes = await manager.syncPendingSlots()
+  assert.equal(syncRes.synced, 2)
+  assert.equal(syncRes.conflicts, 0)
+  assert.equal(await cloud.getRow(10, 1).blob.text(), 'OFFLINE-SLOT1')
+  assert.ok(cloud.getRow(10, 2).row.deletedAt)
+  assert.equal(manager.slots.value.find((s) => s.slot === 1).source, 'cloud')
+  assert.equal(manager.slots.value.find((s) => s.slot === 2).exists, false)
 })
 
-test('syncSramIfChanged deduplicates identical SRAM bytes and uploads only on mutation', async () => {
-  let uploadCalls = 0
-  let storedSram = null
-  const mockApi = {
-    async saveSlots() {
-      return { slots: [], sram: { exists: Boolean(storedSram), size: storedSram?.size ?? null, updatedAt: 1 } }
-    },
-    async saveUpload(_romId, _buildId, blob, slot) {
-      assert.equal(slot, -1)
-      uploadCalls += 1
-      storedSram = new Blob([await blob.arrayBuffer()])
-      return { slot: -1, size: storedSram.size }
-    },
-    async saveLoad(_romId, _buildId, slot) {
-      assert.equal(slot, -1)
-      return storedSram
-    },
-  }
-
+test('loadSram checks cloud revision first and pauses auto-overwrite when stale local SRAM conflicts', async () => {
+  const cloud = createFakeCloudServer()
+  const storage = createMockStorage()
+  const idb = createMockIdb()
   const manager = createSaveSlotsManager({
-    getIdentity: makeBuildIdentity,
+    getIdentity: () => makeBuildIdentity(10),
     isAuthenticated: () => true,
-    apiClient: mockApi,
-    storage: createMockStorage(),
+    apiClient: cloud.api,
+    storage,
+    idbFactory: idb,
   })
 
-  assert.equal(await manager.syncSramIfChanged(null), false)
-  assert.equal(await manager.syncSramIfChanged(new Uint8Array(0)), false)
-  assert.equal(uploadCalls, 0)
-
-  const v1 = new Uint8Array([1, 2, 3, 4, 5])
-  assert.equal(await manager.syncSramIfChanged(v1), true)
-  assert.equal(uploadCalls, 1)
-
-  // Identical bytes -> skipped
-  assert.equal(await manager.syncSramIfChanged(new Uint8Array([1, 2, 3, 4, 5])), false)
-  assert.equal(uploadCalls, 1)
-
-  // Mutated bytes -> uploaded
-  assert.equal(await manager.syncSramIfChanged(new Uint8Array([1, 2, 9, 4, 5])), true)
-  assert.equal(uploadCalls, 2)
+  // Seed stale local pendingSync SRAM based on rev 1 with clock skewed 5 min ahead
+  const key = '10:41:core-fp-41:manifest-sha-41:-1'
+  idb._store.set(key, {
+    key,
+    slot: SRAM_SLOT,
+    bytes: new Uint8Array(Buffer.from('LOCAL-STALE-SRAM')),
+    size: 16,
+    updatedAt: Date.now() + 300_000,
+    baseRevision: 1,
+    cloudRevision: 1,
+    pendingSync: true,
+    pendingDelete: false,
+  })
+  // Cloud has newer rev 2
+  cloud.rawSet(10, SRAM_SLOT, { blob: new Blob(['CLOUD-NEW-2H']), revision: 2, updatedAt: Date.now() })
 
   const loaded = await manager.loadSram()
-  assert.deepEqual(new Uint8Array(await loaded.arrayBuffer()), new Uint8Array([1, 2, 9, 4, 5]))
+  assert.equal(await loaded.text(), 'CLOUD-NEW-2H')
+  assert.equal(manager.sramGuard.value.active, true)
+  assert.equal(manager.conflictList.value.length, 1)
+
+  // Periodic sync must NOT overwrite cloud SRAM while guard is active
+  const synced = await manager.syncSramIfChanged(Buffer.from('LOCAL-STALE-SRAM'))
+  assert.equal(synced, false)
+  assert.equal(await cloud.getRow(10, SRAM_SLOT).blob.text(), 'CLOUD-NEW-2H')
+})
+
+test('loading an older save state guards cloud SRAM from silent 30s overwrite', async () => {
+  const cloud = createFakeCloudServer()
+  cloud.rawSet(10, SRAM_SLOT, { blob: new Blob(['CLOUD-10H-SRAM']), revision: 1 })
+  cloud.rawSet(10, 1, { blob: new Blob(['OLD-2H-STATE']), revision: 1 })
+
+  const manager = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: cloud.api,
+    storage: createMockStorage(),
+    idbFactory: createMockIdb(),
+  })
+
+  await manager.refreshSlots()
+  await manager.loadSram()
+  manager.markStateLoaded(1)
+  assert.equal(manager.sramGuard.value.active, true)
+
+  const wrote = await manager.syncSramIfChanged(Buffer.from('ROLLBACK-2H-SRAM'))
+  assert.equal(wrote, false)
+  assert.equal(await cloud.getRow(10, SRAM_SLOT).blob.text(), 'CLOUD-10H-SRAM')
+
+  // Rejecting guard clears dirty buffer and keeps cloud untouched
+  manager.rejectSramOverwrite()
+  assert.equal(manager.sramGuard.value.active, false)
+  assert.equal(await cloud.getRow(10, SRAM_SLOT).blob.text(), 'CLOUD-10H-SRAM')
+})
+
+test('concurrent saveToSlot and save-vs-delete are serialized per slot without resurrection', async () => {
+  const cloud = createFakeCloudServer()
+  const slowApi = {
+    ...cloud.api,
+    async saveUpload(romId, buildId, blob, slot, opts) {
+      const text = await blob.text()
+      if (text === 'S1-OLD') await new Promise((r) => setTimeout(r, 60))
+      else await new Promise((r) => setTimeout(r, 5))
+      return cloud.api.saveUpload(romId, buildId, blob, slot, opts)
+    },
+  }
+
+  const manager = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: slowApi,
+    storage: createMockStorage(),
+    idbFactory: createMockIdb(),
+  })
+
+  const p1 = manager.saveToSlot(1, { state: new Blob(['S1-OLD']) })
+  const p2 = manager.saveToSlot(1, { state: new Blob(['S2-NEW']) })
+  await Promise.all([p1, p2])
+  assert.equal(await cloud.getRow(10, 1).blob.text(), 'S2-NEW')
+
+  const pSave = manager.saveToSlot(1, { state: new Blob(['S1-OLD']) })
+  const pDel = manager.deleteSlot(1)
+  await Promise.all([pSave, pDel])
+  assert.ok(cloud.getRow(10, 1).row.deletedAt)
+  assert.equal(manager.slots.value.find((s) => s.slot === 1).exists, false)
+})
+
+test('IndexedDB QuotaExceededError fails honestly offline and flags memoryOnly fallback readable', async () => {
+  const quotaErr = Object.assign(new Error('QuotaExceededError'), { name: 'QuotaExceededError', code: 22 })
+  const manager = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity('guest'),
+    isAuthenticated: () => false,
+    apiClient: {},
+    storage: createMockStorage(),
+    idbFactory: createMockIdb({ failPutError: quotaErr }),
+  })
+
+  await assert.rejects(
+    () => manager.saveToSlot(1, { state: new Blob(['BIG-STATE']) }),
+    /存储空间已满/,
+  )
+  // Memory fallback remains readable with memoryOnly marker so player can export immediately
+  const slot1 = manager.slots.value.find((s) => s.slot === 1)
+  assert.equal(slot1.exists, true)
+  assert.equal(slot1.memoryOnly, true)
+  const loaded = await manager.loadFromSlot(1)
+  assert.equal(loaded.memoryOnly, true)
+  assert.equal(await loaded.blob.text(), 'BIG-STATE')
+})
+
+test('validateStateBytes and isValidPngBytes reject corrupted inputs and honor maxStateBytes', () => {
+  assert.equal(validateStateBytes(Buffer.from('NOT A VALID RETROARCH STATE FILE!!'), 1024).valid, false)
+  assert.equal(validateStateBytes(Buffer.from(''), 1024).valid, false)
+  assert.equal(validateStateBytes(SAMPLE_PNG_BYTES, 1024 * 1024).valid, false)
+  assert.equal(validateStateBytes(Buffer.from('#RZIPv1#short'), 1024).valid, false)
+  assert.equal(validateStateBytes(Buffer.alloc(2048, 1), 1024).valid, false)
+  assert.equal(validateStateBytes(Buffer.from('#RZIPv1#\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00abcd'), 1024).valid, true)
+
+  assert.equal(isValidPngBytes(SAMPLE_PNG_BYTES), true)
+  assert.equal(isValidPngBytes(Buffer.from('\x89PNG\r\n\x1a\nGARBAGE')), false)
+})
+
+test('cloud deletion clears clean local cache instead of resurrecting stale slot', async () => {
+  const cloud = createFakeCloudServer()
+  const storage = createMockStorage()
+  const idb = createMockIdb()
+  const manager = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: cloud.api,
+    storage,
+    idbFactory: idb,
+  })
+
+  await manager.saveToSlot(1, { state: new Blob(['SYNCED-OLD']) })
+  // Simulate deletion on another device (cloud tombstones or removes row)
+  cloud.rawSet(10, 1, { blob: null, revision: 2, deletedAt: Date.now() })
+  await manager.refreshSlots()
+  assert.equal(manager.slots.value.find((s) => s.slot === 1).exists, false)
+  assert.equal(await manager.loadFromSlot(1), null)
+})
+
+test('loadOtherVersionSaves filters out current build from savesMine response', async () => {
+  const apiClient = {
+    async savesMine() {
+      return {
+        saves: [
+          { id: 1, romId: 7, romBuildId: 41, slot: 1, size: 100 },
+          { id: 2, romId: 7, romBuildId: 40, slot: 2, size: 200, coreName: 'fceumm' },
+        ],
+        total: 2,
+        page: 1,
+        limit: 50,
+        hasMore: false,
+      }
+    },
+  }
+  const manager = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient,
+    storage: createMockStorage(),
+    idbFactory: createMockIdb(),
+  })
+
+  const others = await manager.loadOtherVersionSaves()
+  assert.equal(others.length, 1)
+  assert.equal(others[0].romBuildId, 40)
+})
+
+test('two tabs sharing IndexedDB still detect 409 conflict and offline authed users still see synced local cache', async () => {
+  const sharedStorage = createMockStorage()
+  const sharedIdb = createMockIdb()
+  const cloud = createFakeCloudServer()
+
+  const tabA = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: cloud.api,
+    storage: sharedStorage,
+    idbFactory: sharedIdb,
+  })
+  const tabB = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: cloud.api,
+    storage: sharedStorage,
+    idbFactory: sharedIdb,
+  })
+
+  await tabA.refreshSlots()
+  await tabB.refreshSlots()
+
+  // Tab A saves slot 1 (rev 1) into cloud AND shared IDB
+  const resA = await tabA.saveToSlot(1, { state: new Blob(['TAB-A-V1']) })
+  assert.equal(resA.source, 'cloud')
+
+  // Tab B still holds baseRevision 0 and must trigger 409 conflict instead of adopting Tab A's IDB cloudRevision
+  const resB = await tabB.saveToSlot(1, { state: new Blob(['TAB-B-V1']) })
+  assert.equal(resB.conflict, true)
+  assert.equal(resB.source, 'conflict')
+  assert.equal(await cloud.getRow(10, 1).blob.text(), 'TAB-A-V1')
+
+  // Offline authed tab A must still see its synced local cache
+  const offlineTab = createSaveSlotsManager({
+    getIdentity: () => makeBuildIdentity(10),
+    isAuthenticated: () => true,
+    apiClient: {
+      async saveSlots() {
+        throw Object.assign(new Error('offline'), { status: 0, code: 'network_error' })
+      },
+    },
+    storage: sharedStorage,
+    idbFactory: sharedIdb,
+  })
+  await tabA.saveToSlot(2, { state: new Blob(['SYNCED-FOR-OFFLINE']) })
+  await offlineTab.refreshSlots()
+  const slot2 = offlineTab.slots.value.find((s) => s.slot === 2)
+  assert.equal(slot2.exists, true)
+  assert.equal(slot2.source, 'local')
 })
