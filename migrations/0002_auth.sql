@@ -9,6 +9,7 @@ DO $$
 DECLARE
     rec RECORD;
     candidate TEXT;
+    suffix TEXT;
     attempt INTEGER;
 BEGIN
     FOR rec IN
@@ -33,10 +34,12 @@ BEGIN
         attempt := 0;
         LOOP
             IF attempt = 0 THEN
-                candidate := rec.username || '_dup_' || rec.id::TEXT;
+                suffix := '_dup_' || rec.id::TEXT;
             ELSE
-                candidate := rec.username || '_dup_' || rec.id::TEXT || '_' || attempt::TEXT;
+                suffix := '_dup_' || rec.id::TEXT || '_' || attempt::TEXT;
             END IF;
+            -- Usernames are limited to 32 characters; a longer one could no longer log in.
+            candidate := LEFT(rec.username, 32 - LENGTH(suffix)) || suffix;
             EXIT WHEN NOT EXISTS (
                 SELECT 1 FROM users WHERE LOWER(username) = LOWER(candidate) AND id <> rec.id
             );
