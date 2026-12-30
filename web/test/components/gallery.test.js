@@ -214,7 +214,7 @@ afterEach(() => {
 })
 
 describe('Gallery', () => {
-  test('scopes the arcade shell theme to the Gallery route', async () => {
+  test('uses one unified shell theme across Gallery and other routes (no gallery-only class)', async () => {
     harness.auth = { isAuthed: ref(false), user: ref(null) }
     harness.settings = ref({ guestPlayEnabled: true, netplayEnabled: true })
     const wrapper = mount(App, {
@@ -229,10 +229,24 @@ describe('Gallery', () => {
     })
     wrappers.push(wrapper)
 
-    expect(wrapper.get('.app-shell').classes()).toContain('app-shell--gallery')
+    expect(wrapper.get('.app-shell').classes()).not.toContain('app-shell--gallery')
     harness.route.name = 'Rooms'
     await nextTick()
     expect(wrapper.get('.app-shell').classes()).not.toContain('app-shell--gallery')
+  })
+
+  test('shows newbie explanation for empty or default siteSubtitle and preserves custom subtitle', async () => {
+    const defaultWrapper = await mountGallery([], {
+      siteSubtitle: 'Pixel Arcade 在线怀旧游戏厅',
+    })
+    expect(defaultWrapper.get('[data-testid="gallery-subtitle"]').text()).toBe(
+      '免安装在浏览器里玩老游戏，发个链接就能和朋友一起玩',
+    )
+
+    const emptyWrapper = await mountGallery([], { siteSubtitle: '   ' })
+    expect(emptyWrapper.get('[data-testid="gallery-subtitle"]').text()).toBe(
+      '免安装在浏览器里玩老游戏，发个链接就能和朋友一起玩',
+    )
   })
 
   test('renders site intro, localized titles, friendly badges, and hides empty placeholders', async () => {
@@ -266,6 +280,34 @@ describe('Gallery', () => {
     const item = card(wrapper, 10)
     expect(item.find('img').exists()).toBe(true)
     expect(item.find('.thumbnail-evidence').exists()).toBe(false)
+  })
+
+  test('separates 500 error hint from offline hint and avoids duplicate network wording', async () => {
+    harness.auth = { isAuthed: ref(false), user: ref(null) }
+    harness.settings = ref({ guestPlayEnabled: true, netplayEnabled: false })
+
+    // 500 error must NOT ask the user to check their network
+    harness.api.romsPublic.mockRejectedValueOnce(
+      Object.assign(new Error('服务器内部错误'), { code: 'internal', status: 500 }),
+    )
+    const w500 = mount(Gallery, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    wrappers.push(w500)
+    await flushPromises()
+    const err500 = w500.get('[data-testid="gallery-error"]').text()
+    expect(err500).toContain('服务器内部错误')
+    expect(err500).not.toContain('检查网络')
+    expect(err500).toContain('服务暂时出了点问题')
+
+    // Offline error already mentioning 检查网络 must NOT repeat it
+    harness.api.romsPublic.mockRejectedValueOnce(
+      Object.assign(new Error('网络连接失败，请检查网络后重试'), { code: 'network_error', status: 0 }),
+    )
+    const wOffline = mount(Gallery, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    wrappers.push(wOffline)
+    await flushPromises()
+    const errOffline = wOffline.get('[data-testid="gallery-error"]').text()
+    expect(errOffline).toContain('网络连接失败，请检查网络后重试')
+    expect(errOffline.match(/检查网络/g)?.length ?? 0).toBe(1)
   })
 
   test('shows error state with retry button instead of empty state when loading fails', async () => {

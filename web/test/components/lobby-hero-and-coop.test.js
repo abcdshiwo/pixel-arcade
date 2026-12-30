@@ -217,6 +217,16 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
           coreName: 'fbneo',
           hasPassword: false,
           hasVacantP2: true,
+          hostOnline: true,
+        },
+        {
+          id: 4,
+          code: 'OFF123',
+          name: '房主离线房',
+          romTitle: '魂斗罗',
+          hasPassword: false,
+          hasVacantP2: true,
+          hostOnline: false,
         },
         {
           id: 2,
@@ -287,6 +297,40 @@ describe('LobbyHeroBanner, Rooms Quick-Match & Vacant-2P Badges, and Solo-to-Roo
     await wrapper.get('[data-testid="lobby-quick-match-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('操作太频繁')
+  })
+
+  test('LobbyHeroBanner excludes offline rooms from vacant count and guides guests to login when guest play is disabled', async () => {
+    harness.api.roomsPublic.mockResolvedValueOnce({
+      rooms: [
+        {
+          id: 1,
+          code: 'OFF001',
+          name: '离线等待房',
+          romTitle: '拳皇 97',
+          hasPassword: false,
+          hasVacantP2: true,
+          allowPlay: true,
+          hostOnline: false,
+        },
+      ],
+    })
+    const offlineOnly = track(
+      mount(LobbyHeroBanner, { global: { stubs: { RouterLink: RouterLinkStub } } }),
+    )
+    await flushPromises()
+    expect(offlineOnly.findAll('[data-testid="lobby-vacant-pill"]')).toHaveLength(0)
+    expect(offlineOnly.text()).not.toContain('缺 2P')
+    expect(offlineOnly.text()).toContain('等待房主回来')
+
+    harness.api.roomsPublic.mockRejectedValueOnce(
+      Object.assign(new Error('请先登录'), { code: 'guest_play_disabled', status: 401 }),
+    )
+    const guestBlocked = track(
+      mount(LobbyHeroBanner, { global: { stubs: { RouterLink: RouterLinkStub } } }),
+    )
+    await flushPromises()
+    expect(guestBlocked.find('[data-testid="lobby-quick-match-btn"]').exists()).toBe(false)
+    expect(guestBlocked.get('[data-testid="lobby-quick-login-btn"]').text()).toContain('登录后加入')
   })
 
   test('LobbyHeroBanner shows retryable error on load failure and pauses polling when tab is hidden', async () => {

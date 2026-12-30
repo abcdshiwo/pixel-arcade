@@ -11,16 +11,8 @@
         </p>
         <p v-else-if="loadError" class="lobby-summary-text lobby-summary-error" role="alert" data-testid="lobby-load-error">
           {{ loadError }}
-          <router-link
-            v-if="loadErrorCode === 'guest_play_disabled'"
-            to="/auth"
-            class="lobby-retry-inline"
-            data-testid="lobby-login-link"
-          >
-            去登录
-          </router-link>
           <button
-            v-else
+            v-if="loadErrorCode !== 'guest_play_disabled'"
             type="button"
             class="lobby-retry-inline"
             data-testid="lobby-retry-btn"
@@ -33,13 +25,17 @@
           <template v-if="vacantRooms.length > 0">
             当前 <strong>{{ vacantRooms.length }}</strong> 个房间缺 2P，点一下就能进房一起玩！
           </template>
+          <template v-else-if="openRoomsCount > 0 && waitingHostCount === openRoomsCount">
+            <strong>{{ openRoomsCount }}</strong> 个房间等待房主回来，也可开新房一起玩
+          </template>
           <template v-else-if="openRoomsCount > 0">
-            当前 <strong>{{ openRoomsCount }}</strong> 个公开房间在线，可进房观战或自己开一间邀好友一起玩
+            当前 <strong>{{ openRoomsCount }}</strong> 个公开房间在线，可观战或开一间邀好友一起玩
           </template>
           <template v-else>
-            和朋友异地同屏双打！点任意游戏即可开房，或输入好友发来的 6 位房间码
+            发链接或输入 6 位房间码，和朋友异地同屏双打
           </template>
         </p>
+        <router-link to="/rooms" class="lobby-enter-mobile" aria-label="进入联机大厅">大厅 ›</router-link>
       </div>
 
       <div class="lobby-pills-slot">
@@ -64,7 +60,16 @@
     </div>
 
     <div class="lobby-hero-controls">
+      <router-link
+        v-if="loadErrorCode === 'guest_play_disabled'"
+        to="/auth?redirect=/rooms"
+        class="lobby-quick-btn"
+        data-testid="lobby-quick-login-btn"
+      >
+        登录后加入
+      </router-link>
       <button
+        v-else
         type="button"
         class="lobby-quick-btn"
         data-testid="lobby-quick-match-btn"
@@ -128,8 +133,13 @@ let roomsSeq = 0
 let roomsAbortController = null
 
 const openRoomsCount = computed(() => rooms.value.length)
+const waitingHostCount = computed(() =>
+  rooms.value.filter((r) => r && r.hostOnline === false).length,
+)
 const vacantRooms = computed(() =>
-  rooms.value.filter((r) => r && r.allowPlay !== false && r.hasVacantP2 !== false && !r.hasPassword),
+  rooms.value.filter(
+    (r) => r && r.hostOnline === true && r.allowPlay !== false && r.hasVacantP2 !== false && !r.hasPassword,
+  ),
 )
 const featuredVacantRooms = computed(() => vacantRooms.value.slice(0, 3))
 const cleanCode = computed(() => codeDraft.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase())
@@ -532,20 +542,21 @@ onBeforeUnmount(() => {
   justify-content: center;
   min-height: 38px;
   padding: 0 14px;
-  color: #052010;
-  background: #4dff88;
-  border: 1px solid #16a34a;
-  border-radius: 4px;
+  color: var(--green-action-ink, #052010);
+  background: var(--green-action, #4dff88);
+  border: 1px solid var(--green-action-border, #16a34a);
+  border-radius: var(--r-xs, 4px);
   font-family: inherit;
   font-size: 13px;
   font-weight: 760;
+  text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s ease, box-shadow 0.15s ease;
 }
 
 .lobby-quick-btn:hover:not(:disabled) {
-  background: #72ffa0;
+  background: var(--green-action-hover, #72ffa0);
 }
 
 .lobby-quick-btn:focus-visible {
@@ -618,6 +629,16 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
+.lobby-enter-mobile {
+  display: none;
+  margin-left: auto;
+  color: var(--arcade-cyan, var(--accent));
+  font-size: 12px;
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
 .lobby-enter-link {
   display: inline-flex;
   align-items: center;
@@ -670,25 +691,83 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 540px) {
+@media (max-width: 600px) {
   .lobby-hero {
-    padding: 12px;
+    margin: 8px 0 4px;
+    padding: 8px 10px;
+    gap: 6px;
+    min-height: 0;
+  }
+  .lobby-hero-main {
+    gap: 5px;
+  }
+  .lobby-summary-row {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .lobby-summary-text {
+    font-size: 12px;
+    line-height: 1.3;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lobby-retry-inline {
+    min-height: 26px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .lobby-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 5px;
+  }
+  .lobby-pills::-webkit-scrollbar { display: none; }
+  .lobby-vacant-pill {
+    min-height: 28px;
+    padding: 2px 9px;
+    font-size: 11px;
+  }
+  .lobby-enter-mobile {
+    display: inline-flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 0 2px;
   }
   .lobby-hero-controls {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px;
+    align-items: center;
   }
   .lobby-quick-btn {
-    grid-column: 1 / -1;
+    grid-column: auto;
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .lobby-code-form {
     width: 100%;
+    min-height: 36px;
   }
   .lobby-code-input {
     flex: 1;
     width: auto;
     min-width: 0;
+    min-height: 34px;
+    padding: 0 8px;
+    font-size: 16px;
+  }
+  .lobby-code-submit {
+    min-height: 34px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .lobby-enter-link {
+    display: none;
   }
 }
 </style>

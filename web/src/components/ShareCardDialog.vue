@@ -29,7 +29,7 @@
         </header>
 
         <!-- Visual Arcade Share Card Preview -->
-        <section class="preview-card" :style="{ '--plat-color': platformInfo.color || '#4F46E5' }">
+        <section class="preview-card" :style="{ '--plat-color': platformInfo.color || '#0E7490' }">
           <div class="preview-accent-bar"></div>
           <div class="preview-body">
             <!-- Cover / Live Screenshot / Fallback -->
@@ -539,7 +539,7 @@ onBeforeUnmount(() => {
 .preview-accent-bar {
   height: 4px;
   width: 100%;
-  background: linear-gradient(90deg, var(--plat-color, #4F46E5) 0%, #6366F1 55%, #22D3EE 100%);
+  background: linear-gradient(90deg, var(--plat-color, #0E7490) 0%, #0891B2 55%, #21E6FF 100%);
 }
 .preview-body {
   display: grid;
@@ -575,7 +575,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   text-align: center;
   background:
-    radial-gradient(circle at 50% 32%, color-mix(in srgb, var(--plat-color, #6366F1) 32%, transparent), transparent 72%),
+    radial-gradient(circle at 50% 32%, color-mix(in srgb, var(--plat-color, #0891B2) 32%, transparent), transparent 72%),
     repeating-linear-gradient(0deg, rgba(255,255,255,0.03) 0 2px, transparent 2px 6px),
     #0F172A;
 }
@@ -602,7 +602,7 @@ onBeforeUnmount(() => {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--plat-color, #6366F1);
+  background: var(--plat-color, #0891B2);
   display: block;
 }
 .ab-dots i:last-child {
@@ -637,7 +637,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
-  color: #A5B4FC;
+  color: #67E8F9;
   flex-wrap: wrap;
 }
 .kicker-dot,
@@ -663,9 +663,9 @@ onBeforeUnmount(() => {
   line-height: 18px;
 }
 .plat-pill {
-  background: color-mix(in srgb, var(--plat-color, #6366F1) 24%, rgba(30, 41, 59, 0.8));
-  border: 1px solid color-mix(in srgb, var(--plat-color, #6366F1) 48%, transparent);
-  color: #F1F5F9;
+  background: color-mix(in srgb, var(--plat-color, #0891B2) 24%, rgba(16, 25, 34, 0.85));
+  border: 1px solid color-mix(in srgb, var(--plat-color, #0891B2) 48%, transparent);
+  color: #F1F8FA;
 }
 .status-pill--vacant {
   background: rgba(16, 185, 129, 0.18);
@@ -673,9 +673,9 @@ onBeforeUnmount(() => {
   color: #6EE7B7;
 }
 .status-pill--active {
-  background: rgba(99, 102, 241, 0.22);
-  border: 1px solid rgba(129, 140, 248, 0.4);
-  color: #E0E7FF;
+  background: rgba(33, 230, 255, 0.16);
+  border: 1px solid rgba(33, 230, 255, 0.4);
+  color: #CFFAFE;
 }
 .status-pill--pw {
   background: rgba(245, 158, 11, 0.18);
@@ -741,8 +741,8 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 6px 12px;
   border-radius: 8px;
-  background: rgba(30, 41, 59, 0.85);
-  border: 1px solid rgba(129, 140, 248, 0.3);
+  background: rgba(16, 25, 34, 0.88);
+  border: 1px solid rgba(33, 230, 255, 0.32);
   align-self: flex-start;
   max-width: 100%;
 }

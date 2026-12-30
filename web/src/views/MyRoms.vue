@@ -3,7 +3,7 @@
     <header class="page-head">
       <div>
         <h1 class="page-title">我的游戏</h1>
-        <p class="page-sub">上传并管理自己的游戏，公开后其他玩家也能一起玩</p>
+        <p class="page-sub" data-testid="my-roms-subtitle">{{ pageSubtitle }}</p>
       </div>
       <div class="page-head-actions">
         <button type="button" class="btn btn-primary" data-testid="open-upload-btn" @click="openUpload">
@@ -103,8 +103,8 @@
           @change="onActiveFilterChange"
         >
           <option value="">全部平台</option>
-          <option v-for="[id, p] in platformList" :key="id" :value="id">
-            {{ p.shortLabel }} · {{ p.displayName }}
+          <option v-for="[id] in platformList" :key="id" :value="id">
+            {{ platformFilterLabel(id) }}
           </option>
         </select>
       </div>
@@ -289,8 +289,8 @@
           @change="onTrashFilterChange"
         >
           <option value="">全部平台</option>
-          <option v-for="[id, p] in platformList" :key="id" :value="id">
-            {{ p.shortLabel }} · {{ p.displayName }}
+          <option v-for="[id] in platformList" :key="id" :value="id">
+            {{ platformFilterLabel(id) }}
           </option>
         </select>
       </div>
@@ -424,8 +424,8 @@
           @change="onSavesFilterChange"
         >
           <option value="">全部平台</option>
-          <option v-for="[id, p] in platformList" :key="id" :value="id">
-            {{ p.shortLabel }} · {{ p.displayName }}
+          <option v-for="[id] in platformList" :key="id" :value="id">
+            {{ platformFilterLabel(id) }}
           </option>
         </select>
       </div>
@@ -490,8 +490,6 @@
               </div>
               <div class="rf">
                 <span>{{ formatSaveSlot(save.slot) }}</span>
-                <span aria-hidden="true"> · </span>
-                <span>{{ save.coreName }}</span>
                 <span v-if="save.versionLabel"> · {{ save.versionLabel }}</span>
                 <span v-if="!save.isCurrentBuild"> · 历史版本</span>
               </div>
@@ -561,8 +559,41 @@ const { settings } = useSettings()
 const dialog = useDialog()
 const toast = useToast()
 
+const PLATFORM_FILTER_LABELS = {
+  arcade: '街机',
+  nes: '红白机 (NES)',
+  famicom: '红白机 (FC)',
+  fds: '任天堂磁碟机',
+  sfc: '超任 (SFC)',
+  snes: '超任 (SNES)',
+  gb: 'Game Boy',
+  gbc: 'Game Boy Color',
+  gba: 'GBA',
+  megadrive: '世嘉 MD',
+  genesis: '世嘉 GEN',
+  sms: '世嘉 SMS',
+  gamegear: '世嘉 GG',
+  psx: '索尼 PS1',
+}
+
 const isUserAdmin = computed(() => Boolean(isAdmin?.value || user?.value?.role === 'admin'))
+const canUserPublish = computed(() =>
+  Boolean(
+    isUserAdmin.value ||
+    settings?.value?.allowUserPublicUpload === true ||
+    settings?.value?.allowUserPublicUpload === '1',
+  ),
+)
+const pageSubtitle = computed(() => (
+  canUserPublish.value
+    ? '上传并管理自己的游戏，公开后其他玩家也能一起玩'
+    : '上传并管理自己的游戏，自己游玩或开房邀好友即可一起玩'
+))
 const platformList = computed(() => Object.entries(platforms))
+
+function platformFilterLabel(id) {
+  return PLATFORM_FILTER_LABELS[id] || getPlatform(id).displayName || id
+}
 
 const activeTab = ref('active')
 const showUpload = ref(false)
@@ -1605,7 +1636,7 @@ function platformLabel(p) { return getPlatform(p).shortLabel }
   transition: transform var(--t) var(--ease-spring);
 }
 .switch input:checked + .track { background: var(--success-text); border-color: var(--success-text); }
-.switch input:checked + .track .thumb { transform: translateX(16px); }
+.switch input:checked + .track .thumb { transform: translateX(16px); background: var(--avatar-text, #FFFFFF); }
 .switch-label { font-size: 12px; color: var(--text-secondary); font-weight: 500; min-width: 28px; }
 .switch-label.is-pub { color: var(--success-text); font-weight: 600; }
 
@@ -1723,6 +1754,10 @@ function platformLabel(p) { return getPlatform(p).shortLabel }
   .my-page .btn,
   .rom-cover-slot {
     min-height: 44px;
+  }
+  .filter-input,
+  .filter-select {
+    font-size: 16px;
   }
   .search-clear { min-width: 44px; }
   .rom-cover-slot { min-width: 48px; height: 44px; }

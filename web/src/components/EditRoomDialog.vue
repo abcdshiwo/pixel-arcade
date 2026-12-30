@@ -308,7 +308,7 @@ async function submit() {
 }
 .sw input:focus-visible + .track { box-shadow: var(--shadow-focus); }
 .sw input:checked + .track { background: var(--success-text, var(--success)); border-color: var(--success-text, var(--success)); }
-.sw input:checked + .track .thumb { transform: translateX(16px); }
+.sw input:checked + .track .thumb { transform: translateX(16px); background: var(--avatar-text, #FFFFFF); }
 .pt { font-size: 14px; font-weight: 600; }
 .ps { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
 

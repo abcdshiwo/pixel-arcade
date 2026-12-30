@@ -159,6 +159,33 @@ describe('Pixel Arcade Rebranding, Registration Toggle & Public Storage Quota UI
     authWrapper.unmount()
   })
 
+  test('AppHeader restores focus to user chip when ChangePasswordDialog closes', async () => {
+    const headerWrapper = mount(AppHeader, {
+      attachTo: document.body,
+      global: {
+        components: { RouterLink: RouterLinkStub },
+        stubs: {
+          ChangePasswordDialog: {
+            template: '<div data-testid="cp-stub"><button data-testid="cp-close" @click="$emit(\'close\')">close</button></div>',
+          },
+        },
+      },
+    })
+
+    await headerWrapper.get('.user-chip').trigger('click')
+    await nextTick()
+    const items = headerWrapper.findAll('[role="menuitem"]')
+    await items[0].trigger('click')
+    await nextTick()
+
+    await headerWrapper.get('[data-testid="cp-close"]').trigger('click')
+    await nextTick()
+    await nextTick()
+
+    expect(document.activeElement).toBe(headerWrapper.get('.user-chip').element)
+    headerWrapper.unmount()
+  })
+
   test('hides register switch in Auth (clamping mode to login) and switches Gallery CTA to /auth when registrationEnabled is false', async () => {
     harness.auth.isAuthed.value = false
     harness.auth.user.value = null
